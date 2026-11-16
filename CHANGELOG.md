@@ -44,6 +44,11 @@
 - **小米 MiMo 余额与套餐**：`sk-` Key 查询 `GET /v1/platform/balance`（现金 + 赠送余额），
   `tp-/ttp-` Key 查询 `GET {token-plan区域主机}/v1/platform/token_plan`（套餐名 / 本周期剩余 /
   到期时间）；按官方 V2.2.0 文档接入，库中暂无真实 MiMo Key 可实测。
+- **New API Key 信息与可调用模型**：优先读取 `GET /api/usage/token/`（已用额度 / 到期 /
+  模型限制 / 令牌额度，可选账号额度），`unlimited_quota=true` 时改用 `user_quota` 展示账号余额；
+  额度按 `/api/status` 的 `quota_per_unit` / `quota_display_type` 换算，billing 接口仅作兜底。
+  裸域名自动补 `/v1`（此前打到前端 HTML，验证误判有效且模型列表为空）。模型列表只保留该 Key
+  所在分组与 `model_limits` 范围内的模型（不按模型模态过滤）。
 - **LLM 账务接口审计**：逐一核对现有 LLM 插件——除已支持的 DeepSeek / Moonshot / OpenRouter /
   GLM / LiteLLM / New API / CodeBuddy 外，本轮新增 MiniMax M Plan 与 MiMo；其余厂商
   （DashScope、火山方舟、SenseNova、NVIDIA、华为 MaaS、OpenAI、Gemini、Anthropic、硅基流动、
