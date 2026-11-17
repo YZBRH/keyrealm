@@ -1,8 +1,19 @@
 """阿里云百炼 DashScope API Key 验证插件（plugins/llm/ 类别下的独立子插件）。
 
 参考文档：https://help.aliyun.com/zh/dashscope/developer-reference/api-details
+参考文档：https://help.aliyun.com/zh/model-studio/base-url
+
+支持两种 Key：
+
+- 普通按量付费 Key：`sk-…`，使用标准百炼端点（北京 / 新加坡）；
+- Token Plan 套餐 Key：`sk-sp-…`，**只能**使用套餐所在地域的
+  `https://token-plan.<region>.maas.aliyuncs.com/compatible-mode/v1`，与地域强绑定；
+  打到标准百炼端点或错误地域都会 401。套餐额度只能通过阿里云 AK/SK 查控制台，
+  推理 Key 本身没有额度接口（见 Keyrealm 的 New API / DashScope 账务审计结论）。
 """
 from __future__ import annotations
+
+from urllib.parse import urlsplit
 
 from backend.plugin_sdk import VerifyResult, guarded
 from llm_common import make_quota_probe
@@ -18,6 +29,40 @@ TOKEN_PARAM = "max_completion_tokens"
 
 # 余额不可用时的可选校验（设置页开关，默认关闭）：发送最小对话请求判断账户状态
 quota_probe = make_quota_probe(DEFAULT_BASE_URL, "openai", TOKEN_PARAM)
+
+TOKEN_PLAN_HINTS = (
+    "https://token-plan.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+    "https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode/v1",
+)
+
+
+def _is_token_plan_key(api_key: str) -> bool:
+    """Token Plan 套餐 Key 以 ``sk-sp-`` 开头（普通按量付费为 ``sk-``）。"""
+    return str(api_key or "").strip().startswith("sk-sp-")
+
+
+def _is_token_plan_base(base_url: str) -> bool:
+    try:
+        host = (urlsplit(base_url or "").hostname or "").lower()
+    except ValueError:
+        return False
+    return host.startswith("token-plan.") and host.endswith(".maas.aliyuncs.com")
+
+
+def _token_plan_region(base_url: str) -> str:
+    try:
+        host = (urlsplit(base_url or "").hostname or "").lower()
+    except ValueError:
+        return ""
+    if host.startswith("token-plan.cn-beijing."):
+        return "华北2（北京）"
+    if host.startswith("token-plan.ap-southeast-1."):
+        return "新加坡（国际）"
+    return ""
+
+
+def _token_plan_endpoint_hint() -> str:
+    return "北京：" + TOKEN_PLAN_HINTS[0] + "；新加坡：" + TOKEN_PLAN_HINTS[1]
 
 
 def validate(data: dict) -> list[str]:
@@ -42,7 +87,36 @@ def _verify(data: dict) -> VerifyResult:
     if not base_url:
         return VerifyResult(status="error", message=f"厂商「{NAME}」需要填写 Base URL")
 
-    return probe_openai_models(base_url, api_key)
+    if _is_token_plan_key(api_key) and not _is_token_plan_base(base_url):
+        return VerifyResult(
+            status="error",
+            message=("这是百炼 Token Plan 套餐 Key（sk-sp-…），必须使用套餐所在地域的 Base URL。"
+                     + _token_plan_endpoint_hint()),
+        )
+
+    result = probe_openai_models(base_url, api_key)
+    plan_base = _is_token_plan_base(base_url)
+
+    # 401 常见于「Key 与端点类型 / 地域不匹配」，给出可操作的提示，避免误判 Key 失效。
+    if result.status == "invalid" and "HTTP 401" in (result.message or ""):
+        if _is_token_plan_key(api_key) and plan_base:
+            region = _token_plan_region(base_url) or "当前地域"
+            result.message = (
+                f"凭证无效 (HTTP 401)；Token Plan Key 与地域绑定，请确认 Key 签发地域与端点"
+                f"（{region}）一致"
+            )
+        elif not _is_token_plan_key(api_key) and plan_base:
+            result.message = (
+                "凭证无效 (HTTP 401)；token-plan 端点是套餐 Key（sk-sp-…）专用，"
+                "普通按量付费 Key 请使用标准百炼地址"
+            )
+
+    if result.status == "valid" and _is_token_plan_key(api_key):
+        info = dict(result.account_info or {})
+        info["plan"] = "百炼 Token Plan"
+        result.account_info = info or None
+
+    return result
 
 
 @guarded

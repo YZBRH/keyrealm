@@ -49,6 +49,10 @@
   额度按 `/api/status` 的 `quota_per_unit` / `quota_display_type` 换算，billing 接口仅作兜底。
   裸域名自动补 `/v1`（此前打到前端 HTML，验证误判有效且模型列表为空）。模型列表只保留该 Key
   所在分组与 `model_limits` 范围内的模型（不按模型模态过滤）。
+- **百炼 Token Plan 支持**：Base URL 下拉新增「百炼 Token Plan · 华北2（北京）/ 新加坡（国际）」；
+  自动识别 `sk-sp-` 套餐 Key，配错端点或地域时给出可操作提示（不再误报「凭证无效」），
+  验证通过后附加信息显示「套餐 百炼 Token Plan」；模型与对话沿用 OpenAI 兼容路径。
+  套餐额度仍需阿里云 AK/SK 查控制台，推理 Key 本身无额度接口。
 - **LLM 账务接口审计**：逐一核对现有 LLM 插件——除已支持的 DeepSeek / Moonshot / OpenRouter /
   GLM / LiteLLM / New API / CodeBuddy 外，本轮新增 MiniMax M Plan 与 MiMo；其余厂商
   （DashScope、火山方舟、SenseNova、NVIDIA、华为 MaaS、OpenAI、Gemini、Anthropic、硅基流动、
