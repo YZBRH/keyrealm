@@ -75,6 +75,10 @@
 
 ### 修复
 
+- **HTTP 200 包业务鉴权失败的误判**：部分网关（z.ai / bigmodel 的 Anthropic 兼容 `/v1/models`）
+  在 Key 过期时返回 HTTP 200 + `{"code":401,"msg":"token expired or incorrect"}`，探针只看
+  状态码会把过期 Key 判为「有效」。现解析正文的业务码 401/403、`success=false` / `error`
+  与鉴权文案，判为「凭证无效」；正常模型列表与对话响应不受影响。
 - **Gemini 模型列表与默认模型**：`/models` 未传 `pageSize`/未翻页（62 个模型只拿到 50 个），
   且未按 `supportedGenerationMethods` 过滤非文本模型；默认模型取字母序首项，恰好命中仅支持
   Interactions API 的 `antigravity`，简单对话直接 400。现改为分页拉全、过滤

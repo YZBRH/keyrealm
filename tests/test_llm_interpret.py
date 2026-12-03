@@ -57,6 +57,44 @@ def test_models_404_is_error_not_invalid():
     assert result.status == "error"
 
 
+def test_200_with_business_401_is_invalid():
+    """z.ai / bigmodel 的 Anthropic /models 用 HTTP 200 包 401。"""
+    result = llm_protocols._interpret_simple(_resp(
+        200, '{"code":401,"msg":"token expired or incorrect","success":false}'))
+    assert result.status == "invalid"
+    assert "鉴权" in result.message
+
+
+def test_200_with_chinese_token_expired_is_invalid():
+    result = llm_protocols._interpret_simple(_resp(
+        200, '{"code":401,"msg":"令牌已过期或验证不正确","success":false}'))
+    assert result.status == "invalid"
+
+
+def test_200_success_false_invalid_token_is_invalid():
+    result = llm_protocols._interpret_simple(_resp(
+        200, '{"success":false,"message":"Invalid token"}'))
+    assert result.status == "invalid"
+
+
+def test_200_error_object_invalid_key_is_invalid():
+    result = llm_protocols._interpret_simple(_resp(
+        200, '{"error":{"message":"Incorrect API key provided"}}'))
+    assert result.status == "invalid"
+
+
+def test_200_normal_models_and_chat_stay_valid():
+    models = llm_protocols._interpret_simple(_resp(
+        200, '{"object":"list","data":[{"id":"glm-4.6"}]}'))
+    assert models.status == "valid"
+    chat = llm_protocols._interpret_chat(_resp(
+        200, '{"choices":[{"message":{"content":"hi"}}],"usage":{"total_tokens":2}}'))
+    assert chat.status == "valid"
+    code_zero = llm_protocols._interpret_simple(_resp(
+        200, '{"code":0,"msg":"ok","data":[]}'))
+    assert code_zero.status == "valid"
+
+
 def test_quota_probe_subscription_is_valid():
     def fake_chat(*args, **kwargs):
         return {"ok": False, "error": '鉴权或请求错误 (HTTP 403): '

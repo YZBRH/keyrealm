@@ -895,12 +895,66 @@ def probe_openai_chat(base_url: str, api_key: str, model: str,
 
 # ── 响应判定 ─────────────────────────────────────────────
 
+# 「HTTP 200 但正文是鉴权失败」的常见文案：z.ai / bigmodel 的 Anthropic 兼容
+# `/v1/models` 会这么回（`{"code":401,"msg":"token expired or incorrect"}`），
+# 只看状态码会把过期 Key 判成「有效」。这里只匹配鉴权语义，避免把模型名错误等
+# 业务失败误判成 Key 失效。
+_AUTH_FAILURE_HINTS = (
+    "token", "api key", "apikey", "api_key", "access key", "authentication",
+    "authorization", "unauthorized", "forbidden", "令牌", "密钥", "鉴权",
+    "认证", "未授权",
+)
+
+
+def _business_auth_error(payload) -> str:
+    """从 HTTP 200 的正文里识别鉴权失败；无鉴权语义返回空串。"""
+    if not isinstance(payload, dict):
+        return ""
+    nodes = [payload]
+    for key in ("error", "base_resp"):
+        node = payload.get(key)
+        if isinstance(node, dict):
+            nodes.append(node)
+    # 1) 明确的业务码 401/403（有的网关用 200 包着它返回）
+    for node in nodes:
+        for code_key in ("code", "status", "status_code", "error_code"):
+            raw = node.get(code_key)
+            if raw is None or isinstance(raw, bool):
+                continue
+            if str(raw).strip() in ("401", "403"):
+                message = (node.get("msg") or node.get("message")
+                           or payload.get("msg") or payload.get("message") or "")
+                return str(message).strip()[:200] or f"业务码 {raw}"
+    # 2) success=false / error 对象 + 鉴权文案
+    parts = []
+    for node in nodes:
+        for key in ("msg", "message", "error_message", "errorMsg", "detail", "status_msg"):
+            value = node.get(key)
+            if value:
+                parts.append(str(value))
+    message = " ".join(parts).strip()
+    if not message:
+        return ""
+    auth_hint = any(hint in message.lower() for hint in _AUTH_FAILURE_HINTS)
+    if not auth_hint:
+        return ""
+    if payload.get("success") is False or isinstance(payload.get("error"), dict):
+        return message[:200]
+    return ""
+
+
 def _interpret_simple(resp: httpx.Response) -> VerifyResult:
     """简单 GET 探针（models 类）的通用判定。"""
     status = resp.status_code
     payload = safe_json(resp)
     snippet = body_snippet(resp)
     if status == 200:
+        auth_error = _business_auth_error(payload)
+        if auth_error:
+            return VerifyResult(
+                status="invalid",
+                message=f"凭证无效（HTTP 200 但业务返回鉴权失败）：{auth_error}",
+            )
         return VerifyResult(status="valid", message="凭证有效", account_info=_extract_account_info(payload))
     # 402 / 欠费 / 额度不足：Key 已被识别，只是账户不能继续用。
     # 这一步必须放在 401/403 之前：部分中转站把欠费也包在 403 里。
@@ -948,6 +1002,12 @@ def _interpret_chat(resp: httpx.Response) -> VerifyResult:
     payload = safe_json(resp)
     snippet = body_snippet(resp)
     if status == 200:
+        auth_error = _business_auth_error(payload)
+        if auth_error:
+            return VerifyResult(
+                status="invalid",
+                message=f"凭证无效（HTTP 200 但业务返回鉴权失败）：{auth_error}",
+            )
         return VerifyResult(status="valid", message="凭证有效", account_info=_extract_account_info(payload))
     # 400 不一定是「密钥有问题」。智谱那批码说明**密钥有效、是请求本身被拒**
     # （模型名写错 / 接口下线 / prompt 超长 / 内容被审核），报成「无法确认凭证状态」
