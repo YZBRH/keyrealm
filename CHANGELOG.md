@@ -8,7 +8,7 @@
   「变更」只写上一发行版已有行为的变化，「修复」只写上一发行版确实存在的缺陷。不按 commit 流水账。
 - **数据库结构有变动时**，除了写记录，还必须在 `scripts/` 附一份迁移脚本（见 README「版本规则」）。
 
-## [Unreleased]
+## [1.5.4] - 2026-12-03
 
 ### 新增
 
@@ -16,62 +16,54 @@
   复制入口（与密码框的小眼睛并列，眼睛在左、复制在右），点击即可把当前值写入剪贴板；
   备注不是凭据值，不提供复制。
 - **百度网盘**：新增「网盘」类别与百度网盘插件，验证 access_token 有效性，并提供账号信息
-  （含容量）、文件列表（目录下钻）、文件搜索、文件详情与**文件下载**（流式落盘、可取消；
-  下载表单可「返回上一级」直接回到原文件列表，不重新请求）。列表下钻点「返回」时，
-  表头上方的查询条件（如「目录」）随帧一起还原。
+  （含容量）、文件列表（目录下钻）、文件搜索、文件详情与**文件下载**（流式落盘、可取消）。
 - **火山引擎 STS 临时凭据**：凭据新增可选 `Session Token` 字段。STS 临时凭据
   （AccessKeyId 以 `AKTP` 开头）需一并填写，签名时附带 `X-Security-Token`；长期 AK/SK
   留空即可。令牌过期会判为失效并给出原因。
-- **智谱 GLM 余额查询与双端点**：验证通过后调用控制台财务接口
+- **智谱 GLM 账务、双端点与 Coding Plan**：验证通过后调用控制台财务接口
   `query-customer-account-report`，在「附加信息」展示可用余额（国内站 CNY / Z.ai USD）；
-  中转 / 自建 Base URL 不查询，接口失败不影响验证结论。同时按 Base URL 自动识别
-  OpenAI 兼容（`/api/paas/v4`）与 Anthropic 兼容（`/api/anthropic`，Claude Code）端点；
-  Anthropic 端点缺少 Coding Plan 时的 429（code `1309`）判为「无可用套餐/订阅」而非限流，
-  并提示按量付费余额需改用 `/api/paas/v4`。
-- **智谱 GLM Coding Plan 识别**：验证时先查订阅与配额，再查余额——有有效套餐显示
-  「套餐（窗口额度 / 续费时间）+ 余额」，无套餐只显示余额；套餐账号不再因按量付费余额为 0
-  被误判欠费，欠费提示也会改为套餐说明。
+  先查 Coding Plan（订阅列表 + 配额接口），有有效套餐时显示套餐与窗口额度，无套餐只展示
+  余额，套餐账号不再因按量付费余额为 0 被误判欠费。按 Base URL 自动识别 OpenAI 兼容
+  （`/api/paas/v4`）与 Anthropic 兼容（`/api/anthropic`，Claude Code）端点；Anthropic 端点
+  缺少 Coding Plan 时的 429（code `1309`）判为「无可用套餐/订阅」而非限流。
 - **MCP 凭据出口设置**：`vault_create_credential` 新增可选 `proxy_mode` / `proxy_id`
   （跟随默认 / 直连 / 指定代理）；`vault_import_credentials` 也可给整批导入统一指定出口。
   创建、修改与导入都会校验代理保留键：模式非法、`proxy` 缺 id、指向不存在的代理一律拒绝，
   不再静默降级成直连。
-
-### 新增
-
 - **MiniMax M Plan 套餐额度**：M Plan 套餐 Key 验证后查询
-  `GET {origin}/v1/token_plan/remains`，附加信息显示「套餐 MiniMax M Plan / 五小时剩余 / 周剩余」；
-  无套餐的 Key 不误报，欠费探测也不会再覆盖套餐结论。
+  `GET {origin}/v1/token_plan/remains`，附加信息显示「套餐 MiniMax M Plan / 五小时剩余 /
+  周剩余」；无套餐的 Key 不误报，欠费探测也不会再覆盖套餐结论。
 - **小米 MiMo 余额与套餐**：`sk-` Key 查询 `GET /v1/platform/balance`（现金 + 赠送余额），
   `tp-/ttp-` Key 查询 `GET {token-plan区域主机}/v1/platform/token_plan`（套餐名 / 本周期剩余 /
   到期时间）；按官方 V2.2.0 文档接入，库中暂无真实 MiMo Key 可实测。
 - **New API Key 信息与可调用模型**：优先读取 `GET /api/usage/token/`（已用额度 / 到期 /
-  模型限制 / 令牌额度，可选账号额度），`unlimited_quota=true` 时改用 `user_quota` 展示账号余额；
-  额度按 `/api/status` 的 `quota_per_unit` / `quota_display_type` 换算，billing 接口仅作兜底。
-  裸域名自动补 `/v1`（此前打到前端 HTML，验证误判有效且模型列表为空）。模型列表只保留该 Key
-  所在分组与 `model_limits` 范围内的模型（不按模型模态过滤）。
-- **百炼 Token Plan 支持**：Base URL 下拉新增「百炼 Token Plan · 华北2（北京）/ 新加坡（国际）」；
-  自动识别 `sk-sp-` 套餐 Key，配错端点或地域时给出可操作提示（不再误报「凭证无效」），
-  验证通过后附加信息显示「套餐 百炼 Token Plan」；模型与对话沿用 OpenAI 兼容路径。
-  套餐额度仍需阿里云 AK/SK 查控制台，推理 Key 本身无额度接口。
-- **LLM 账务接口审计**：逐一核对现有 LLM 插件——除已支持的 DeepSeek / Moonshot / OpenRouter /
-  GLM / LiteLLM / New API / CodeBuddy 外，本轮新增 MiniMax M Plan 与 MiMo；其余厂商
-  （DashScope、火山方舟、SenseNova、NVIDIA、华为 MaaS、OpenAI、Gemini、Anthropic、硅基流动、
-  百度文心）确认没有 API Key 可查的余额/套餐接口，只有控制台、AK/SK 控制面或登录态。
+  模型限制 / 令牌额度，可选账号额度），`unlimited_quota=true` 时改用 `user_quota` 展示账号
+  余额；额度按 `/api/status` 的 `quota_per_unit` / `quota_display_type` 换算，billing 接口
+  仅作兜底。裸域名自动补 `/v1`（此前打到前端 HTML，验证误判有效且模型列表为空）。模型列表
+  只保留该 Key 所在分组与 `model_limits` 范围内的模型（不按模型模态过滤）。
+- **百炼 Token Plan 支持**：Base URL 下拉新增「百炼 Token Plan · 华北2（北京）/ 新加坡
+  （国际）」；自动识别 `sk-sp-` 套餐 Key，配错端点或地域时给出可操作提示（不再误报
+  「凭证无效」），验证通过后附加信息显示「套餐 百炼 Token Plan」；模型与对话沿用 OpenAI
+  兼容路径。套餐额度仍需阿里云 AK/SK 查控制台，推理 Key 本身无额度接口。
+- **操作对话框返回上一级**：从列表行打开的表单 / 对话保存上一份列表快照，顶部提供
+  「返回上一级」，原样还原下钻栈与查询表单且不重新请求；执行中禁用该按钮。列表下钻点
+  「返回」时同步还原「目录」等查询条件。
 
 ### 变更
 
 - 移除编辑凭据表单中关于手动状态与重新验证默认值的提示文字。
-- **智谱 GLM 不再显示对话欠费探测**：官方端点已直接展示余额与套餐，`probe_chat` 不再执行，
-  附加信息里不会出现「实测 / chat_probe 欠费」这类重复表述；仅自定义 / 中转 Base URL
-  （查不到余额）仍保留该开关。
-- **智谱 GLM 套餐附加信息**：改为按「余额 / 套餐 / 五小时剩余 / 周剩余」分行显示；
-  配额接口返回的是已用百分比，展示时换算成剩余（如「五小时剩余 56%」）。
+- **智谱 GLM 附加信息**：官方端点不再执行对话欠费探测（附加信息不会出现「实测 /
+  chat_probe」行）；有套餐时按「余额 / 套餐 / 五小时剩余 / 周剩余」分行展示，配额接口的
+  已用百分比换算成剩余。
 - **对话探测统一跳过已查到账务的凭据**：验证结果里已有余额（`balance`）、用量
   （`usage_rate` / `usage_label`）、套餐（`plan` / `套餐*` / `*剩余`）时不再执行
   `probe_chat`，避免多消耗一次对话额度，也避免「实测」结论覆盖余额与套餐；
   DeepSeek、Moonshot、OpenRouter、LiteLLM、New API、兼容接口的提示同步。
 - **MCP「导入备份」更名为「导入凭据」**：工具名改为 `vault_import_credentials`，
   显示名与说明同步为「导入凭据」；旧的工具权限记录在启动时自动清理，客户端需重新连接一次。
+- **LLM 账务接口核对**：逐一核对现有 LLM 插件，确认 DashScope / 火山方舟 / SenseNova /
+  NVIDIA / 华为 MaaS / OpenAI / Gemini / Anthropic / 硅基流动 / 文心等没有 API Key 可查的
+  余额或套餐接口（仅控制台、AK/SK 控制面或登录态）；相关结论已写入插件文档。
 
 ### 修复
 
