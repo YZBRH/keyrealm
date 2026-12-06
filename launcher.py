@@ -939,10 +939,17 @@ def _show_error_box(message: str) -> None:
             return
         cmds = []
         if sys.platform == "darwin":
-            cmds.append(["osascript", "-e",
-                         f'display alert "Keyrealm" message {json.dumps(message)}'])
+            # 消息必须作为 **argv** 传给 osascript，不能拼进 AppleScript 字面量：
+            # json.dumps 会把中文转成 \uXXXX，而 AppleScript 不认这种转义（直接语法错误，
+            # 弹窗根本不会出现）；换行 / 反斜杠的转义规则也与 JSON 不同。
+            script = (
+                'on run argv\n'
+                'display alert "Keyrealm" message (item 1 of argv)\n'
+                'end run'
+            )
+            cmds.append(["osascript", "-e", script, "--", message])
         elif sys.platform.startswith("linux"):
-            cmds.append(["notify-send", "Keyrealm", message])
+            cmds.append(["notify-send", "--", "Keyrealm", message])
             cmds.append(["zenity", "--error", f"--text={message}"])
         for cmd in cmds:
             try:
