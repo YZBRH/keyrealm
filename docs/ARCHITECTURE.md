@@ -104,9 +104,13 @@
 ——Windows 用命名互斥体 `CreateMutexW`（内核在进程退出时自动释放，**不像 pid 文件那样会在
 崩溃/被强杀后留下陈旧锁**），其它平台用**程序入口目录**的 `data/.instance.lock` 上的 `fcntl.flock`
 （与可配置的数据目录无关）。
-取不到锁说明已有实例在跑：第二套进程**不创建界面**，而是 `FindWindowW("Keyrealm")`
-+ `ShowWindow` + `SetForegroundWindow` 把已有窗口拉到前台，然后自己退出——用户感知上就是
-「双击 exe 就出来了」。拿不到句柄/目录不可写等意外一律**放行**（宁可多开，也不能让应用起不来）。
+取不到锁说明已有实例在跑：第二套进程**不创建界面**，而是把已有窗口拉到前台，然后自己退出——
+用户感知上就是「双击 exe 就出来了」。拉前台分平台：Windows 用 `FindWindowW("Keyrealm")` +
+`ShowWindow` + `SetForegroundWindow`；macOS 下本程序是**没有 .app bundle 的普通可执行文件**，
+系统不为它注册可激活的应用身份（`NSRunningApplication.activateWithOptions_` 返回成功却无效），
+所以改用本机分布式通知 `com.keyrealm.app.focus`：第一实例在窗口创建后调
+`install_focus_listener()`，由 AppKit 主队列回调 `_show_window()`；第二实例只发通知。
+拿不到句柄/目录不可写等意外一律**放行**（宁可多开，也不能让应用起不来）。
 互斥检查放在 `logger.setup_logging()` 之前，因为重复启动不该产生任何副作用；而
 `--print-paths` 这个调试分支在 `main()` 之外，不受影响。
 
@@ -714,10 +718,12 @@ machine-id + 用户 + 数据目录派生的本机绑定加密文件（仅防跨�
 **恢复失败不清标志**：`_restore_page()` 里 `load_url` 抛异常时保持 `_page_released = True`，占位页上
 已写明「从托盘菜单选择打开窗口」，用户再点一次即重试。
 
-**已知边角**：`single_instance.focus_existing()` 用裸 Win32 `FindWindowW` + `ShowWindow(SW_RESTORE)`
-在**第二个进程**里把窗口拉起来，绕过了 `_show_window`，因此被释放的窗口可能直接显示占位页而不恢复。
-pywebview 没有「再次显示」事件可挂（`Form.Shown` 只触发一次，`Activated` 不映射任何事件），所以
-兜底是**占位页自己写明怎么恢复**。（理论上可另起 Win32 `IsWindowVisible` 轮询，未做。）
+**已知边角**：Windows 上 `single_instance.focus_existing()` 仍在**第二个进程**里裸调
+`FindWindowW` + `ShowWindow(SW_RESTORE)`，绕过了 `_show_window`，因此被释放的窗口可能直接
+显示占位页而不恢复；macOS 走分布式通知，由第一实例执行 `_show_window()`，会正常恢复轻量模式
+的占位页。pywebview 没有「再次显示」事件可挂（`Form.Shown` 只触发一次，`Activated` 不映射任何
+事件），所以 Windows 的兜底仍是**占位页自己写明怎么恢复**（理论上可另起 Win32
+`IsWindowVisible` 轮询，未做）。
 
 ### 2.12 程序内更新（updater.py）
 

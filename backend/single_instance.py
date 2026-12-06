@@ -9,13 +9,19 @@
   不会像锁文件那样在崩溃/被强杀后留下陈旧状态——这正是选它而不是 pid 文件的理由。
 - **其它平台**：``data/.instance.lock`` 上 ``fcntl.flock``（同样随进程退出释放）。
 
+第二套进程的「把已有窗口拉到前台」也分平台：Windows 用 ``SetForegroundWindow``；macOS
+的窗口属于**无 .app bundle 的普通进程**，``NSRunningApplication`` 这类按进程激活对它会
+静默失效，因此改由第一实例监听一条本机分布式通知，第二实例发通知，第一实例在自己
+的 GUI 主线程里把窗口显示出来（见 :func:`install_focus_listener`）。
+
 拿不到锁/句柄时一律**放行**（宁可多开一个实例，也不能让应用起不来）。
 """
 from __future__ import annotations
 
+import errno
 import os
 import sys
-from typing import Optional
+from typing import Callable, Optional
 
 from .paths import app_dir
 
@@ -24,11 +30,14 @@ from .paths import app_dir
 MUTEX_NAME = "Keyrealm_SingleInstance"
 # pywebview 窗口标题（main.py 里 create_window(title=...) 用的就是这个字面量）
 WINDOW_TITLE = "Keyrealm"
+# macOS：第二实例 → 第一实例的唤醒通道。用分布式通知而不是按 PID 激活，理由见文件头。
+MACOS_FOCUS_NOTIFICATION = "com.keyrealm.app.focus"
 
 ERROR_ALREADY_EXISTS = 183
 
 _mutex_handle: Optional[int] = None   # Windows：进程存活期间必须一直持有
 _lock_file = None                     # 非 Windows：文件对象不能关，关了 flock 就释放
+_focus_observer = None                # macOS：必须持有 observer，否则通知收不到
 
 
 def _acquire_windows() -> bool:
@@ -59,14 +68,32 @@ def _acquire_posix() -> bool:
     lock_dir = app_dir() / "data"
     try:
         lock_dir.mkdir(parents=True, exist_ok=True)
-        handle = open(lock_dir / ".instance.lock", "w", encoding="utf-8")
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        return False
+        return True  # 目录不可写（只读安装位置等）：按「拿不到锁」放行，不能拦启动
+    try:
+        # "a+" 不清空已有内容：万一另一个实例正持有这把锁，先把它记录的 pid 留着。
+        handle = open(lock_dir / ".instance.lock", "a+", encoding="utf-8")
+    except OSError:
+        return True  # 同上：锁文件建不出来不是「已有实例」
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        # 只有「锁被占用」才算已有实例；权限 / 文件系统不支持等其它错误一律放行。
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return False
+        return True
     except Exception:
-        return True  # 目录不可写之类的意外：不拦
-    handle.write(str(os.getpid()))
-    handle.flush()
+        handle.close()
+        return True
+    try:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+    except OSError:
+        # 写 pid 只是诊断信息；写不进去不影响这把锁本身。
+        pass
     _lock_file = handle
     return True
 
@@ -78,12 +105,58 @@ def acquire() -> bool:
     return _acquire_posix()
 
 
-def focus_existing() -> bool:
-    """把已运行实例的主窗口拉到前台（仅 Windows 有效，失败返回 False）。
+def install_focus_listener(callback: Callable[[], None]) -> bool:
+    """macOS：让**第一实例**监听第二实例发来的「显示窗口」通知。
 
-    ``SetForegroundWindow`` 有前台进程限制，可能被系统拒绝；此时至少已 ``ShowWindow``
-    取消最小化，用户能在任务栏看到它。
+    必须在 GUI 主循环启动前、窗口创建后调用；回调由 ``NSOperationQueue.mainQueue``
+    派发到主线程，所以可以安全地操作 pywebview / AppKit 窗口。
+
+    返回是否挂上；其它平台或拿不到 AppKit 时返回 ``False``（不影响启动）。
     """
+    global _focus_observer
+    if sys.platform != "darwin" or _focus_observer is not None:
+        return False
+    try:
+        import AppKit
+    except Exception:  # noqa: BLE001 - 没有 pyobjc 时静默降级
+        return False
+    try:
+        center = AppKit.NSDistributedNotificationCenter.defaultCenter()
+
+        def _on_focus(_notification) -> None:
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - 唤醒失败不能影响主循环
+                pass
+
+        _focus_observer = center.addObserverForName_object_queue_usingBlock_(
+            MACOS_FOCUS_NOTIFICATION, None, AppKit.NSOperationQueue.mainQueue(), _on_focus
+        )
+        return True
+    except Exception:  # noqa: BLE001
+        _focus_observer = None
+        return False
+
+
+def focus_existing() -> bool:
+    """把已运行实例的主窗口拉到前台（Windows / macOS 有效，失败返回 False）。
+
+    Windows 的 ``SetForegroundWindow`` 有前台进程限制，可能被系统拒绝；此时至少已
+    ``ShowWindow`` 取消最小化，用户能在任务栏看到它。
+
+    macOS 不走按 PID 激活：本程序是**没有 .app bundle 的普通可执行文件**，系统不为它
+    注册可激活的应用身份，``NSRunningApplication.activateWithOptions_`` 会返回成功却
+    什么也不做（实测）。改为向第一实例的分布式通知监听器发一条通知，由它自己显示窗口。
+    """
+    if sys.platform == "darwin":
+        try:
+            import AppKit
+            AppKit.NSDistributedNotificationCenter.defaultCenter().postNotificationName_object_(
+                MACOS_FOCUS_NOTIFICATION, None
+            )
+            return True
+        except Exception:  # noqa: BLE001
+            return False
     if sys.platform != "win32":
         return False
     try:

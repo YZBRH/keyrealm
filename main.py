@@ -1034,6 +1034,7 @@ def _show_window():
     """
     if _window is None:
         return
+    logger.get_logger("main").debug("显示主窗口（托盘 / 重复启动）")
     # 先取快照：`show()` 自身可能触发 resize/restored 事件，别让事件把手里的状态改掉。
     was_maximized = _window_state["maximized"]
     was_minimized = _window_state["minimized"]
@@ -1235,6 +1236,18 @@ def main():
     # 注入 window 引用与关闭行为回调到 api 模块
     api.set_window(_window)
     api.set_close_callbacks(quit_cb=_quit_app, hide_cb=_hide_to_tray)
+
+    # 第二实例的唤醒通道（macOS）：必须在本进程进入 pywebview 主循环之前挂好，
+    # 回调由 AppKit 主队列派发，届时再显示窗口是安全的。
+    def _focus_from_second_instance() -> None:
+        log.info("收到重复启动请求，显示已有窗口")
+        _show_window()
+
+    try:
+        if single_instance.install_focus_listener(_focus_from_second_instance):
+            log.debug("已启用 macOS 重复启动唤醒监听")
+    except Exception as exc:  # noqa: BLE001 - 唤醒是增强功能，失败不影响启动
+        log.debug("启用重复启动唤醒失败：%s", exc)
 
     # 绑定关闭事件
     _window.events.closing += _on_closing
