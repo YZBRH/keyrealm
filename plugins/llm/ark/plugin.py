@@ -104,7 +104,7 @@ def list_models(data: dict, force: bool = False) -> list:
 _PROBE_MAX_CANDIDATES = 6
 
 
-def quota_probe(data: dict) -> Optional[dict]:
+def quota_probe(data: dict) -> dict | None:
     """欠费探测（凭据开关 ``probe_chat``，默认关）。
 
     **候选＝本插件 `list_models`**，也就是用户点「刷新模型列表」时看到的那一份：

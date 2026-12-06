@@ -30,7 +30,6 @@ import hashlib
 import hmac
 import json
 import re
-import time
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from typing import Any, Dict, Iterable, Mapping, Optional, Tuple

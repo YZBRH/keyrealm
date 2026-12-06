@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
-import socket
 from urllib.parse import unquote, urlsplit
 
 from backend.plugin_sdk import VerifyResult, guarded, log, mask_secret, proxy as sdk_proxy

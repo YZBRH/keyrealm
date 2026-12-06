@@ -14,7 +14,6 @@ from typing import Any, Callable
 
 from . import database as db
 from . import logger
-from . import plugin_manager
 from .redact import MIN_SECRET_LEN, redact_text, secrets_of
 
 _log = logger.get_logger(__name__)

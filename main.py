@@ -1160,7 +1160,7 @@ def run_web_mode(host: str = "127.0.0.1", port: int = 8766,
     return 0
 
 
-def _autostart_hidden(argv: Optional[list] = None) -> bool:
+def _autostart_hidden(argv: list[str] | None = None) -> bool:
     """开机自启时是否静默驻留托盘（关闭行为必须是「后台运行」）。"""
     args = sys.argv if argv is None else argv
     if "--autostart" not in args:

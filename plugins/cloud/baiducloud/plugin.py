@@ -52,7 +52,7 @@ import os
 import re
 import sys
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Any, Optional
+from typing import Optional
 
 from backend.plugin_sdk import (
     VerifyResult,

@@ -5,7 +5,6 @@ macOS 另外走 WebKit 的缓存类型（见 `_clear_cocoa_caches`），这里�
 
 运行：.venv/bin/python tests/test_webview_cache.py
 """
-import os
 import shutil
 import sys
 import tempfile

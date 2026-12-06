@@ -1,5 +1,4 @@
 """对话实测（quota_probe）：余额可用但对话失效时不能仍判 valid。"""
-import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
