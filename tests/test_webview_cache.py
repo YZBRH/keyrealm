@@ -1,6 +1,7 @@
 """构建版本变化时清理 WebView 缓存（backend/webview_cache.py）契约测试。
 
 只删 Cache / Code Cache / GPUCache 等缓存目录，必须保留 Local Storage 等偏好数据。
+macOS 另外走 WebKit 的缓存类型（见 `_clear_cocoa_caches`），这里用桩验证调用时机与失败重试。
 
 运行：.venv/bin/python tests/test_webview_cache.py
 """
@@ -64,6 +65,28 @@ def test_same_stamp_is_noop_and_new_stamp_clears_again():
 
     assert webview_cache.clear_if_build_changed(root, "v2") is True
     assert not cache.exists()
+
+
+def test_cocoa_cache_cleanup_every_launch():
+    """macOS 共享 WKWebView 数据仓库：每次启动都清缓存；失败不推进标记。"""
+    root = SANDBOX / "cocoa"
+    old = webview_cache._clear_cocoa_caches
+    calls = []
+    try:
+        webview_cache._clear_cocoa_caches = lambda: calls.append("ok") or 3
+        # 首次运行也要清：新数据目录可能读到旧副本的 index.html
+        assert webview_cache.clear_if_build_changed(root, "v1", cocoa=True) is True
+        assert calls == ["ok"]
+        assert webview_cache.clear_if_build_changed(root, "v2", cocoa=True) is True
+        assert calls == ["ok", "ok"]
+        assert (root / webview_cache.MARKER).read_text(encoding="utf-8") == "v2"
+
+        webview_cache._clear_cocoa_caches = lambda: calls.append("fail") or -1
+        assert webview_cache.clear_if_build_changed(root, "v3", cocoa=True) is False
+        assert (root / webview_cache.MARKER).read_text(encoding="utf-8") == "v2", \
+            "清理失败时标记必须留在旧值，下次启动重试"
+    finally:
+        webview_cache._clear_cocoa_caches = old
 
 
 def main():

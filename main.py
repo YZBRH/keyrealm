@@ -1191,7 +1191,9 @@ def main():
     # 构建版本变化（升级 / 测试版更新）时清掉 WebView 的页面/脚本缓存，
     # 否则可能后端已是新 commit、界面还停在旧版本。保留 Local Storage 等界面偏好。
     try:
-        webview_cache.clear_if_build_changed(db.DATA_DIR / "webview")
+        # 不传 webview_dir：默认走 <data>/webview，并顺带清理 macOS WKWebView 缓存
+        # （Cocoa 后端不认 storage_path，真实缓存不在 data/webview 下）。
+        webview_cache.clear_if_build_changed()
     except Exception as exc:  # noqa: BLE001 - 缓存清理失败不能影响启动
         log.debug("清理 WebView 缓存失败：%s", exc)
 

@@ -163,6 +163,10 @@ Keyrealm 可以在程序内检查并一键更新。**两种渠道的更新方式
   靠它也能把数据还原回来**（在「备份 → 导入」里选它，来自别的保险库时会再问当时的主密码）。
   **排除** `data/logs/`、`data/installed_plugins/` 与 **`data/webview/`**（后者是 WebView2 的
   用户数据目录，运行时被 WebView **独占**，一读就 `Permission denied`；它只是可再生的缓存）。
+  macOS 上 pywebview 的 Cocoa 后端**忽略 `storage_path`**，WKWebView 数据落在
+  `~/Library/WebKit/<进程名>`；该仓库按进程名全局共享，**不随 data_dir 走**。因此 macOS
+  每次启动都会清一次 `WKWebsiteDataTypeDiskCache` / `MemoryCache`（只清缓存、不碰
+  localStorage），避免新数据目录读到旧副本的 index.html。
 - **读不了的文件会被跳过而不是让备份失败**：更新前的备份失败会**直接挡住更新**，而读取失败
   多半只是文件被运行中的程序占用——跳过的条目会**如实汇总**在「已备份」的提示里（`N 个文件被占用已跳过`）。
 - **位置**：`data/backup/keyrealm-backup-<渠道>-<版本>-<时间戳>.zip`，**只保留一份**（新备份完整落盘后才删旧的）。
