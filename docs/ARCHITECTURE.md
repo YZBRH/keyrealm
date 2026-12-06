@@ -540,6 +540,10 @@ Web SSE 广播器。Web 模式下 `frontend/public/web-bridge.js` 把 `window.py
     `g_application_run() cannot acquire the default main context because it is already acquired
     by another thread!`。
 
+**刷新也分线程**：pywebview 的 JS API 在**工作线程**执行，解锁/锁定会从那里调到
+`tray.update_tray()`。macOS 的 NSStatusItem 只能在主线程改，故这一路用
+`AppHelper.callAfter(_update_icon)` 投递回主线程（Windows / Linux 仍直调）。
+
 托盘若没起来（集成失败 / 后端不支持 / Wayland 下没有托盘宿主），`tray.available()` 为假，
 此时**关闭窗口改为直接退出**——不能让窗口藏起来却没有托盘可以叫回。排障可用环境变量
 `KEYREALM_NO_TRAY=1` 一次运行跳过托盘。
