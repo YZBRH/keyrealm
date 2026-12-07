@@ -328,27 +328,56 @@ def _exe_name() -> str:
     return "Keyrealm.exe" if os.name == "nt" else "Keyrealm"
 
 
-def _launcher_path(root: Optional[Any] = None) -> Optional[Path]:
-    """当前发行布局里的启动器路径（``<入口>/Keyrealm``）；不是该布局返回 None。
+BUNDLE_DIR = "Keyrealm.app"
+BUNDLE_RUNTIME_REL = Path("Contents") / "Resources" / "runtime"
+BUNDLE_MACOS_REL = Path("Contents") / "MacOS"
 
-    只有「入口有启动器、且 ``runtime/<同名 exe>`` 存在」才算新布局。源码运行会回落到
-    原来的自更新方式。启动器可被用户改名：它会把真实路径经
+
+def _bundle_path(root: Optional[Any] = None) -> Optional[Path]:
+    """macOS 原生 .app 布局的 bundle 路径；不是该布局返回 None。"""
+    base = repo_root(root)
+    candidate = base / BUNDLE_DIR
+    if (candidate / BUNDLE_RUNTIME_REL / _exe_name()).is_file():
+        return candidate
+    try:
+        for entry in sorted(base.iterdir()):
+            if entry.suffix == ".app" and (entry / BUNDLE_RUNTIME_REL / _exe_name()).is_file():
+                return entry
+    except OSError:
+        pass
+    return None
+
+
+def _runtime_dir(root: Optional[Any] = None) -> Path:
+    """应用本体目录：macOS .app 的 Contents/Resources/runtime，或旧的 <入口>/runtime。"""
+    base = repo_root(root)
+    bundle = _bundle_path(base)
+    if bundle is not None:
+        return bundle / BUNDLE_RUNTIME_REL
+    return base / "runtime"
+
+
+def _launcher_path(root: Optional[Any] = None) -> Optional[Path]:
+    """当前发行布局里的启动器路径（入口根的 ``Keyrealm``）；不是该布局返回 None。
+
+    只有「入口有启动器、且有可用的运行时（``runtime/`` 或 macOS ``.app``）」才算新布局。
+    源码运行会回落到原来的自更新方式。启动器可被用户改名：它会把真实路径经
     ``KEYREALM_LAUNCHER`` 传给应用。
     """
     base = repo_root(root)
-    runtime_exe = base / "runtime" / _exe_name()
-    if not (base / "runtime").is_dir():
+    runtime_ok = (_runtime_dir(base) / _exe_name()).is_file()
+    if not runtime_ok:
         return None
     override = os.environ.get("KEYREALM_LAUNCHER", "").strip()
     if override:
         try:
             candidate = Path(override).resolve()
-            if candidate.is_file() and candidate.parent == base.resolve():
+            if candidate.is_file() and (base.resolve() in candidate.parents or candidate.parent == base.resolve()):
                 return candidate
         except OSError:
             pass
     launcher = base / _exe_name()
-    if launcher.is_file() and runtime_exe.is_file():
+    if launcher.is_file() and runtime_ok:
         return launcher
     return None
 
@@ -689,16 +718,112 @@ def extract_release_zip(zip_path: Path, app_dir: Path) -> dict:
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-def install_bundle(src: Path, root: Path) -> dict:
-    """把含 ``runtime/`` 的完整发行目录安装到 ``root``（启动器 + 运行时 + 插件）。
+def _source_bundle(src: Path) -> Optional[Path]:
+    """发行目录里的 macOS .app（含 Contents/Resources/runtime）；没有返回 None。"""
+    src = Path(src)
+    candidate = src / BUNDLE_DIR
+    if (candidate / BUNDLE_RUNTIME_REL).is_dir():
+        return candidate
+    try:
+        for entry in sorted(src.iterdir()):
+            if entry.suffix == ".app" and (entry / BUNDLE_RUNTIME_REL).is_dir():
+                return entry
+    except OSError:
+        pass
+    return None
 
-    只替换 ``runtime/`` 整个目录；``plugins/`` 合并（保留 ``.state.json``），``data/``
-    与配置文件一律不动。调用方必须保证应用已退出——Windows 下运行中的 exe/DLL 虽然可以
-    改名，但整个目录一起替换最干净。
+
+def _install_app_bundle(src: Path, root: Path, bundle_src: Path) -> dict:
+    """安装 macOS .app 布局（保留 .app 外壳，只换 runtime / 启动器 / 元数据）。"""
+    src, root = Path(src), Path(root)
+    exe_name = _exe_name()
+    src_runtime = bundle_src / BUNDLE_RUNTIME_REL
+    if not (src_runtime / exe_name).is_file():
+        return {"ok": False, "message": "更新包 .app 缺少 Contents/Resources/runtime 或应用本体"}
+
+    live_bundle = _bundle_path(root) or (root / bundle_src.name)
+    contents = live_bundle / "Contents"
+    live_runtime = contents / "Resources" / "runtime"
+    old = live_runtime.with_name("runtime.old")
+    shutil.rmtree(old, ignore_errors=True)
+    moved = False
+    if live_runtime.exists():
+        try:
+            os.replace(live_runtime, old)
+            moved = True
+        except OSError as exc:
+            return {"ok": False, "message": f"无法移动旧运行时：{exc}{_busy_hint(exc)}"}
+    try:
+        os.replace(src_runtime, live_runtime)
+    except OSError as exc:
+        if moved:
+            try:
+                os.replace(old, live_runtime)
+            except OSError:
+                pass
+        return {"ok": False, "message": f"安装运行时失败：{exc}{_busy_hint(exc)}"}
+
+    try:
+        # .app 元数据与图标（不含 runtime）。
+        (contents / "Resources").mkdir(parents=True, exist_ok=True)
+        (contents / "MacOS").mkdir(parents=True, exist_ok=True)
+        for name in ("Info.plist", "PkgInfo"):
+            source = bundle_src / "Contents" / name
+            if source.is_file():
+                shutil.copy2(source, contents / name)
+        src_resources = bundle_src / "Contents" / "Resources"
+        if src_resources.is_dir():
+            for entry in src_resources.iterdir():
+                if entry.name in ("runtime", "runtime.old"):
+                    continue
+                target = contents / "Resources" / entry.name
+                if entry.is_dir():
+                    shutil.copytree(entry, target, dirs_exist_ok=True)
+                elif entry.name != "runtime.old":
+                    shutil.copy2(entry, target)
+        src_wrapper = bundle_src / BUNDLE_MACOS_REL / exe_name
+        if src_wrapper.is_file():
+            shutil.copy2(src_wrapper, contents / "MacOS" / exe_name)
+        src_external = src / exe_name
+        if src_external.is_file():
+            shutil.copy2(src_external, root / exe_name)
+
+        # 用户内容：插件等（data / .app / 启动器单独处理）。
+        for entry in src.iterdir():
+            if entry.name in {bundle_src.name, "data", ".update-meta", exe_name}:
+                continue
+            target = root / entry.name
+            if entry.is_dir():
+                shutil.copytree(entry, target, dirs_exist_ok=True)
+            else:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(entry, target)
+        if os.name != "nt":
+            for target in (contents / "MacOS" / exe_name, live_runtime / exe_name):
+                try:
+                    target.chmod(target.stat().st_mode | 0o111)
+                except OSError:
+                    pass
+    except OSError as exc:
+        return {"ok": False, "message": f"安装配套文件失败：{exc}{_busy_hint(exc)}"}
+
+    shutil.rmtree(old, ignore_errors=True)
+    return {"ok": True}
+
+
+def install_bundle(src: Path, root: Path) -> dict:
+    """把含 ``runtime/``（或 macOS ``.app``）的完整发行目录安装到 ``root``。
+
+    只替换运行时；``plugins/`` 合并（保留 ``.state.json``），``data/`` 与配置文件一律不动。
+    调用方必须保证应用已退出——Windows 下运行中的 exe/DLL 虽然可以改名，但整个目录一起替换最干净。
     """
     src, root = Path(src), Path(root)
     exe_name = _exe_name()
-    runtime_src = src / "runtime"
+    bundle_src = _source_bundle(src)
+    if bundle_src is not None and (is_frozen() or _bundle_path(root) is not None):
+        return _install_app_bundle(src, root, bundle_src)
+    # 源码部署（没有 .app）：把 bundle 里的 runtime 当作旧的 runtime/ 安装，源码运行仍走 main.py。
+    runtime_src = (bundle_src / BUNDLE_RUNTIME_REL) if bundle_src is not None else (src / "runtime")
     if not (runtime_src / exe_name).is_file():
         return {"ok": False, "message": "更新包缺少 runtime/ 或其中没有可执行文件"}
 
@@ -729,6 +854,8 @@ def install_bundle(src: Path, root: Path) -> dict:
     try:
         for entry in src.iterdir():
             if entry.name in ("runtime", "data") or entry.name == exe_name:
+                continue
+            if bundle_src is not None and entry.name == bundle_src.name:
                 continue
             target = root / entry.name
             if entry.is_dir():
@@ -1375,6 +1502,22 @@ def make_backup(*, root: Optional[Any] = None, kind: str = "formal",
                     members.append(exe.name)
                 except OSError as exc:      # 可执行文件被占用（运行中）时同样只跳过
                     skipped.append(f"{exe.name}（{type(exc).__name__}）")
+            # macOS .app 外壳（不含体积巨大的 runtime/）：启动包装脚本 + Info.plist + 图标。
+            bundle = _bundle_path(root)
+            if bundle is not None:
+                for rel in (Path("Contents") / "MacOS" / _exe_name(),
+                            Path("Contents") / "Info.plist",
+                            Path("Contents") / "PkgInfo",
+                            Path("Contents") / "Resources" / "Keyrealm.icns"):
+                    item = bundle / rel
+                    if not item.is_file():
+                        continue
+                    arc = f"{bundle.name}/{rel.as_posix()}"
+                    try:
+                        zf.write(item, arc)
+                        members.append(arc)
+                    except OSError as exc:
+                        skipped.append(f"{arc}（{type(exc).__name__}）")
             cfg = root / "keyrealm.conf.json"
             if cfg.is_file():
                 try:
@@ -1474,11 +1617,11 @@ def _restore_backup(zip_path: Path, *, root: Optional[Any] = None) -> dict:
     if not zip_path.is_file():
         return {"ok": False, "message": f"备份文件不存在：{zip_path}"}
     runtime_restored = False
-    old_runtime = root / "runtime.old"
-    live_runtime = root / "runtime"
+    live_runtime = _runtime_dir(root)
+    old_runtime = live_runtime.with_name("runtime.old")
     if old_runtime.is_dir() and (old_runtime / _exe_name()).is_file():
         try:
-            failed_runtime = root / "runtime.bad"
+            failed_runtime = live_runtime.with_name("runtime.bad")
             shutil.rmtree(failed_runtime, ignore_errors=True)
             if live_runtime.exists():
                 os.replace(live_runtime, failed_runtime)   # 先改名，不直接删
@@ -1824,7 +1967,12 @@ def relaunch_app(*, root: Optional[Any] = None, prefer: str = "auto",
             argv.append("--gui")
         argv += extra
     elif exe.is_file():
-        argv = [str(exe)] + extra
+        bundle = _bundle_path(root) if is_frozen() else None
+        if bundle is not None:
+            # 走 LaunchServices：重启后的进程仍是系统登记的 Keyrealm.app（Dock / 菜单栏原生）。
+            argv = ["/usr/bin/open", "-a", str(bundle), "--args", *extra]
+        else:
+            argv = [str(exe)] + extra
     elif main_py.is_file():
         argv = [sys.executable, str(main_py)] + extra
     else:
@@ -2094,8 +2242,8 @@ def _install_staged(staging: Any, root: Path) -> dict:
     staging, root = Path(staging), Path(root)
     if not staging.is_dir():
         return {"ok": False, "message": "未找到构建产物（staging 目录不存在）"}
-    if not (staging / "runtime").is_dir():
-        return {"ok": False, "message": "构建产物缺少 runtime/（旧单文件布局已不再支持）"}
+    if not (staging / "runtime").is_dir() and _source_bundle(staging) is None:
+        return {"ok": False, "message": "构建产物缺少 runtime/ 或 macOS .app（旧单文件布局已不再支持）"}
     result = install_bundle(staging, root)
     if not result.get("ok"):
         return result

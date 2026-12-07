@@ -11,9 +11,10 @@
 > 源码运行时桌面窗口必须显式 `--gui`；冻结的桌面包双击无参数仍直接开窗口。
 > 源码无参数只打印启动方式。
 
-> **发行包布局**：根目录的 `Keyrealm` / `Keyrealm-CLI` 是启动器，应用本体在 `runtime/`。
-> 启动器把参数原样转交并透传退出码（脚本里的退出码判断不受影响）；移动或升级时请保持
-> `runtime/` 与启动器相邻。
+> **发行包布局**：Windows / Linux 与 CLI 包是「根目录启动器 + `runtime/`」。
+> **macOS 桌面版**双击 `Keyrealm.app` 启动（原生 Dock / 菜单栏身份）；根目录的 `Keyrealm`
+> 是外部启动器，`./Keyrealm --cli status` / `--web` / `--print-paths` 都走它，参数原样转交并透传退出码。
+> 移动或升级时请保持 `Keyrealm.app`、外部启动器与 `plugins/`、`data/` 同目录。
 >
 > **Windows 从终端调用桌面版**：`Keyrealm.exe` 是 GUI 子系统程序，启动器会附着父控制台并转发
 > `--cli` / `--help` 等输出。但 PowerShell / cmd 默认**不等待** GUI 程序，提示符可能先返回、

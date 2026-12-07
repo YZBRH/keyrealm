@@ -36,6 +36,11 @@ from typing import Optional
 
 RUNTIME_DIR = "runtime"
 RUNTIME_OLD = "runtime.old"
+# macOS 原生 .app 布局：启动器在 Contents/MacOS，应用本体在 Contents/Resources/runtime，
+# 用户内容（plugins/data/配置）仍在 .app 外面（入口目录）。CLI 版不用 .app。
+BUNDLE_DIR = "Keyrealm.app"
+BUNDLE_RUNTIME_REL = Path("Contents") / "Resources" / "runtime"
+BUNDLE_MACOS_REL = Path("Contents") / "MacOS"
 UPDATE_NEW = ".update-new"
 MAX_WAIT_SECONDS = 120.0
 MAX_FINISH_SECONDS = 180.0
@@ -59,9 +64,13 @@ _CLI_FLAGS = {"--cli", "--web", "--version", "-h", "--help", "--print-paths", "-
 # ── 基础路径 ──────────────────────────────────────────────
 
 def root_dir() -> Path:
-    """程序入口目录（启动器所在目录）。"""
+    """程序入口目录（启动器所在目录；macOS .app 内启动时是 .app 的父目录）。"""
     if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
+        exe = Path(sys.executable).resolve()
+        for parent in exe.parents:
+            if parent.suffix == ".app" and (parent / "Contents").is_dir():
+                return parent.parent
+        return exe.parent
     return Path(__file__).resolve().parent
 
 
@@ -95,16 +104,57 @@ def _executable_in(directory: Path) -> Optional[str]:
     return None
 
 
+def _bundle_path(root: Path) -> Optional[Path]:
+    """当前发行布局里的 .app 路径；不是 macOS bundle 布局返回 None。
+
+    先看启动器自己的可执行文件在哪个 ``.app`` 里（用户可能把 Keyrealm.app 改名）；
+    测试 / 非冻结调用方再按标准名 ``Keyrealm.app`` 找。
+    """
+    root = Path(root)
+    if getattr(sys, "frozen", False):
+        exe = Path(sys.executable).resolve()
+        for parent in exe.parents:
+            if parent.suffix == ".app" and parent.parent.resolve() == root.resolve():
+                return parent
+    candidate = root / BUNDLE_DIR
+    if (candidate / "Contents").is_dir():
+        return candidate
+    try:
+        for entry in sorted(root.iterdir()):
+            if entry.suffix == ".app" and (entry / "Contents" / "Resources" / "runtime").is_dir():
+                return entry
+    except OSError:
+        pass
+    return None
+
+
+def _runtime_dir(root: Path) -> Path:
+    """应用本体所在目录：macOS .app 的 Contents/Resources/runtime，或旧的 <入口>/runtime。"""
+    bundle = _bundle_path(root)
+    if bundle is not None:
+        return bundle / BUNDLE_RUNTIME_REL
+    return Path(root) / RUNTIME_DIR
+
+
+def _launcher_path(root: Path) -> Path:
+    """当前布局里的启动器路径（.app/Contents/MacOS 内，或旧的入口根目录）。"""
+    bundle = _bundle_path(root)
+    if bundle is not None:
+        macos = bundle / BUNDLE_MACOS_REL
+        return macos / (_executable_in(macos) or app_name())
+    return Path(root) / app_name()
+
+
 def runtime_name(root: Path) -> str:
     """应用可执行文件名。启动器被改名时，按 runtime/ 里的可执行文件回退。"""
-    root = Path(root)
-    if (root / RUNTIME_DIR / app_name()).is_file():
+    runtime = _runtime_dir(root)
+    if (runtime / app_name()).is_file():
         return app_name()
-    return _executable_in(root / RUNTIME_DIR) or app_name()
+    return _executable_in(runtime) or app_name()
 
 
 def app_exe(root: Path) -> Path:
-    return Path(root) / RUNTIME_DIR / runtime_name(root)
+    return _runtime_dir(root) / runtime_name(root)
 
 
 def _child_env(root: Path) -> dict:
@@ -112,7 +162,7 @@ def _child_env(root: Path) -> dict:
     # 应用要知道「用户内容在哪」：运行时自己在 runtime/ 下，默认会把 exe 同级当程序目录。
     env["KEYREALM_APP_DIR"] = str(root)
     # 启动器可能被用户改名；把真实入口路径告诉应用，更新/重启才能找对文件。
-    env["KEYREALM_LAUNCHER"] = str(Path(root) / app_name())
+    env["KEYREALM_LAUNCHER"] = str(_launcher_path(root))
     # onefile 启动器的临时解压目录不能漏给子进程（否则子进程会复用、并随启动器退出失效）。
     env.pop("KEYREALM_UPDATE_TOKEN", None)
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
@@ -311,12 +361,31 @@ def _trivial_argv(argv: list[str]) -> bool:
     return not argv or any(arg in ("-h", "--help", "--version", "--print-paths") for arg in argv)
 
 
-def _remove_old_files(old_runtime: Path, old_launcher: Path) -> None:
+def _remove_old_files(old_runtime: Path, *old_launchers: Path) -> None:
     shutil.rmtree(old_runtime, ignore_errors=True)
-    try:
-        old_launcher.unlink()
-    except OSError:
-        pass
+    for old_launcher in old_launchers:
+        try:
+            old_launcher.unlink()
+        except OSError:
+            pass
+
+
+def _old_launchers(root: Path) -> list[Path]:
+    """上一版启动器：.app 里的包装脚本 + 入口目录的外部启动器。"""
+    old = [_old_launcher_path(root)]
+    external = Path(root) / (app_name() + ".old")
+    if external != old[0]:
+        old.append(external)
+    return old
+
+
+def _old_runtime_dir(root: Path) -> Path:
+    """上一版运行时目录（与当前 runtime 同层，便于原子改名回滚）。"""
+    return _runtime_dir(root).with_name(RUNTIME_OLD)
+
+
+def _old_launcher_path(root: Path) -> Path:
+    return _launcher_path(root).with_name(app_name() + ".old")
 
 
 def _cleanup_old_after_start(root: Path, proc: subprocess.Popen, argv: list[str],
@@ -330,9 +399,9 @@ def _cleanup_old_after_start(root: Path, proc: subprocess.Popen, argv: list[str]
       自动重启的 CLI 往往只打印帮助就退出），此时同样清理；非 0 则保留回滚副本。
     """
     root = Path(root)
-    old_runtime = root / RUNTIME_OLD
-    old_launcher = root / (app_name() + ".old")
-    if not old_runtime.is_dir() and not old_launcher.exists():
+    old_runtime = _old_runtime_dir(root)
+    old_launchers = _old_launchers(root)
+    if not old_runtime.is_dir() and not any(p.exists() for p in old_launchers):
         return
 
     def _worker() -> None:
@@ -341,24 +410,24 @@ def _cleanup_old_after_start(root: Path, proc: subprocess.Popen, argv: list[str]
             rc = proc.poll()
             if rc is not None:
                 if rc == 0 and _one_shot_argv(argv) and not _trivial_argv(argv):
-                    _remove_old_files(old_runtime, old_launcher)
+                    _remove_old_files(old_runtime, *old_launchers)
                 return                    # 非 0 / 桌面版快速退出 → 保留回滚副本
             time.sleep(0.5)
         if proc.poll() is None:
-            _remove_old_files(old_runtime, old_launcher)
+            _remove_old_files(old_runtime, *old_launchers)
 
     threading.Thread(target=_worker, daemon=True).start()
 
 
 def _recover_runtime(root: Path) -> bool:
     """上次安装在两次 rename 之间被打断时，用 ``runtime.old/`` 把运行时换回来。"""
-    root = Path(root)
-    old = root / RUNTIME_OLD
+    old = _old_runtime_dir(Path(root))
+    live = old.with_name(RUNTIME_DIR)
     if not old.is_dir() or not _executable_in(old):
         return False
     try:
-        shutil.rmtree(root / RUNTIME_DIR, ignore_errors=True)
-        os.replace(old, root / RUNTIME_DIR)
+        shutil.rmtree(live, ignore_errors=True)
+        os.replace(old, live)
     except OSError:
         return False
     try:
@@ -385,9 +454,28 @@ def _app_data_dir(root: Path, argv: list[str]) -> Path:
     return Path(root) / "data"
 
 
+def _console_flags(argv: list[str]) -> bool:
+    """这次启动是否需要在当前终端里看到输出（CLI / Web / 帮助 / 路径）。"""
+    return any(arg in ("--cli", "--web", "--version", "-h", "--help",
+                       "--print-paths", "--self-update") for arg in argv)
+
+
 def run_app(root: Path, argv: list[str]) -> int:
     """启动 runtime 里的应用，透传退出码。"""
     root = Path(root)
+    # 正常 GUI 启动优先走 LaunchServices（open -a .app）：GUI 进程才是系统登记的 app，
+    # Dock 图标 / 菜单栏名称 / 激活行为都原生。CLI 等需要终端输出的仍直接 spawn。
+    bundle = _bundle_path(root)
+    if bundle is not None and not _console_flags(argv):
+        try:
+            subprocess.Popen(
+                ["/usr/bin/open", "-a", str(bundle), "--args", *argv],
+                env=_child_env(root), stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
+            return 0
+        except OSError:
+            pass
     target = app_exe(root)
     if not target.is_file() and _recover_runtime(root):
         target = app_exe(root)
@@ -426,7 +514,9 @@ def run_app(root: Path, argv: list[str]) -> int:
 
     # 桌面 GUI 刚启动就非 0 退出：多半是新运行时不可用。不自动回滚（库可能已经迁移），
     # 但把回滚副本位置与恢复方式明确告诉用户。
-    old_launcher = root / (app_name() + ".old")
+    old_launcher = _old_launcher_path(root)
+    old_runtime = _old_runtime_dir(root)
+    live_runtime = old_runtime.with_name(RUNTIME_DIR)
     if (rc != 0 and time.monotonic() - started < 6.0
             and "cli" not in app_name().lower()
             and all(arg in ("--gui", "--autostart") for arg in argv)):
@@ -434,12 +524,12 @@ def run_app(root: Path, argv: list[str]) -> int:
         backup_hint = (
             f"1) 解压 {data_dir / 'backup'} 内最新的 keyrealm-backup-*.zip 覆盖程序目录"
             f"（若数据目录是自定义的，把备份里的 data/ 解到该目录）；\n")
-        if _executable_in(root / RUNTIME_OLD):
+        if _executable_in(old_runtime):
             message = (
                 f"Keyrealm 启动失败（退出码 {rc}）。\n\n"
                 f"回滚到上一版本：关闭本窗口后——\n"
                 f"{backup_hint}"
-                f"2) 把 {root / RUNTIME_OLD} 改名为 {root / RUNTIME_DIR}；\n"
+                f"2) 把 {old_runtime} 改名为 {live_runtime}；\n"
                 f"3) 重新启动 Keyrealm。"
             )
         elif old_launcher.is_file():
@@ -448,7 +538,7 @@ def run_app(root: Path, argv: list[str]) -> int:
                 f"Keyrealm 启动失败（退出码 {rc}）。\n\n"
                 f"回滚到上一版本：关闭本窗口后——\n"
                 f"{backup_hint}"
-                f"2) 把 {old_launcher} 改名为 {root / app_name()}；\n"
+                f"2) 把 {old_launcher} 改名为 {_launcher_path(root)}；\n"
                 f"3) 重新启动 Keyrealm。"
             )
         else:
@@ -465,7 +555,7 @@ def run_app(root: Path, argv: list[str]) -> int:
     # CLI 命令通常瞬间退出，上面的后台线程可能来不及清理就被进程退出杀掉；
     # 退出码 0 已能证明新运行时可用，这里同步清理（桌面版仍交给后台线程）。
     if rc == 0 and _one_shot_argv(argv) and not _trivial_argv(argv):
-        _remove_old_files(root / RUNTIME_OLD, root / (app_name() + ".old"))
+        _remove_old_files(old_runtime, *_old_launchers(root))
     return rc
 
 
@@ -607,13 +697,184 @@ def _extract_zip(zip_path: Path, dest: Path) -> None:
                     pass
 
 
+def _source_bundle(src: Path) -> Optional[Path]:
+    """发行目录里的 macOS .app（含 Contents/Resources/runtime）；没有返回 None。"""
+    src = Path(src)
+    candidate = src / BUNDLE_DIR
+    if (candidate / BUNDLE_RUNTIME_REL).is_dir():
+        return candidate
+    try:
+        for entry in sorted(src.iterdir()):
+            if entry.suffix == ".app" and (entry / BUNDLE_RUNTIME_REL).is_dir():
+                return entry
+    except OSError:
+        pass
+    return None
+
+
+def _install_bundle_layout(src: Path, root: Path, bundle_src: Path,
+                           running_exe: Optional[Path]) -> None:
+    """安装 macOS 原生 .app 布局：只替换 Contents/Resources/runtime 与 Contents/MacOS 启动器。
+
+    用户内容（``plugins/`` / ``data/`` / 配置文件）在 .app 外面，原样保留。
+    """
+    src, root = Path(src), Path(root)
+    src_runtime = bundle_src / BUNDLE_RUNTIME_REL
+    bundle_app = _executable_in(src_runtime)
+    if not bundle_app:
+        raise RuntimeError("更新包 .app 里没有 Contents/Resources/runtime 或找不到应用本体")
+
+    live_bundle = _bundle_path(root) or (root / bundle_src.name)
+    contents = live_bundle / "Contents"
+    live_runtime = contents / "Resources" / "runtime"
+    src_launcher_name = _executable_in(bundle_src / BUNDLE_MACOS_REL)
+    if not src_launcher_name:
+        raise RuntimeError("更新包 .app 里没有 Contents/MacOS 启动器")
+    live_wrapper = contents / "MacOS" / src_launcher_name
+    live_external = Path(running_exe) if running_exe else (root / app_name())
+
+    # 1) 用户内容先合并（.app 本体 / data / meta / 正在运行的启动器单独处理）。
+    for entry in src.iterdir():
+        if entry.name in {bundle_src.name, "data", ".update-meta"}:
+            continue
+        if entry.name == live_external.name:
+            continue                      # 启动器必须 rename 换，不能原地覆盖运行中的文件
+        target = root / entry.name
+        if entry.is_dir():
+            shutil.copytree(entry, target, dirs_exist_ok=True)
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(entry, target)
+
+    # 2) Info.plist / PkgInfo / 图标等元数据；runtime 目录由下一步原子替换。
+    (contents / "Resources").mkdir(parents=True, exist_ok=True)
+    (contents / "MacOS").mkdir(parents=True, exist_ok=True)
+    for name in ("Info.plist", "PkgInfo"):
+        source = bundle_src / "Contents" / name
+        if source.is_file():
+            shutil.copy2(source, contents / name)
+    src_resources = bundle_src / "Contents" / "Resources"
+    if src_resources.is_dir():
+        for entry in src_resources.iterdir():
+            if entry.name in (RUNTIME_DIR, RUNTIME_OLD):
+                continue
+            target = contents / "Resources" / entry.name
+            if entry.is_dir():
+                shutil.copytree(entry, target, dirs_exist_ok=True)
+            else:
+                shutil.copy2(entry, target)
+    # 新启动器先写 .new；运行中的启动器不能原地覆盖。
+    staged = live_wrapper.with_name(live_wrapper.name + ".new")
+    try:
+        staged.unlink()
+    except OSError:
+        pass
+    shutil.copy2(bundle_src / BUNDLE_MACOS_REL / src_launcher_name, staged)
+    # 外部启动器（CLI / 更新的入口）也要更新；它正被当前进程占用，先写 .new 再 rename。
+    # 源包里的外部启动器固定叫 Keyrealm（用户可能把 **运行中的** 启动器改名了）。
+    src_external = src / "Keyrealm"
+    if not src_external.is_file():
+        src_external = src / ("Keyrealm.exe" if os.name == "nt" else "Keyrealm")
+    staged_external = live_external.with_name(live_external.name + ".new")
+    if src_external.is_file():
+        try:
+            staged_external.unlink()
+        except OSError:
+            pass
+        shutil.copy2(src_external, staged_external)
+
+    # 3) 提交点：整体替换 runtime。
+    old = live_runtime.with_name(RUNTIME_OLD)
+    shutil.rmtree(old, ignore_errors=True)
+    moved = False
+    if live_runtime.exists():
+        try:
+            os.replace(live_runtime, old)
+            moved = True
+        except OSError:
+            staged.unlink(missing_ok=True)
+            raise
+    try:
+        os.replace(src_runtime, live_runtime)
+    except OSError:
+        if moved:
+            try:
+                os.replace(old, live_runtime)
+            except OSError:
+                pass
+        staged.unlink(missing_ok=True)
+        raise
+
+    # 4) 换 .app 包装脚本与外部启动器；失败则回滚 runtime。
+    aside = live_wrapper.with_name(live_wrapper.name + ".old")
+    try:
+        aside.unlink()
+    except OSError:
+        pass
+    replaced_wrapper = False
+    aside_external = live_external.with_name(live_external.name + ".old")
+    replaced_external = False
+    try:
+        if live_wrapper.is_file():
+            os.replace(live_wrapper, aside)
+            replaced_wrapper = True
+        os.replace(staged, live_wrapper)
+        if staged_external.is_file():
+            try:
+                aside_external.unlink()
+            except OSError:
+                pass
+            if live_external.is_file():
+                os.replace(live_external, aside_external)
+                replaced_external = True
+            os.replace(staged_external, live_external)
+    except OSError:
+        if replaced_wrapper:
+            try:
+                os.replace(aside, live_wrapper)
+            except OSError:
+                pass
+        if replaced_external:
+            try:
+                os.replace(aside_external, live_external)
+            except OSError:
+                pass
+        failed = contents / "Resources" / "runtime.bad"
+        shutil.rmtree(failed, ignore_errors=True)
+        try:
+            if live_runtime.exists():
+                os.replace(live_runtime, failed)
+            os.replace(old, live_runtime)
+            shutil.rmtree(failed, ignore_errors=True)
+        except OSError:
+            pass
+        raise
+
+    if os.name != "nt":
+        for target in (live_wrapper, live_external, live_runtime / bundle_app):
+            try:
+                target.chmod(target.stat().st_mode | 0o111)
+            except OSError:
+                pass
+
+
 def install_bundle(src: Path, root: Path, *, running_exe: Optional[Path] = None) -> None:
-    """把 ``src``（含 ``runtime/``）安装到 ``root``，替换整个运行时目录。
+    """把 ``src``（含 ``runtime/`` 或 macOS ``.app``）安装到 ``root``，替换运行时目录。
 
     调用方必须保证应用已经退出：Windows 下用中的 DLL 不能被覆盖，而重命名一个
     已退出进程的目录是安全的。用户内容（``plugins/`` / ``data/`` / 配置文件）不受影响。
     """
     src, root = Path(src), Path(root)
+    bundle_src = _source_bundle(src)
+    if bundle_src is not None:
+        _install_bundle_layout(src, root, bundle_src, running_exe)
+        # 更新元数据（version.json / migrations）
+        try:
+            if (src / ".update-meta").is_dir():
+                shutil.copytree(src / ".update-meta", root / ".update-meta", dirs_exist_ok=True)
+        except OSError as exc:
+            print(f"更新元数据复制失败（不影响运行）：{exc}", file=sys.stderr, flush=True)
+        return
     src_runtime = src / RUNTIME_DIR
     # 包里的应用名以包内 runtime/ 为准：启动器被改名后，包里的可执行文件仍是原名。
     bundle_app = _executable_in(src_runtime)
@@ -782,20 +1043,26 @@ def _restored_proxy_env() -> dict:
 def _relaunch_app(root: Path, data_dir: Path, request: dict) -> bool:
     """收尾成功后重启应用（此时启动器已释放单实例锁）。"""
     root, data_dir = Path(root), Path(data_dir)
-    exe = root / app_name()
+    exe = _launcher_path(root)
     if not exe.is_file():
         return False
     relaunch = request.get("relaunch") if isinstance(request, dict) else None
     argv = [str(arg) for arg in ((relaunch or {}).get("argv") or [])]
     env = {**_child_env(root), **_restored_proxy_env()}
+    bundle = _bundle_path(root)
+    if bundle is not None:
+        # 重启也走 LaunchServices，避免更新后变成「外部启动器 spawn 的子进程」而丢失
+        # 系统 app 身份（Dock / 菜单栏会退回普通进程）。
+        argv = ["/usr/bin/open", "-a", str(bundle), "--args", *argv]
     try:
         log = _log_file(data_dir, "relaunch")
         sink = open(log, "ab")
     except OSError:
         return False
     try:
+        command = argv if bundle is not None else [str(exe), *argv]
         subprocess.Popen(
-            [str(exe), *argv], cwd=str(root), env=env,
+            command, cwd=str(root), env=env,
             stdin=subprocess.DEVNULL, stdout=sink, stderr=sink,
             **_detached_kwargs(),
         )
@@ -854,7 +1121,7 @@ def apply_update(root: Path, argv: list[str]) -> int:
                 _write_status(data_dir, {"phase": "install", "ok": None, "kind": kind,
                                          "message": "安装新版本…"})
 
-            install_bundle(src, root, running_exe=root / app_name())
+            install_bundle(src, root, running_exe=_launcher_path(root))
             if extracted:
                 shutil.rmtree(root / UPDATE_NEW, ignore_errors=True)
             elif src is not None and src.parent == root:
@@ -939,10 +1206,17 @@ def _show_error_box(message: str) -> None:
             return
         cmds = []
         if sys.platform == "darwin":
-            cmds.append(["osascript", "-e",
-                         f'display alert "Keyrealm" message {json.dumps(message)}'])
+            # 消息必须作为 **argv** 传给 osascript，不能拼进 AppleScript 字面量：
+            # json.dumps 会把中文转成 \uXXXX，而 AppleScript 不认这种转义（直接语法错误，
+            # 弹窗根本不会出现）；换行 / 反斜杠的转义规则也与 JSON 不同。
+            script = (
+                'on run argv\n'
+                'display alert "Keyrealm" message (item 1 of argv)\n'
+                'end run'
+            )
+            cmds.append(["osascript", "-e", script, "--", message])
         elif sys.platform.startswith("linux"):
-            cmds.append(["notify-send", "Keyrealm", message])
+            cmds.append(["notify-send", "--", "Keyrealm", message])
             cmds.append(["zenity", "--error", f"--text={message}"])
         for cmd in cmds:
             try:

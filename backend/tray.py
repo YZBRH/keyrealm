@@ -273,7 +273,20 @@ def available() -> bool:
 
 
 def update_tray():
-    """刷新托盘图标状态"""
+    """刷新托盘图标状态。
+
+    AppKit 的 UI 操作必须在主线程：macOS 上 pywebview 的 JS API 在**工作线程**里执行，
+    解锁 / 锁定都会从那里调到本函数，直接改 NSStatusItem 会有崩溃风险。这里在 macOS
+    上把刷新投递回主线程（``AppHelper.callAfter``），Windows / Linux 保持原行为。
+    """
+    if sys.platform == "darwin" and threading.current_thread() is not threading.main_thread():
+        try:
+            from PyObjCTools import AppHelper  # pyobjc，随 pywebview 一并装上
+        except Exception:  # noqa: BLE001 - 拿不到就退回直调，至少不丢刷新
+            _update_icon()
+            return
+        AppHelper.callAfter(_update_icon)
+        return
     _update_icon()
 
 

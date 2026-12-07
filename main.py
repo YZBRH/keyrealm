@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import os
 import secrets
+import shutil
 import sys
 import threading
 import webbrowser
@@ -1034,6 +1035,7 @@ def _show_window():
     """
     if _window is None:
         return
+    logger.get_logger("main").debug("显示主窗口（托盘 / 重复启动）")
     # 先取快照：`show()` 自身可能触发 resize/restored 事件，别让事件把手里的状态改掉。
     was_maximized = _window_state["maximized"]
     was_minimized = _window_state["minimized"]
@@ -1058,6 +1060,39 @@ def _show_window():
 
 def _lock_vault():
     api.lock_vault()
+
+
+def _cleanup_macos_old_bundle() -> None:
+    """macOS .app：新实例正常跑起来后，清掉上一版 runtime / 包装脚本 / 外部启动器。
+
+    更新由外部启动器或交棒进程完成，它们只能把旧目录改名保留；如果用户平时双击
+    ``Keyrealm.app``，外部启动器不会参与这次启动，清理就必须由新应用自己补上。
+    延迟由调用方处理（见 main()）。
+    """
+    if sys.platform != "darwin" or not is_frozen():
+        return
+    exe = Path(sys.executable).resolve()
+    bundle = None
+    for parent in exe.parents:
+        if parent.suffix == ".app" and (parent / "Contents").is_dir():
+            bundle = parent
+            break
+    if bundle is None:
+        return
+    root = bundle.parent
+    targets = [
+        bundle / "Contents" / "Resources" / "runtime.old",
+        bundle / "Contents" / "MacOS" / (exe.name + ".old"),
+        root / (exe.name + ".old"),
+    ]
+    for target in targets:
+        try:
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
+                target.unlink()
+        except OSError:
+            pass
 
 
 def _quit_app():
@@ -1159,7 +1194,109 @@ def run_web_mode(host: str = "127.0.0.1", port: int = 8766,
     return 0
 
 
-def _autostart_hidden(argv: Optional[list] = None) -> bool:
+def _patch_macos_native_hooks() -> None:
+    """补齐 pywebview 没做的 macOS 原生行为：Cmd+Q 退出、Dock 点击回窗口、窗口菜单。"""
+    if sys.platform != "darwin":
+        return
+    try:
+        from AppKit import NSApp, NSMenu, NSMenuItem
+        from PyObjCTools import AppHelper
+        from webview.platforms import cocoa
+    except Exception:  # noqa: BLE001 - 没有 Cocoa / pyobjc 时保持原样
+        return
+
+    try:
+        app_delegate = cocoa.BrowserView.AppDelegate
+        original_terminate = app_delegate.applicationShouldTerminate_
+
+        def _terminate(self, app):
+            # Cmd+Q / Dock「退出」必须退出；窗口关闭行为（询问/后台）只应作用于 **窗口** 的关闭。
+            global _quitting
+            _quitting = True
+            return original_terminate(self, app)
+
+        def _reopen(self, app, has_visible_windows):
+            # 点 Dock 图标：窗口隐藏/最小化时把它叫回来（原生 app 的常见行为）。
+            _show_window()
+            return True
+
+        app_delegate.applicationShouldTerminate_ = _terminate
+        app_delegate.applicationShouldHandleReopen_hasVisibleWindows_ = _reopen
+    except Exception:  # noqa: BLE001 - pywebview 版本差异：补丁失败不影响启动
+        return
+
+    def _apply_window_chrome() -> None:
+        """标题栏透明 + 内容延伸到 traffic lights 下方（现代 macOS 原生观感）。"""
+        try:
+            import AppKit
+            from AppKit import (NSWindowStyleMaskFullSizeContentView,
+                                NSWindowTitleHidden)
+        except Exception:  # noqa: BLE001 - 旧系统/常量缺失
+            return
+        for view in list(cocoa.BrowserView.instances.values()):
+            try:
+                window = view.window
+                mask = window.styleMask() | NSWindowStyleMaskFullSizeContentView
+                textured = getattr(AppKit, "NSTexturedBackgroundWindowMask", 0)
+                if textured:
+                    mask &= ~textured
+                window.setStyleMask_(mask)
+                window.setTitlebarAppearsTransparent_(True)
+                window.setTitleVisibility_(NSWindowTitleHidden)
+                # frameless 在 pywebview 里会隐藏红绿灯；这是深色 HUD 界面，但窗口控件仍要原生。
+                for button in (
+                    getattr(AppKit, "NSWindowCloseButton", 0),
+                    getattr(AppKit, "NSWindowMiniaturizeButton", 1),
+                    getattr(AppKit, "NSWindowZoomButton", 2),
+                ):
+                    try:
+                        window.standardWindowButton_(button).setHidden_(False)
+                    except Exception:  # noqa: BLE001
+                        pass
+                try:
+                    window.setTitlebarSeparatorStyle_(
+                        getattr(AppKit, "NSTitlebarSeparatorStyleNone")
+                    )
+                except Exception:  # noqa: BLE001 - macOS 11 之前没有这个 API
+                    pass
+                window.setMovableByWindowBackground_(True)
+            except Exception:  # noqa: BLE001
+                continue
+
+    def _add_window_menu() -> None:
+        try:
+            menu = NSApp.mainMenu()
+            if menu is None:
+                return
+            window_menu = NSMenu.alloc().init()
+            window_menu.setTitle_("窗口")
+            top = NSMenuItem.alloc().init()
+            top.setTitle_("窗口")
+            top.setSubmenu_(window_menu)
+            menu.addItem_(top)
+
+            window_menu.addItemWithTitle_action_keyEquivalent_(
+                "最小化", "performMiniaturize:", "m")
+            window_menu.addItemWithTitle_action_keyEquivalent_(
+                "关闭", "performClose:", "w")
+            window_menu.addItemWithTitle_action_keyEquivalent_(
+                "缩放", "performZoom:", "")
+            window_menu.addItem_(NSMenuItem.separatorItem())
+            front = window_menu.addItemWithTitle_action_keyEquivalent_(
+                "全部置于前面", "arrangeInFront:", "")
+            front.setTarget_(NSApp)
+        except Exception:  # noqa: BLE001 - 菜单补丁失败不影响启动
+            pass
+
+    # 等 pywebview 在 first_show 里建好主菜单、进入主循环后再补窗口外观 / Window 菜单。
+    def _after_start() -> None:
+        _apply_window_chrome()
+        _add_window_menu()
+
+    AppHelper.callAfter(_after_start)
+
+
+def _autostart_hidden(argv: list[str] | None = None) -> bool:
     """开机自启时是否静默驻留托盘（关闭行为必须是「后台运行」）。"""
     args = sys.argv if argv is None else argv
     if "--autostart" not in args:
@@ -1178,6 +1315,7 @@ def main():
     from backend import tray as _tray
 
     tray = _tray
+    _patch_macos_native_hooks()
 
     # 单实例闸门：已经有实例在跑时，把它的窗口拉到前台然后自己退出，而不是再起一套。
     # 放在最前面（日志都还没配），因为重复启动不该产生任何副作用（连日志都不写）。
@@ -1190,7 +1328,9 @@ def main():
     # 构建版本变化（升级 / 测试版更新）时清掉 WebView 的页面/脚本缓存，
     # 否则可能后端已是新 commit、界面还停在旧版本。保留 Local Storage 等界面偏好。
     try:
-        webview_cache.clear_if_build_changed(db.DATA_DIR / "webview")
+        # 不传 webview_dir：默认走 <data>/webview，并顺带清理 macOS WKWebView 缓存
+        # （Cocoa 后端不认 storage_path，真实缓存不在 data/webview 下）。
+        webview_cache.clear_if_build_changed()
     except Exception as exc:  # noqa: BLE001 - 缓存清理失败不能影响启动
         log.debug("清理 WebView 缓存失败：%s", exc)
 
@@ -1230,11 +1370,33 @@ def main():
         resizable=True,
         confirm_close=False,
         hidden=start_hidden,
+        # macOS：从创建时就用无边框 + 全尺寸内容，避免「先有原生标题栏、再加 styleMask」
+        # 导致 WebView 仍停在标题栏下面（灰色条）。红绿灯在下面的原生钩子里重新显示。
+        frameless=sys.platform == "darwin",
+        # 原生壳的标题栏透明，内容铺到顶部：先用默认深色底，避免首帧白闪。
+        background_color="#09090b" if sys.platform == "darwin" else "#FFFFFF",
     )
 
     # 注入 window 引用与关闭行为回调到 api 模块
     api.set_window(_window)
     api.set_close_callbacks(quit_cb=_quit_app, hide_cb=_hide_to_tray)
+
+    if sys.platform == "darwin":
+        timer = threading.Timer(8.0, _cleanup_macos_old_bundle)
+        timer.daemon = True
+        timer.start()
+
+    # 第二实例的唤醒通道（macOS）：必须在本进程进入 pywebview 主循环之前挂好，
+    # 回调由 AppKit 主队列派发，届时再显示窗口是安全的。
+    def _focus_from_second_instance() -> None:
+        log.info("收到重复启动请求，显示已有窗口")
+        _show_window()
+
+    try:
+        if single_instance.install_focus_listener(_focus_from_second_instance):
+            log.debug("已启用 macOS 重复启动唤醒监听")
+    except Exception as exc:  # noqa: BLE001 - 唤醒是增强功能，失败不影响启动
+        log.debug("启用重复启动唤醒失败：%s", exc)
 
     # 绑定关闭事件
     _window.events.closing += _on_closing

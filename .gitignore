@@ -21,6 +21,8 @@ release/
 /runtime.bad/
 /runtime.new/
 /.runtime-new/
+/.app-new/
+/Keyrealm.app.old/
 /.update-meta/
 /.update-new/
 # 构建产物默认落**仓库根**（.git 同级）：可执行文件本身，以及覆盖前的回滚副本 .old。
