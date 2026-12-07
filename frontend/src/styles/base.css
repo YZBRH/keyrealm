@@ -173,6 +173,26 @@ body {
   z-index: 1;
 }
 
+/* macOS 原生标题栏：窗口用 fullSizeContentView + 透明标题栏，内容铺到 traffic lights
+   下方。顶部 28px 是标题栏安全区（保持背景透出），页面高度改为 100% 以适配。 */
+html[data-macos] #app {
+  padding-top: 28px;
+}
+html[data-macos] .layout,
+html[data-macos] .auth-screen {
+  height: 100%;
+}
+html[data-macos] body::before {
+  content: '';
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 28px;
+  z-index: 2;
+  -webkit-app-region: drag;
+}
+
 * {
   box-sizing: border-box;
 }

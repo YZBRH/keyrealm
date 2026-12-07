@@ -22,6 +22,13 @@ import { initTheme } from '@/theme/applyTheme'
 // 从而在同优先级下压住 Element Plus 的默认样式。提前会导致大面积覆盖失效。
 import '@/styles/index.css'
 
+// macOS 原生壳：生产版桌面 WebView 里给 <html> 打标，CSS 据此预留标题栏安全区
+// （标题栏透明、内容延伸到 traffic lights 下方）。Web 模式有 __KEYREALM_WEB__，dev 浏览器
+// 走 Vite，二者都不加。
+if (!window.__KEYREALM_WEB__ && !import.meta.env.DEV && /Mac/.test(navigator.userAgent)) {
+  document.documentElement.dataset.macos = '1'
+}
+
 async function bootstrap() {
   // 开发模式下若没有 pywebview，安装内存 Mock 后端，便于浏览器中联调。
   if (import.meta.env.DEV) {
