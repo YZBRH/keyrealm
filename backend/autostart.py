@@ -66,6 +66,13 @@ def launch_argv() -> list[str]:
     「关闭主窗口时」的默认行为决定是否静默驻留托盘。
     """
     if is_frozen():
+        # macOS .app：用 LaunchServices 打开（原生 Dock / 菜单栏身份），并把 --autostart
+        # 作为 app 参数传进去。直接 exec bundle 里的 runtime 也能跑，但不会走 LaunchServices。
+        if sys.platform == "darwin":
+            exe = Path(sys.executable).resolve()
+            for parent in exe.parents:
+                if parent.suffix == ".app" and (parent / "Contents").is_dir():
+                    return ["/usr/bin/open", "-a", str(parent), "--args", "--autostart"]
         override = os.environ.get("KEYREALM_LAUNCHER", "").strip()
         if override:
             try:

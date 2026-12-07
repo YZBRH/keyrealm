@@ -105,11 +105,11 @@
 崩溃/被强杀后留下陈旧锁**），其它平台用**程序入口目录**的 `data/.instance.lock` 上的 `fcntl.flock`
 （与可配置的数据目录无关）。
 取不到锁说明已有实例在跑：第二套进程**不创建界面**，而是把已有窗口拉到前台，然后自己退出——
-用户感知上就是「双击 exe 就出来了」。拉前台分平台：Windows 用 `FindWindowW("Keyrealm")` +
-`ShowWindow` + `SetForegroundWindow`；macOS 下本程序是**没有 .app bundle 的普通可执行文件**，
-系统不为它注册可激活的应用身份（`NSRunningApplication.activateWithOptions_` 返回成功却无效），
-所以改用本机分布式通知 `com.keyrealm.app.focus`：第一实例在窗口创建后调
-`install_focus_listener()`，由 AppKit 主队列回调 `_show_window()`；第二实例只发通知。
+用户感知上就是「双击就出来了」。拉前台分平台：Windows 用 `FindWindowW("Keyrealm")` +
+`ShowWindow` + `SetForegroundWindow`。macOS 桌面版本身是原生 `Keyrealm.app`，再次 `open` 时
+LaunchServices 会直接激活已有实例；只有「外部启动器直接 spawn runtime / 旧布局」这种没有
+LaunchServices app 身份的路径，才用本机分布式通知 `com.keyrealm.app.focus`（第一实例在窗口创建后
+调 `install_focus_listener()`，由 AppKit 主队列回调 `_show_window()`）。
 拿不到句柄/目录不可写等意外一律**放行**（宁可多开，也不能让应用起不来）。
 互斥检查放在 `logger.setup_logging()` 之前，因为重复启动不该产生任何副作用；而
 `--print-paths` 这个调试分支在 `main()` 之外，不受影响。
@@ -701,6 +701,16 @@ machine-id + 用户 + 数据目录派生的本机绑定加密文件（仅防跨�
 **菜单项与「关闭按钮」共用同一套函数**，所以「关闭窗口时后台运行」和「点托盘最小化」走的是同一条
 路径——轻量模式的释放也因此对两者同时生效。
 
+**macOS 原生钩子**（`_patch_macos_native_hooks()`，仅桌面模式、导入 webview 后、before start）：
+pywebview 的 AppDelegate 没处理「退出」与「Dock 重开」的语义，这里补上——
+- `applicationShouldTerminate_` 先置 `_quitting=True`，让 Cmd+Q / Dock「退出」不被
+  `close_action=ask/background` 的窗口关闭逻辑拦住（窗口关闭策略只作用于窗口，不作用于退出）；
+- `applicationShouldHandleReopen_hasVisibleWindows_` 调 `_show_window()`，点 Dock 图标能唤回隐藏/最小化窗口；
+- 主循环启动后补一个原生「窗口」菜单：Cmd+M 最小化、Cmd+W 关闭、缩放、全部置于前面；
+- 窗口改用 `NSFullSizeContentView` + 透明标题栏 + 隐藏标题文字，内容铺到 traffic lights 下方；
+  前端在 `html[data-macos]` 下预留 28px 标题栏安全区（`#app` padding + 顶层 drag strip），
+  `.layout` / `.auth-screen` 改用 100% 高度，背景与主题自然贴合。
+
 **轻量模式（`settings.light_mode`）**。开启后，隐藏窗口时额外调用 `_release_page()`：
 `Window.load_html(<占位页>)` 把当前文档换成一张几十行的静态 HTML，**释放整个 SPA 的 DOM / JS 堆 /
 组件实例**；再次显示时 `_restore_page()` 用 `Window.load_url(_app_url)` 重新加载前端。
@@ -792,12 +802,15 @@ machine-id + 用户 + 数据目录派生的本机绑定加密文件（仅防跨�
 POSIX 走 `start_new_session`）→ **确认子进程起来之后**才调 `_close_quit_cb()`（= `main._quit_app`）退出。
 
 **启动器安装**：启动器**抢应用的单实例锁**（拿到 = 应用已退出）并一直持有 → 把包解到
-`.update-new/` → 合并 `plugins/` → 启动器写到 `.new` 暂存 → **把 `runtime/` 改名为 `runtime.old/`、
+`.update-new/` → 合并 `plugins/` → 启动器写到 `.new` 暂存 → **把 runtime 改名为 `runtime.old/`、
 新运行时 rename 到 `runtime/`（提交点）** → 原子换启动器 → 复制 `.update-meta/` → 以
 `runtime/Keyrealm --self-update finish <渠道> --no-lock --no-restart` 起**新运行时**收尾
 （`updater.finish_update`：只做数据库迁移；锁由启动器持有）。收尾成功后启动器**释放锁**、
 再直接拉起新应用；全程不会有第二个实例插进「应用已退出 → 替换 → 迁移」的窗口。
-启动器不在 `runtime/` 里运行，所以能安全替换整个目录；应用本体从磁盘直接加载，不再每次启动解压整包。
+启动器不在 runtime 里运行，所以能安全替换整个目录；应用本体从磁盘直接加载，不再每次启动解压整包。
+macOS 的 runtime 在 `Keyrealm.app/Contents/Resources/runtime/`，启动器在 `.app` 外面；安装时替换
+`Contents/Resources/runtime` 与 `.app` 包装脚本，重启用 `open -a Keyrealm.app`（保持原生 app 身份）。
+新应用启动 8 秒后自动清理 `runtime.old` / 包装脚本 `.old` / 外部启动器 `.old`。
 
 **源码运行路径**：`main.py --self-update` 直接跑 `updater.apply_update()`，脚本首步
 `wait_for_app_exit()` 轮询 `single_instance.acquire()`（拿不到锁 = 应用还在跑）；它同时**占住锁**
@@ -816,7 +829,8 @@ CLI/Web 的 `--web`、`--port` 等不会被丢掉；源码模式没有显式模�
 **备份**：启动器 + `plugins/` + 当前 `data_dir`（DB 走 `sqlite3 backup()` 一致性快照，`logs/`/`webview/` 排除）
 **再外加一份全量导出 `data/keyrealm-full-backup.json`**（复用「备份」功能，见 §备份），
 打成一个 zip 落 `<data_dir>/backup/`（gitignored、0600、**含真实密钥**），**只留一份**。
-`runtime/` 不纳入备份（体积大）：更新时旧运行时保留为 `runtime.old/`，新运行时正常启动后由启动器删除。
+runtime 不纳入备份（体积大）：更新时旧运行时保留为 `runtime.old/`，新运行时正常启动后由启动器删除。
+macOS 备份额外带 `.app/Contents/MacOS/Keyrealm`、`Info.plist` 与图标，但不含 `.app/Contents/Resources/runtime/`。
 构建失败不覆盖旧产物（`assemble_release` 覆盖前留 `Keyrealm.old` 供回滚）；更新时启动器同样
 先把旧启动器改名成 `<exe>.old` 再放新的。
 > 两份内容互补：**快照**用于「更新失败原样回退」，**全量导出**用于「原库损坏/丢失仍能还原」。
@@ -835,9 +849,13 @@ SQLite 快照，`--apply` 前抢单实例锁。
 格式容忍。
 
 **`scripts/build.py` 的输出**：默认落**仓库根**（`.git` 同级，`--output` 可改）。
-产物是「启动器 + onedir」：`Keyrealm`（`Launcher.spec`，onefile）+ `runtime/`（`Keyrealm.spec`，
-含 `_internal/`）+ 外部 `plugins/`。输出=仓库根时 `assemble_release` **跳过 `plugins/` 自我复制**
-（否则会把活的源目录删掉再自我复制），也不清 `data/installed_plugins`（那已是用户真实数据目录）。
+Windows/Linux/CLI 产物是「启动器 + onedir」：`Keyrealm`（`Launcher.spec`，onefile）+
+`runtime/`（`Keyrealm.spec`，含 `_internal/`）+ 外部 `plugins/`。
+macOS 桌面版额外生成原生 `Keyrealm.app`：`Contents/MacOS/Keyrealm` 是极薄 shell 包装（exec
+`Contents/Resources/runtime/Keyrealm`），`Contents/Info.plist` 提供 `com.keyrealm.app` / 版本 / 图标；
+外部启动器 `Keyrealm` 仍留在根目录负责 CLI 与更新安装。输出=仓库根时 `assemble_release`
+**跳过 `plugins/` 自我复制**（否则会把活的源目录删掉再自我复制），也不清 `data/installed_plugins`
+（那已是用户真实数据目录）。
 
 > 使用方式、命令行参数、备份/回滚、故障排查与 Windows 验收清单见 **[程序内更新](UPDATE.md)**。
 

@@ -104,7 +104,8 @@ jobs:
 
       - name: 构建（前端 + 启动器 + onedir 运行时）
         # --gui 只在 Linux 桌面上有意义；--cli 构建无窗口版本（不打包 pywebview/PySide6/托盘）。
-        # --output release：产物落到 release/（Keyrealm 启动器 + runtime/ + plugins/），便于整目录打包。
+        # --output release：产物落到 release/（Windows/Linux 为启动器 + runtime/；macOS 桌面版
+        # 为 Keyrealm.app + 外部启动器；另有 plugins/），便于整目录打包。
         run: python scripts/build.py --frontend --output release ${{ matrix.gui && format('--gui {0}', matrix.gui) || '' }} ${{ matrix.cli && '--cli' || '' }}
 
       - name: 冒烟（冻结包能否启动、能否加载界面后端）
@@ -117,6 +118,17 @@ jobs:
             ./release/Keyrealm-CLI --print-paths
           else
             xvfb-run -a ./release/Keyrealm --print-paths
+          fi
+
+      - name: 冒烟（macOS 原生 .app / CLI）
+        # macOS 桌面版走 .app 里的 shell 包装（exec Contents/Resources/runtime），CLI 版仍是
+        # 启动器 + runtime/；--print-paths 只初始化、不开窗口。
+        if: runner.os == 'macOS'
+        run: |
+          if [ "${{ matrix.cli }}" = "true" ]; then
+            ./release/Keyrealm-CLI --print-paths
+          else
+            ./release/Keyrealm.app/Contents/MacOS/Keyrealm --print-paths
           fi
 
       - name: 写入更新元数据（version.json + migrations/）

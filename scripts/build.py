@@ -14,6 +14,13 @@
     plugins/                外部可改插件源码
     data/                   运行时自动创建
 
+macOS 桌面版额外生成原生 ``Keyrealm.app``（双击启动，Dock / 菜单栏 / 激活都是原生身份）：
+
+    Keyrealm.app/Contents/MacOS/Keyrealm      极薄 shell 包装，exec 下面的 runtime
+    Keyrealm.app/Contents/Resources/runtime/  应用 onedir
+    Keyrealm.app/Contents/Info.plist          名称 / bundle id / 版本 / 图标
+    Keyrealm                                  外部启动器（CLI / 更新安装）
+
 启动器每次启动只需解压自身（几 MB），应用本体直接从磁盘加载，不再把整包解压到临时目录。
 
 打包边界
@@ -49,6 +56,7 @@ import argparse
 import importlib.util
 import os
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -77,7 +85,9 @@ LAUNCHER_WORK = ROOT / "build-launcher"
 RUNTIME_DIR = "runtime"
 
 IS_WINDOWS = platform.system() == "Windows"
+IS_MACOS = platform.system() == "Darwin"
 EXE_NAME = "Keyrealm.exe" if IS_WINDOWS else "Keyrealm"
+BUNDLE_DIR = "Keyrealm.app"
 
 # 构建由**窗口化**的 exe（或应用内「准备阶段」）拉起时，进程本身没有控制台——
 # 此时 spawn 控制台子进程（npm / PyInstaller / git）Windows 会**新开一个黑框**。
@@ -425,16 +435,166 @@ def run_launcher_build(cli: bool = False) -> Path:
     return built
 
 
-def assemble_release(out_dir: Path, runtime_src: Path, launcher_src: Path) -> Path:
+def _copy_plugins(out_dir: Path) -> None:
+    """复制源码形式的 plugins/（排除本机运行态文件）。"""
+    src_plugins = (ROOT / "plugins").resolve()
+    dest_plugins = (out_dir / "plugins").resolve()
+    at_repo_root = dest_plugins == src_plugins
+    # **关键守卫**：输出就在仓库根时，plugins/ 本就是活的源码目录——若照旧 rmtree 再 copytree，
+    # 等于先把源码删了再从自己复制（灾难）。这种情况直接跳过（源码即产物）。
+    if at_repo_root:
+        return
+    if src_plugins.exists():
+        if dest_plugins.exists():
+            shutil.rmtree(dest_plugins)
+        shutil.copytree(
+            src_plugins,
+            dest_plugins,
+            ignore=shutil.ignore_patterns("__pycache__", "*.pyc",
+                                          ".state.json*", ".model_cache.json*"),
+        )
+    else:
+        print("警告：未找到 plugins/，产物将不含内置插件", file=sys.stderr)
+    # data/installed_plugins/ 是旧版本（zip 安装时代）遗留的运行期缓存。
+    stale_cache = out_dir / "data" / "installed_plugins"
+    if stale_cache.exists():
+        shutil.rmtree(stale_cache)
+
+
+def _make_icns(dest: Path) -> bool:
+    """从 assets/icon.png 生成 macOS .icns（需要 iconutil；失败只警告）。"""
+    source = ROOT / "assets" / "icon.png"
+    iconset = dest.with_suffix(".iconset")
+    try:
+        from PIL import Image
+        image = Image.open(source).convert("RGBA")
+        shutil.rmtree(iconset, ignore_errors=True)
+        iconset.mkdir(parents=True)
+        for base in (16, 32, 128, 256, 512):
+            for scale, suffix in ((1, ""), (2, "@2x")):
+                size = base * scale
+                icon = image.resize((size, size), Image.LANCZOS)
+                icon.save(iconset / f"icon_{base}x{base}{suffix}.png")
+        subprocess.run(["iconutil", "-c", "icns", str(iconset), "-o", str(dest)],
+                       check=True, capture_output=True)
+        return dest.is_file()
+    except Exception as exc:  # noqa: BLE001 - 图标不是启动必需
+        print(f"警告：生成 macOS 图标失败（将使用默认图标）：{exc}", file=sys.stderr)
+        return False
+    finally:
+        shutil.rmtree(iconset, ignore_errors=True)
+
+
+def _write_bundle_info(bundle: Path) -> None:
+    """写 Info.plist / PkgInfo：让 Finder、Dock、菜单栏与关于面板认出 Keyrealm。"""
+    sys.path.insert(0, str(ROOT))
+    from backend import version as appver  # noqa: PLC0415 - 构建时读取唯一版本源
+
+    contents = bundle / "Contents"
+    info = {
+        "CFBundleName": "Keyrealm",
+        "CFBundleDisplayName": "Keyrealm",
+        "CFBundleIdentifier": "com.keyrealm.app",
+        "CFBundleExecutable": EXE_NAME,
+        "CFBundleIconFile": "Keyrealm.icns",
+        "CFBundlePackageType": "APPL",
+        "CFBundleSignature": "????",
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleShortVersionString": appver.APP_VERSION,
+        "CFBundleVersion": appver.APP_VERSION,
+        "CFBundleDevelopmentRegion": "zh_CN",
+        "NSHighResolutionCapable": True,
+        "NSRequiresAquaSystemAppearance": False,
+        "LSMinimumSystemVersion": "11.0",
+        "LSApplicationCategoryType": "public.app-category.utilities",
+        "NSHumanReadableCopyright": "Copyright © 2026 Keyrealm",
+        "NSAppTransportSecurity": {"NSAllowsArbitraryLoads": True},
+    }
+    info_path = contents / "Info.plist"
+    with open(info_path, "wb") as fh:
+        plistlib.dump(info, fh)
+    (contents / "PkgInfo").write_text("APPL????", encoding="ascii")
+
+
+def _assemble_macos_app(out_dir: Path, runtime_src: Path, launcher_src: Path) -> Path:
+    """组装原生 ``Keyrealm.app``：启动器在 Contents/MacOS，应用本体在 Contents/Resources/runtime。
+
+    用户内容（plugins/、data/、配置）仍在 .app 外面的入口目录——双击 .app 时，
+    运行时按自身路径找到 .app 的父目录作为 ``app_dir``（见 backend/paths.py）。
+    """
+    stage = out_dir / ".app-new"
+    shutil.rmtree(stage, ignore_errors=True)
+    contents = stage / "Contents"
+    macos = contents / "MacOS"
+    resources = contents / "Resources"
+    runtime = resources / "runtime"
+    macos.mkdir(parents=True)
+    resources.mkdir(parents=True)
+    shutil.copytree(runtime_src, runtime, symlinks=True)
+    # 原生 app 的主可执行文件是一个**极薄的 shell 包装**：它 exec 掉 runtime，进程
+    # 保持 LaunchServices 为 .app 注册的身份（Dock 图标 / 菜单栏名称 / 激活都正常）。
+    # 若直接把 PyInstaller 启动器放进来、再由它 spawn 子进程，GUI 子进程拿不到 bundle identity。
+    wrapper = macos / EXE_NAME
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        "DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)\n"
+        f"exec \"$DIR/../Resources/runtime/{EXE_NAME}\" \"$@\"\n",
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    _write_bundle_info(stage)
+    _make_icns(resources / "Keyrealm.icns")
+
+    live = out_dir / BUNDLE_DIR
+    old = out_dir / (BUNDLE_DIR + ".old")
+    shutil.rmtree(old, ignore_errors=True)
+    if live.exists():
+        os.replace(live, old)
+    os.replace(stage, live)
+    shutil.rmtree(old, ignore_errors=True)
+
+    # 外部启动器保留在入口目录：CLI / 更新安装 / 回滚都还走它；.app 只负责原生启动。
+    exe = out_dir / EXE_NAME
+    if exe.exists():
+        try:
+            exe.unlink()
+        except OSError:
+            pass
+    shutil.copy2(launcher_src, exe)
+    exe.chmod(exe.stat().st_mode | 0o111)
+    # 旧的「启动器 + runtime/」布局运行目录清掉，避免用户点到旧入口。
+    for stale in (out_dir / (EXE_NAME + ".old"), out_dir / RUNTIME_DIR,
+                  out_dir / (RUNTIME_DIR + ".old")):
+        try:
+            if stale.is_dir():
+                shutil.rmtree(stale, ignore_errors=True)
+            else:
+                stale.unlink(missing_ok=True)
+        except OSError:
+            pass
+    return exe
+
+
+def assemble_release(out_dir: Path, runtime_src: Path, launcher_src: Path,
+                     *, cli: bool = False) -> Path:
     """把 onedir 运行时、启动器与外部 plugins/ 组装进 ``out_dir``。
 
     ``out_dir`` 默认是**仓库根**（``.git`` 同级）；``--output release`` 即旧行为。
-    布局：``<out>/Keyrealm``（启动器）+ ``<out>/runtime/``（应用）+ ``<out>/plugins/``。
+    布局：Windows/Linux/CLI 为 ``<out>/Keyrealm``（启动器）+ ``<out>/runtime/``；
+    macOS 桌面版为 ``<out>/Keyrealm.app``（原生 bundle）+ ``<out>/plugins/``。
     """
     if not (runtime_src / EXE_NAME).is_file():
         sys.exit(f"未找到运行时产物：{runtime_src / EXE_NAME}")
     if not launcher_src.is_file():
         sys.exit(f"未找到启动器产物：{launcher_src}")
+
+    if IS_MACOS and not cli:
+        exe_dest = _assemble_macos_app(out_dir, runtime_src, launcher_src)
+        # 外部可改插件目录：与旧布局共用同一段复制逻辑。
+        _copy_plugins(out_dir)
+        if not exe_dest.is_file():
+            sys.exit(f"装配后 .app 不完整：{exe_dest}")
+        return exe_dest
 
     # 不整体清空 out_dir：保留其中已存在的 data/（运行时数据，备份在 data/backup/）等无关文件，
     # 只替换本脚本负责的启动器、runtime/ 与 plugins/。
@@ -469,34 +629,7 @@ def assemble_release(out_dir: Path, runtime_src: Path, launcher_src: Path) -> Pa
     if not IS_WINDOWS:
         exe_dest.chmod(exe_dest.stat().st_mode | 0o111)
 
-    # 外部可改插件目录：复制源码形式的 plugins/（manifest.json + plugin.py）
-    # 排除 __pycache__/*.pyc，避免把构建机的字节码带进分发包；
-    # 同时排除 .state.json*（启用/禁用状态）与 .model_cache.json*（模型清单缓存）——都是本机运行时状态。
-    src_plugins = (ROOT / "plugins").resolve()
-    dest_plugins = (out_dir / "plugins").resolve()
-    at_repo_root = dest_plugins == src_plugins
-    # **关键守卫**：输出就在仓库根时，plugins/ 本就是活的源码目录——若照旧 rmtree 再 copytree，
-    # 等于先把源码删了再从自己复制（灾难）。这种情况直接跳过（源码即产物）。
-    if at_repo_root:
-        pass
-    elif src_plugins.exists():
-        if dest_plugins.exists():
-            shutil.rmtree(dest_plugins)
-        shutil.copytree(
-            src_plugins,
-            dest_plugins,
-            ignore=shutil.ignore_patterns("__pycache__", "*.pyc",
-                                          ".state.json*", ".model_cache.json*"),
-        )
-    else:
-        print("警告：未找到 plugins/，产物将不含内置插件", file=sys.stderr)
-
-    # 约定：plugins/ 是插件的唯一事实来源；data/installed_plugins/ 是旧版本（zip 安装时代）
-    # 遗留的运行期缓存。只在**非仓库根**输出下清理它——输出=仓库根时 data/ 是用户真实数据目录，不碰。
-    if not at_repo_root:
-        stale_cache = out_dir / "data" / "installed_plugins"
-        if stale_cache.exists():
-            shutil.rmtree(stale_cache)
+    _copy_plugins(out_dir)
 
     # data/ 其余内容不预建，应用首次运行时自动创建
     if not exe_dest.is_file() or not (runtime_dest / EXE_NAME).is_file():
@@ -585,7 +718,10 @@ def main() -> None:
     print(f"目标平台   : {platform.system()} {platform.machine()}")
     print(f"Python     : {sys.version.split()[0]}")
     print(f"解释器     : {sys.executable}")
-    print(f"产物名     : {EXE_NAME}（启动器）+ {RUNTIME_DIR}/（onedir 运行时）")
+    if IS_MACOS and not args.cli:
+        print(f"产物名     : {BUNDLE_DIR}（原生 .app）+ {EXE_NAME}（外部启动器/CLI）")
+    else:
+        print(f"产物名     : {EXE_NAME}（启动器）+ {RUNTIME_DIR}/（onedir 运行时）")
     print(f"输出目录   : {out_dir}")
     print(f"控制台模式 : {console}")
     print(f"构建形态   : {'CLI（无桌面窗口）' if args.cli else '桌面版（含窗口与托盘）'}")
@@ -601,7 +737,7 @@ def main() -> None:
         build_frontend()
     runtime_src = run_pyinstaller(console, args.allow_missing_deps, args.cli)
     launcher_src = run_launcher_build(args.cli)
-    exe = assemble_release(out_dir, runtime_src, launcher_src)
+    exe = assemble_release(out_dir, runtime_src, launcher_src, cli=args.cli)
 
     if not args.keep_intermediates:
         clean_intermediates()
@@ -626,16 +762,28 @@ def main() -> None:
         # 走到这里说明装配之后产物又被删了（例如把 output 指到了会被清理的目录）。
         # 明确报出来而不是在 stat() 上抛 FileNotFoundError。
         sys.exit(f"✗ 产物不见了：{exe}")
-    runtime_dir = out_dir / RUNTIME_DIR
-    if runtime_dir.is_dir():
-        runtime_size = 0
-        for item in runtime_dir.rglob("*"):
+    bundle_dir = out_dir / BUNDLE_DIR
+    if IS_MACOS and not args.cli and bundle_dir.is_dir():
+        bundle_size = 0
+        for item in bundle_dir.rglob("*"):
             try:
                 if item.is_symlink() or item.is_file():
-                    runtime_size += item.lstat().st_size   # 链接算链接本身，别把目标文件重复算一遍
+                    bundle_size += item.lstat().st_size
             except OSError:
                 pass
-        print(f"  {'runtime/':<20s} {human_size(runtime_size)}（应用 onedir）")
+        print(f"  {BUNDLE_DIR:<20s} {human_size(bundle_size)}（原生 .app）")
+        print(f"  {'runtime/':<20s} 位于 {BUNDLE_DIR}/Contents/Resources/runtime（应用本体）")
+    else:
+        runtime_dir = out_dir / RUNTIME_DIR
+        if runtime_dir.is_dir():
+            runtime_size = 0
+            for item in runtime_dir.rglob("*"):
+                try:
+                    if item.is_symlink() or item.is_file():
+                        runtime_size += item.lstat().st_size   # 链接算链接本身，别把目标文件重复算一遍
+                except OSError:
+                    pass
+            print(f"  {'runtime/':<20s} {human_size(runtime_size)}（应用 onedir）")
     if at_root:
         print("  落点即仓库根：plugins/ 就是源码目录本身（未另存副本），data/ 为运行时数据目录。")
     else:

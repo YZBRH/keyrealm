@@ -37,10 +37,22 @@ def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False))
 
 
+def _bundle_root(exe: Path) -> Optional[Path]:
+    """可执行文件若位于 ``Foo.app/Contents/...`` 内，返回 ``Foo.app`` 的父目录。
+
+    macOS 原生 .app 布局里，程序目录（plugins / data / 配置）仍在 .app **外面**：
+    双击 .app 启动后 ``sys.executable`` 在 bundle 内部，不能拿它当入口目录。
+    """
+    for parent in exe.parents:
+        if parent.suffix == ".app" and (parent / "Contents").is_dir():
+            return parent.parent
+    return None
+
+
 def _entry_dir() -> Path:
     if is_frozen():
-        # onedir 布局：应用在 `<入口>/runtime/`，用户内容（plugins/data/配置）在入口目录。
-        # 启动器会显式传 KEYREALM_APP_DIR；直接运行 runtime 里的 exe 时按父目录名回退。
+        # 用户内容（plugins/data/配置）在 .app 外面 / `<入口>/runtime/` 的上一层。
+        # 启动器会显式传 KEYREALM_APP_DIR；直接运行 runtime 或 .app 里的 exe 时按路径回退。
         override = os.environ.get(APP_DIR_ENV, "").strip()
         if override:
             try:
@@ -48,6 +60,9 @@ def _entry_dir() -> Path:
             except OSError:
                 pass
         exe = Path(sys.executable).resolve()
+        bundled = _bundle_root(exe)
+        if bundled is not None:
+            return bundled
         # 只认 PyInstaller 6 的 onedir 布局（runtime/ 下有 _internal/）；否则一个碰巧
         # 一个碰巧叫 runtime 的普通目录会被误判成上了两层。
         if exe.parent.name == RUNTIME_DIR_NAME and (exe.parent / "_internal").is_dir():

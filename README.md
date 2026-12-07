@@ -148,7 +148,13 @@
 应用本体与全部依赖在 `runtime/` 下。启动时直接加载磁盘文件，不再像单文件包那样每次解压整包，
 启动更快。升级时只替换启动器与 `runtime/`，`plugins/`、`data/` 与配置原样保留。
 
-> 请保持目录结构完整；不要单独移动启动器或 `runtime/`，也不要删除 `runtime/`。
+**macOS 桌面版额外生成原生 `Keyrealm.app`**：双击它启动，Dock 图标、菜单栏名称、Cmd+Q 退出、
+窗口菜单与点 Dock 唤回都是系统原生行为；标题栏透明、内容铺到 traffic lights 下方，窗口边框与
+深色界面贴合。应用本体仍在该 `.app/Contents/Resources/runtime/` 下，`Keyrealm`（外部启动器，
+负责 CLI 与更新安装）、`plugins/`、`data/` 仍在 `.app` 外面。
+
+> 请保持目录结构完整；Windows / Linux 不要单独移动启动器或 `runtime/`，macOS 不要单独移动
+> `Keyrealm.app` 或删除它的 `Contents/Resources/runtime/`。
 
 #### Windows
 
@@ -166,10 +172,15 @@ PS：onedir 的 `runtime/_internal/` 目录层级较深，建议解压到**较�
 
 #### MacOS
 
-从 [Releases](../../releases) 下载对应平台与架构的压缩包，解压后运行包内的 `Keyrealm` 文件。
+从 [Releases](../../releases) 下载对应平台与架构的压缩包，解压后**双击 `Keyrealm.app`** 启动。
+需要命令行 / `--web` 时用同目录的外部启动器：`./Keyrealm --cli status`。
 
-PS：由于未签名，首次打开会被 Gatekeeper 拦，需要右键→「打开」，或在终端对**解压后的整个目录**
-执行 `xattr -dr com.apple.quarantine <解压目录>` 放行（`runtime/` 里的文件也要一并清除）。
+发行目录包含 `Keyrealm.app`、外部启动器 `Keyrealm`、`plugins/` 与运行时数据 `data/`。
+`Keyrealm.app` 必须和 `plugins/`、`data/` 放在同一目录下（应用按 `.app` 的父目录找用户内容）。
+
+PS：由于未签名，首次打开会被 Gatekeeper 拦，需要右键 `Keyrealm.app`→「打开」，或在终端对
+**解压后的整个目录**执行 `xattr -dr com.apple.quarantine <解压目录>` 放行（`.app/Contents/`
+里的文件也要一并清除）。
 
 
 
@@ -201,7 +212,7 @@ PS：由于未签名，首次打开会被 Gatekeeper 拦，需要右键→「打
   浏览器界面是显式可选项：加 `--web` 才启动 HTTP 服务。
 
 从 Releases 下载带 `-cli` 后缀的包，解压后运行 `Keyrealm-CLI`（Windows 为 `Keyrealm-CLI.exe`）；
-同样需要保留同目录的 `runtime/`：
+CLI 版同样是「启动器 + `runtime/`」，需要保留同目录的 `runtime/`：
 
 ```shell
 # ── 命令行（默认，无端口）──
@@ -390,7 +401,8 @@ KEYREALM_GUI=gtk .venv/bin/python main.py --gui  # 指定走系统 GTK 运行
 
 > **从 1.4.7 及更早版本升级**：1.5.0 起改为「启动器 + `runtime/`」布局，**不支持 1.4.7 的应用内升级**。
 > 请手动下载 1.5.0 的发行包替换程序目录，保留原 `data/`（自定义数据目录则保留该目录与
-> `keyrealm.conf.json`）即可。
+> `keyrealm.conf.json`）即可。macOS 从旧布局升级到 `Keyrealm.app` 时同理：保留 `plugins/`、`data/`，
+> 用新包里的 `Keyrealm.app` + `Keyrealm` 覆盖程序文件。
 
 CLI 版可直接：
 
@@ -492,8 +504,10 @@ Keyrealm 内置一个 **MCP Server**，Agent 可以直接查询、创建、验�
 整机迁移也可以只用「备份」页导出 JSON，粒度更细。
 
 **Q：升级会不会丢数据 / 重置我的插件启用状态？**
-不会。升级只替换启动器与 `runtime/`（以及 `plugins/` 的源码文件），**当前数据目录**（默认 `data/`）
-原样保留，`plugins/.state.json`（启用 / 禁用状态）也不会被覆盖。更新期间旧运行时保留在 `runtime.old/`，新运行时正常启动后自动清理。
+不会。升级只替换启动器与 `runtime/`（macOS 是 `Keyrealm.app/Contents/Resources/runtime/`），
+以及 `plugins/` 的源码文件；**当前数据目录**（默认 `data/`）原样保留，`plugins/.state.json`
+（启用 / 禁用状态）也不会被覆盖。更新期间旧运行时保留为 `runtime.old/`（macOS 在 `.app` 内），
+新运行时正常启动后自动清理。
 
 **Q：怎么更新到新版本？**
 两种渠道，在「设置 → 更新」里选：
