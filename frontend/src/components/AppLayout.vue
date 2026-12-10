@@ -447,8 +447,13 @@ async function handleMinimize() {
       </el-alert>
 
       <el-main class="layout-main">
+        <!-- keep-alive：页面组件在切走后保留实例（DOM 移出文档，状态与订阅都在）。
+             此前每次切页都整页重新挂载/拉数据/重建表格，是「切功能项发卡」的主因。
+             各页在 onActivated / onDeactivated 里管理自己的定时器与刷新。 -->
         <router-view v-slot="{ Component }">
-          <component :is="Component" />
+          <keep-alive :max="10">
+            <component :is="Component" />
+          </keep-alive>
         </router-view>
       </el-main>
     </el-container>

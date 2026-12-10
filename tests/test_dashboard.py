@@ -132,6 +132,23 @@ def test_readable_while_locked_and_no_secrets():
         assert forbidden not in blob
 
 
+def test_restricted_status_is_first_class():
+    """插件会返回 restricted（已认证但受配额 / 白名单限制），仪表盘与手动标记都要认它。"""
+    if api._get_key() is None:
+        assert api.unlock("TestPass!123", auto_check=False)["ok"] is True
+    before = api.dashboard_overview()["status"].get("restricted", 0)
+    cid = _make_credential("limited-key", None, "restricted",
+                           _iso(timedelta(minutes=5)), "IP 白名单")
+    try:
+        data = api.dashboard_overview()
+        assert data["status"]["restricted"] == before + 1
+        res = api.set_credential_status(cid, "restricted", "手动复核")
+        assert res.get("ok") is True
+        assert res["credential"]["status"] == "restricted"
+    finally:
+        db.delete_credential(cid)
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     setup_module()

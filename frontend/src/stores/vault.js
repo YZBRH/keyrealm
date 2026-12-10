@@ -57,6 +57,8 @@ function applyTreeOrder(items, order, keyOf) {
 // 列表请求序号：快速翻页 / 连续改筛选时，只让最后一次请求的结果落到 state，
 // 避免慢的旧响应把界面覆盖回上一页。
 let credentialsFetchSeq = 0
+// 插件列表的并发请求合并（多个页面同时挂载时只发一次）
+let pluginsInflight = null
 
 export const useVaultStore = defineStore('vault', {
   state: () => ({
@@ -333,6 +335,17 @@ export const useVaultStore = defineStore('vault', {
       // 目录树顺序只需本会话拉一次；拿到插件列表后立刻同步，保证树首次渲染就是用户排的顺序。
       if (!this.treeOrderLoaded) await this.fetchTreeOrder()
       return this.plugins
+    },
+
+    /** 页面挂载时用：已有插件列表就不重复拉。
+     *  插件列表带 72 个插件的完整字段表 + 图标 data URL（约 350KB），每次切页都重拉
+     *  会让切换明显发卡；插件增改删有 ``vault:plugins_changed`` 事件统一刷新。 */
+    async ensurePlugins() {
+      if (this.plugins && this.plugins.length) return this.plugins
+      if (!pluginsInflight) {
+        pluginsInflight = this.fetchPlugins().finally(() => { pluginsInflight = null })
+      }
+      return pluginsInflight
     },
 
     /** 拉取用户自定义的目录树顺序（失败不抛：顺序拉不到就按默认顺序展示，不应挡住界面） */

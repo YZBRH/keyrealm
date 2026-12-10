@@ -54,6 +54,8 @@ export function formatRelative(value, fallback = '从未') {
 
 const STATUS_TEXT = {
   valid: '有效',
+  // 凭据已认证、但受配额 / IP 白名单 / 权限限制（部分插件明确返回 restricted）
+  restricted: '受限',
   invalid: '失效',
   error: '错误',
   unknown: '未验证',
@@ -71,6 +73,8 @@ export function statusTagType(status) {
   switch (status) {
     case 'valid':
       return 'success'
+    case 'restricted':
+      return 'warning'
     case 'invalid':
       return 'danger'
     case 'error':
@@ -85,6 +89,7 @@ export function statusTagType(status) {
 // 递给后端 list_credentials(status=…) 做 SQL 过滤的，加进来只会永远筛出 0 条。
 export const STATUS_OPTIONS = [
   { label: '有效', value: 'valid' },
+  { label: '受限', value: 'restricted' },
   { label: '失效', value: 'invalid' },
   { label: '错误', value: 'error' },
   { label: '未验证', value: 'unknown' },

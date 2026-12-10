@@ -9,7 +9,7 @@
  * 视觉：中央核心由 DashboardCore 负责（SVG 状态环，零图表依赖）；
  * 其余面板全部用 `--v-*` 主题令牌，6 套主题自动适配。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Refresh, SetUp, VideoPlay } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
@@ -93,6 +93,7 @@ let unsubs = []
 
 const STATUS_META = {
   valid: { label: '有效', color: 'var(--v-success)' },
+  restricted: { label: '受限', color: 'var(--v-warning)' },
   invalid: { label: '失效', color: 'var(--v-danger)' },
   error: { label: '异常', color: 'var(--v-warning)' },
   unknown: { label: '未知', color: 'var(--v-info)' },
@@ -212,8 +213,11 @@ function taskPercent(task) {
   return total > 0 ? Math.min(100, Math.round((current / total) * 100)) : 0
 }
 
+// keep-alive 下页面只是移出文档；非激活时不刷新、不跑时钟与粒子动画
+const pageActive = ref(false)
+
 async function load(silent = false) {
-  if (silent && document.hidden) return
+  if (silent && (!pageActive.value || document.hidden)) return
   if (silent) refreshing.value = true
   else loading.value = true
   try {
@@ -229,6 +233,7 @@ async function load(silent = false) {
 }
 
 function scheduleReload() {
+  if (!pageActive.value) return
   clearTimeout(reloadTimer)
   reloadTimer = setTimeout(() => load(true), 700)
 }
@@ -243,7 +248,7 @@ async function openBatchVerify() {
   try {
     const [rows] = await Promise.all([
       api.listCredentials({}),
-      vaultStore.fetchPlugins(),
+      vaultStore.ensurePlugins(),
     ])
     batchCandidates.value = Array.isArray(rows) ? rows : []
     batchVisible.value = true
@@ -311,14 +316,12 @@ function stopClock() {
 
 /** 窗口隐藏（最小化到托盘 / 切后台）时停表，避免每秒一次的无效重渲染。 */
 function onClockVisibility() {
-  if (document.hidden) stopClock()
+  if (document.hidden || !pageActive.value) stopClock()
   else startClock()
 }
 
 onMounted(() => {
-  startClock()
   document.addEventListener('visibilitychange', onClockVisibility)
-  load()
   unsubs = [
     EVENTS.credentialsChanged,
     EVENTS.credentialUpdated,
@@ -330,7 +333,21 @@ onMounted(() => {
   ].map((name) => onEvent(name, scheduleReload))
 })
 
+// keep-alive：进入页面时恢复时钟并刷新一次聚合数据；离开时停表、取消待执行的刷新。
+onActivated(() => {
+  pageActive.value = true
+  startClock()
+  load()
+})
+
+onDeactivated(() => {
+  pageActive.value = false
+  stopClock()
+  clearTimeout(reloadTimer)
+})
+
 onBeforeUnmount(() => {
+  pageActive.value = false
   stopClock()
   document.removeEventListener('visibilitychange', onClockVisibility)
   clearTimeout(reloadTimer)
@@ -449,6 +466,7 @@ onBeforeUnmount(() => {
             :health="overview.health"
             :status="overview.status"
             :generated-at="formatDateTime(overview.generated_at)"
+            :active="pageActive"
           />
         </section>
 

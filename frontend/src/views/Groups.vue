@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, reactive, ref } from 'vue'
+import { computed, onActivated, onMounted, reactive, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Edit, Plus, Refresh } from '@element-plus/icons-vue'
 
@@ -111,6 +111,16 @@ async function reload() {
 }
 
 onMounted(reload)
+
+// keep-alive：别的页面可能新增/删除凭据，重新进入时刷新未分组计数
+let firstActivation = true
+onActivated(() => {
+  if (firstActivation) {
+    firstActivation = false
+    return
+  }
+  reload()
+})
 </script>
 
 <template>

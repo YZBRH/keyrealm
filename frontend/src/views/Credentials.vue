@@ -1,5 +1,5 @@
 <script setup>
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, ArrowRight, Back, Check, CircleClose, CopyDocument, Delete, Edit, Expand, Fold, Operation, Plus, Refresh, Search, SetUp, Sort } from '@element-plus/icons-vue'
@@ -1852,7 +1852,7 @@ const totalCount = computed(() => (serverPaged.value
 // 状态排序权重：需要处理的排前面（配合「升序」= 异常优先）
 // plugin_disabled 排最后：它的凭据是「暂时动不了」，不是「有问题等你处理」，
 // 混进异常堆里只会挡住真正要看的行。
-const STATUS_ORDER = { invalid: 0, error: 1, unknown: 2, valid: 3, plugin_disabled: 4 }
+const STATUS_ORDER = { invalid: 0, error: 1, restricted: 2, unknown: 3, valid: 4, plugin_disabled: 5 }
 
 /** 时间字符串 → 可比较的毫秒数（空值/非法值一律当 0，即最早） */
 function timeValue(value) {
@@ -1969,20 +1969,28 @@ const pagedCredentials = computed(() => {
 const MIN_COL_WIDTH = 84
 const measuredWidths = ref({})
 
-/** 读一个 .cell 的自然内容宽度（含 box-sizing 下的左右内边距），读完立即还原样式。 */
-function naturalCellWidth(cell) {
-  const prevWhiteSpace = cell.style.whiteSpace
-  const prevWidth = cell.style.width
-  cell.style.whiteSpace = 'nowrap'
-  cell.style.width = 'max-content'
-  const width = cell.getBoundingClientRect().width
-  cell.style.whiteSpace = prevWhiteSpace
-  cell.style.width = prevWidth
-  return width
+/** 批量版：先统一改样式，再一次性读取全部宽度，最后统一还原。
+ *  逐格「写样式 → 读 rect → 还原」会让浏览器每格强制一次布局（实测 10 行 × 9 列时
+ *  getBoundingClientRect 占 60ms+）；两段式只触发一次布局。 */
+function batchNaturalWidths(cells) {
+  const saved = []
+  for (const cell of cells) {
+    saved.push([cell, cell.style.whiteSpace, cell.style.width])
+    cell.style.whiteSpace = 'nowrap'
+    cell.style.width = 'max-content'
+  }
+  const widths = cells.map((cell) => cell.getBoundingClientRect().width)
+  for (const [cell, whiteSpace, width] of saved) {
+    cell.style.whiteSpace = whiteSpace
+    cell.style.width = width
+  }
+  return widths
 }
 
 async function measureColumnWidths() {
+  if (!pageActive) return
   await nextTick()
+  if (!pageActive) return
   const root = tableRef.value && tableRef.value.$el
   if (!root) return
   const cols = orderedColumns.value
@@ -1990,18 +1998,38 @@ async function measureColumnWidths() {
     measuredWidths.value = {}
     return
   }
-  const headerCells = root.querySelectorAll('.el-table__header-wrapper thead th .cell')
-  const rows = root.querySelectorAll('.el-table__body-wrapper tbody tr')
+  const headerCells = [...root.querySelectorAll('.el-table__header-wrapper thead th .cell')]
+  const rows = [...root.querySelectorAll('.el-table__body-wrapper tbody tr')]
+  const rowCells = rows.map((tr) => [...tr.children].map((td) => td.querySelector('.cell')))
+
+  // 一次性测量表头 + 所有正文字元（单次布局）
+  const allCells = headerCells.slice()
+  for (const cells of rowCells) {
+    for (const cell of cells) {
+      if (cell) allCells.push(cell)
+    }
+  }
+  const allWidths = batchNaturalWidths(allCells)
+  let cursor = 0
+  const headerWidths = allWidths.slice(0, headerCells.length)
+  cursor = headerCells.length
+  const bodyWidths = rowCells.map((cells) => {
+    const out = []
+    for (const cell of cells) {
+      out.push(cell ? allWidths[cursor] : 0)
+      if (cell) cursor += 1
+    }
+    return out
+  })
+
   const widths = {}
   cols.forEach((col, index) => {
     const cap = Number(col.width || col.minWidth || 200)
-    let max = 0
-    const headerCell = headerCells[index]
-    if (headerCell) max = Math.max(max, naturalCellWidth(headerCell))
-    rows.forEach((tr) => {
-      const cell = tr.children[index] && tr.children[index].querySelector('.cell')
-      if (cell) max = Math.max(max, naturalCellWidth(cell))
-    })
+    let max = headerWidths[index] || 0
+    for (const cells of bodyWidths) {
+      const value = cells[index]
+      if (value && value > max) max = value
+    }
     widths[col.key] = Math.min(cap, Math.max(MIN_COL_WIDTH, Math.ceil(max)))
   })
 
@@ -2024,6 +2052,10 @@ async function measureColumnWidths() {
   }
   measuredWidths.value = widths
 }
+
+// keep-alive 下页面会移出文档；非激活时不做测量（getBoundingClientRect 在脱离布局的
+// 子树上没有意义，还会白占主线程）
+let pageActive = false
 
 // 合并同一帧内的测量请求：ResizeObserver 可能因行高变化连续触发
 let measureScheduled = false
@@ -2070,7 +2102,7 @@ async function loadRows() {
 
 async function load() {
   try {
-    await Promise.all([loadRows(), vaultStore.fetchGroups(), vaultStore.fetchPlugins()])
+    await Promise.all([loadRows(), vaultStore.fetchGroups(), vaultStore.ensurePlugins()])
   } catch (err) {
     ElMessage.error(err.message || '加载凭据失败')
   }
@@ -2179,6 +2211,25 @@ watch(
     }
   },
 )
+
+let firstActivation = true
+
+// keep-alive：再次进入本页时按当前模式刷新一次（锁定/解锁或别处改动后 store 可能已清空），
+// 并重新测量列宽；离开时停止测量。
+onActivated(() => {
+  pageActive = true
+  scheduleMeasure()
+  if (firstActivation) {
+    firstActivation = false
+    return
+  }
+  loadRows().catch((err) => ElMessage.error(err.message || '刷新凭据失败'))
+  vaultStore.fetchGroups().catch(() => {})
+})
+
+onDeactivated(() => {
+  pageActive = false
+})
 
 onMounted(async () => {
   window.addEventListener(EVENTS.actionStream, onActionStream)

@@ -13,9 +13,11 @@ const props = defineProps({
   health: { type: Object, default: () => ({ rate: 0, valid: 0, total: 0 }) },
   status: { type: Object, default: () => ({}) },
   generatedAt: { type: String, default: '' },
+  // 所在页面是否处于激活状态（keep-alive：切到别的功能项时暂停粒子 RAF）
+  active: { type: Boolean, default: true },
 })
 
-const STATUS_ORDER = ['valid', 'invalid', 'error', 'unknown']
+const STATUS_ORDER = ['valid', 'restricted', 'invalid', 'error', 'unknown']
 const VIEW = 360
 const RADIUS = 132
 const CIRC = 2 * Math.PI * RADIUS
@@ -198,9 +200,14 @@ function stopLoop() {
 }
 
 function onVisibility() {
-  if (document.hidden) stopLoop()
+  if (document.hidden || !props.active) stopLoop()
   else startLoop()
 }
+
+watch(() => props.active, (active) => {
+  if (!active) stopLoop()
+  else if (!document.hidden) startLoop()
+})
 
 function onReducedChange() {
   stopLoop()
@@ -376,6 +383,7 @@ onBeforeUnmount(() => {
 }
 
 .core-ring-seg.is-valid { stroke: var(--v-success); }
+.core-ring-seg.is-restricted { stroke: var(--v-warning); opacity: 0.8; }
 .core-ring-seg.is-invalid { stroke: var(--v-danger); }
 .core-ring-seg.is-error { stroke: var(--v-warning); }
 .core-ring-seg.is-unknown { stroke: var(--v-info); opacity: 0.65; }

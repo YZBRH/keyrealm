@@ -102,8 +102,11 @@ def _verify_single_credential(cred_id: int, trigger_type: str = "schedule") -> d
 
     # 验证结果落日志：插件内部的 print 在打包后不可见，这里是唯一的追责/排查线索
     label = f"{cred['credential_type']}/{cred.get('name', '')} (id={cred_id})"
-    if result.status == "valid":
-        _log.info("验证通过 %s，耗时 %dms（触发: %s）", label, duration_ms, trigger_type)
+    if result.status in ("valid", "restricted"):
+        # restricted = 凭据已认证、但受配额 / IP 白名单 / 权限限制（插件明确给出）
+        _log.info("验证通过%s %s，耗时 %dms（触发: %s）",
+                  "（受限）" if result.status == "restricted" else "",
+                  label, duration_ms, trigger_type)
     elif result.status == "invalid":
         _log.warning("验证无效 %s：%s（耗时 %dms，触发: %s）",
                      label, result.message, duration_ms, trigger_type)
@@ -117,8 +120,8 @@ def _verify_single_credential(cred_id: int, trigger_type: str = "schedule") -> d
         "status_detail": status_detail,
         "last_verified_at": now,
     }
-    # 仅当验证结果为有效时刷新「最后有效时间」
-    if result.status == "valid":
+    # 仅当验证结果为有效（含「有效但受限」）时刷新「最后有效时间」
+    if result.status in ("valid", "restricted"):
         updates["last_valid_at"] = now
     db.update_credential(cred_id, **updates)
 
@@ -211,7 +214,9 @@ def batch_verify(
                 except Exception as exc:  # noqa: BLE001 - 单条异常不影响整体
                     result = {"status": "error", "message": f"执行异常: {exc}"}
                 status = result.get("status", "error")
-                if status == "valid":
+                if status in ("valid", "restricted"):
+                    # restricted 说明凭据本身能认证（只是被配额 / 白名单限制），
+                    # 汇总里并入「有效」，避免被当成 error 拉高异常数
                     valid += 1
                 elif status == "invalid":
                     invalid += 1

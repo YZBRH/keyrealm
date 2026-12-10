@@ -10,7 +10,7 @@
  * 由后端 read_logs 对整条记录（含 traceback 续行）做大小写不敏感匹配，
  * 多个空白分隔关键词需全部命中（AND）。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { CopyDocument, Delete, Refresh, Search } from '@element-plus/icons-vue'
 
@@ -102,9 +102,12 @@ async function runAutoRefresh() {
   }
 }
 
+// keep-alive 下离开页面只是移出文档：停掉自动刷新，回来再恢复
+let pageActive = false
+
 function startAutoRefresh() {
   stopAutoRefresh()
-  if (!autoRefresh.value || document.hidden) return
+  if (!autoRefresh.value || document.hidden || !pageActive) return
   refreshTimer = setInterval(() => {
     // 手动请求进行中或上一轮自动请求未返回时不叠加
     if (!logsLoading.value && !mcpLogsLoading.value) runAutoRefresh()
@@ -114,7 +117,7 @@ function startAutoRefresh() {
 function handleVisibilityChange() {
   if (document.hidden) {
     stopAutoRefresh()
-  } else if (autoRefresh.value) {
+  } else if (autoRefresh.value && pageActive) {
     runAutoRefresh()
     startAutoRefresh()
   }
@@ -345,16 +348,27 @@ function resultPreview(row) {
 }
 
 onMounted(() => {
-  // 先注册监听/计时器再发首批请求：若用户在这些 IPC 返回前离开本页，
+  // 先注册监听再发首批请求：若用户在这些 IPC 返回前离开本页，
   // 卸载时也能把已注册的资源全部清掉（async onMounted 会造成注册晚于卸载的竞态）。
   document.addEventListener('visibilitychange', handleVisibilityChange)
+})
+
+// keep-alive：每次进入页面恢复自动刷新并拉一次最新日志；离开时暂停计时器。
+onActivated(() => {
+  pageActive = true
   startAutoRefresh()
   loadLogConfig()
   loadLogs()
   loadMcpLogs()
 })
 
+onDeactivated(() => {
+  pageActive = false
+  stopAutoRefresh()
+})
+
 onBeforeUnmount(() => {
+  pageActive = false
   stopAutoRefresh()
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })

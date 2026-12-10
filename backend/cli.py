@@ -282,6 +282,7 @@ def _resolve_credential(value: Any) -> dict:
 
 _STATUS_CN = {
     "valid": "有效",
+    "restricted": "受限",
     "invalid": "无效",
     "error": "错误",
     "unknown": "未验证",

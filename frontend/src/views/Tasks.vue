@@ -518,7 +518,7 @@ onMounted(async () => {
     loadSchedules(),
     // 计划编辑里要用分组/类型做「验证范围」下拉，取不到也不影响本页主体，失败静默。
     vaultStore.fetchGroups().catch(() => {}),
-    vaultStore.fetchPlugins().catch(() => {}),
+    vaultStore.ensurePlugins().catch(() => {}),
   ])
 })
 

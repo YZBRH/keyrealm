@@ -774,6 +774,7 @@ _MANUAL_STATUS_LABELS = {
     "valid": "有效",
     "invalid": "失效",
     "error": "错误",
+    "restricted": "受限",
     "unknown": "未验证",
 }
 
@@ -1493,7 +1494,7 @@ def dashboard_overview() -> dict:
     for plugin in plugins:
         category_types.setdefault(plugin.get("category") or "", set()).add(
             plugin.get("credential_type") or "")
-    status_counts = {"valid": 0, "invalid": 0, "error": 0, "unknown": 0}
+    status_counts = {"valid": 0, "restricted": 0, "invalid": 0, "error": 0, "unknown": 0}
     plugin_disabled = 0
     freshness = {"never": 0, "day": 0, "week": 0, "month": 0, "older": 0}
     categories: dict[str, dict] = {}
@@ -1516,7 +1517,7 @@ def dashboard_overview() -> dict:
             "category": category_key,
             "name": plugin.get("category_name") or "未分类",
             "types": sorted(t for t in category_types.get(category_key or "", set()) if t),
-            "count": 0, "valid": 0, "invalid": 0, "error": 0, "unknown": 0,
+            "count": 0, "valid": 0, "restricted": 0, "invalid": 0, "error": 0, "unknown": 0,
         })
         bucket["count"] += 1
         bucket[status] += 1
@@ -1524,7 +1525,7 @@ def dashboard_overview() -> dict:
         group_id = cred.get("group_id")
         group_bucket = group_counts.setdefault(group_id, {
             "id": group_id, "name": cred.get("group_name") or "未分组",
-            "color": "", "count": 0, "valid": 0, "invalid": 0, "error": 0, "unknown": 0,
+            "color": "", "count": 0, "valid": 0, "restricted": 0, "invalid": 0, "error": 0, "unknown": 0,
         })
         group_bucket["count"] += 1
         group_bucket[status] += 1

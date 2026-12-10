@@ -1,5 +1,5 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, onActivated, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, VideoPause, VideoPlay } from '@element-plus/icons-vue'
 
@@ -16,9 +16,22 @@ const appStore = useAppStore()
 const revealDialog = ref(false)
 const revealedToken = ref(null)
 
-onMounted(() => {
+let firstActivation = true
+
+function refreshPage() {
   mcpStore.refreshAll().catch((err) => ElMessage.error(err.message || '加载 MCP 状态失败'))
   loadListen().catch(() => {})
+}
+
+onMounted(refreshPage)
+
+// keep-alive：MCP 可能在侧栏/别处被启停，重新进入时刷新一次状态
+onActivated(() => {
+  if (firstActivation) {
+    firstActivation = false
+    return
+  }
+  refreshPage()
 })
 
 const serverUrl = computed(() => mcpStore.serverUrl)

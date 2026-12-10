@@ -19,7 +19,7 @@ TLS 版本策略 `tls_version()` 与 `ssl_context()`（`auto`/`1.0`/`1.1`/`1.2`/
 鸭子类型适配，签名对不上也不报错）：
 
 ============================== =================================================
-`verify(data) -> VerifyResult`  **必选**：验证凭据 → valid / invalid / error
+`verify(data) -> VerifyResult`  **必选**：验证凭据 → valid / restricted / invalid / error
 `validate(data) -> list`        可选：字段错误列表（空 = 通过）
 `get_display_summary(data)`     可选：凭据列表中的简短展示文本
 `actions(data) -> list`         可选：声明可用操作
@@ -44,7 +44,7 @@ from typing import Optional
 class VerifyResult:
     """插件验证结果（框架与插件共用的权威定义）"""
 
-    status: str  # valid / invalid / error
+    status: str  # valid / restricted（有效但受限）/ invalid / error
     message: str = ""
     account_info: Optional[dict] = None
 
