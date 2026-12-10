@@ -50,6 +50,14 @@
   把整份列表**再序列化一遍**塞进 `structuredContent`——457 条凭据时纯属重复的约 210KB。
   列表工具（含代理列表）统一关闭结构化输出后，凭据列表响应 ~436KB → ~225KB、插件列表 ~203KB → ~113KB；
   同时列表不再读取密文列（只取 `data_plain`），批量验证启动也不再为取 id 读整库密文。
+- **MCP 事件流压缩**：SSE 通道按标准 HTTP gzip 压缩（Starlette 默认排除 `text/event-stream`，
+  这里显式放开）。457 条凭据的 225KB 列表结果压缩后约 20KB；客户端（httpx / 浏览器
+  EventSource）按 `Content-Encoding` 自动解压，未声明 gzip 的客户端仍收原文。本机测试里
+  耗时主要花在逐条解析上，这项收益体现在跨网络 / Windows 宿主这类带宽受限通道。
+- **远端主机连接按时限收敛**：新增 `connect_direct`，用同一份截止时间在解析出的多个地址间
+  分配预算，替代 `socket.create_connection`「每个地址各等一份超时」的行为——双栈目标不可达时
+  SSH 15 秒档实际会等 30 秒（真实库一次批量验证因此多耗数分钟）。Telnet / FTP 共用的
+  `open_socket` 同步受益。
 
 ### 修复
 

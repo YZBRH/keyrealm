@@ -79,11 +79,39 @@ def _proxy_parts(url: str):
     )
 
 
+def connect_direct(host: str, port_number: int, timeout_seconds: float) -> socket.socket:
+    """直连 TCP，**总耗时不随解析出的地址个数累加**。
+
+    标准库 ``socket.create_connection`` 会逐个尝试 ``getaddrinfo`` 的每个地址、
+    每个地址各给 ``timeout_seconds``，双栈主机（一条 AAAA + 一条 A）在目标不可达时
+    实际要等 2×timeout（实测 SSH 15 秒档变成 30 秒）。这里用同一份截止时间在地址间
+    分配剩余预算，最坏也在一个 timeout 内失败。
+    """
+    deadline = time.monotonic() + timeout_seconds
+    infos = socket.getaddrinfo(host, port_number, 0, socket.SOCK_STREAM)
+    last_error: OSError | None = None
+    for family, socktype, proto, _canon, sockaddr in infos:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        sock = socket.socket(family, socktype, proto)
+        sock.settimeout(remaining)
+        try:
+            sock.connect(sockaddr)
+            return sock
+        except OSError as exc:
+            last_error = exc
+            sock.close()
+    if last_error is not None:
+        raise last_error
+    raise socket.timeout("timed out")
+
+
 def open_socket(host: str, port_number: int, timeout_seconds: float) -> socket.socket:
     """建立到目标的 TCP 连接；配了代理时穿过 SOCKS / HTTP CONNECT 隧道。"""
     proxy_url = sdk_proxy()
     if not proxy_url:
-        return socket.create_connection((host, port_number), timeout=timeout_seconds)
+        return connect_direct(host, port_number, timeout_seconds)
     if _socks is None:
         raise ValueError("经代理连接需要 PySocks，但当前环境没有安装")
     proxy_type, addr, proxy_port, user, password, rdns = _proxy_parts(proxy_url)

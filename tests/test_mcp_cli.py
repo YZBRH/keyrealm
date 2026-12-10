@@ -85,6 +85,8 @@ def test_mcp_lifecycle():
                 with httpx.stream("GET", f"{base}/sse",
                                   headers={"Authorization": f"Bearer {token}"}, timeout=5) as stream:
                     assert stream.status_code == 200
+                    # SSE 事件流按标准 HTTP 压缩（大列表结果走同一条通道）；客户端自动解压
+                    assert stream.headers.get("content-encoding") == "gzip", dict(stream.headers)
                     lines = []
                     for line in stream.iter_lines():
                         lines.append(line)

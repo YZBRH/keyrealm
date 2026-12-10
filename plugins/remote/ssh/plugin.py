@@ -13,6 +13,7 @@ import threading
 import time
 
 from backend.plugin_sdk import VerifyResult, guarded, log, mask_secret, proxy as sdk_proxy
+from remote_common import connect_direct
 
 NAME = "SSH"
 DEFAULT_PORT = 22
@@ -154,8 +155,11 @@ def _connect(data: dict):
     else:
         kwargs["password"] = _text(data, "password")
     sock = _proxy_socket(host, port, timeout)
-    if sock is not None:
-        kwargs["sock"] = sock
+    if sock is None:
+        # 自己建直连 socket：paramiko 内部的 create_connection 会对每个解析地址
+        # 各等一份 timeout，双栈目标不可达时 15 秒会变 30 秒（connect_direct 有总截止）
+        sock = connect_direct(host, port, timeout)
+    kwargs["sock"] = sock
     try:
         client.connect(**kwargs)
     except Exception:
@@ -314,7 +318,7 @@ def _verify_publickey_query(data: dict):
     try:
         sock = _proxy_socket(host, port, timeout)
         if sock is None:
-            sock = socket.create_connection((host, port), timeout=timeout)
+            sock = connect_direct(host, port, timeout)
         transport = ServiceRequestingTransport(sock)
         transport.banner_timeout = timeout
         transport.auth_timeout = timeout

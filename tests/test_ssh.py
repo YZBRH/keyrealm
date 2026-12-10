@@ -22,6 +22,8 @@ sys.path.insert(0, str(ROOT))
 from backend import ssh_session  # noqa: E402
 
 PLUGIN_PATH = ROOT / "plugins" / "remote" / "ssh" / "plugin.py"
+# 与生产加载器一致：插件目录与类别父目录都在 sys.path 上（类别共享模块 remote_common）
+sys.path.insert(0, str(PLUGIN_PATH.parent.parent))
 
 
 def _load_plugin():

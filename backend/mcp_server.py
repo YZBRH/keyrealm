@@ -597,8 +597,18 @@ def _make_asgi_app(mcp: MCPServer):
             return await self.app(scope, receive, send)
 
     sse_app = mcp.sse_app()
+    # 列表结果（457 条凭据 ~225KB）走 SSE 单条事件推送；Windows 侧/跨网络时这条
+    # 通道的吞吐只有 ~1.5–2MB/s，正文压缩直接决定延迟。Starlette 的 GZipMiddleware
+    # 默认**排除 text/event-stream**，这里显式清空排除表：客户端（httpx / 浏览器
+    # EventSource）都按标准 HTTP 解码处理 Content-Encoding，语义不变；未带
+    # Accept-Encoding 的客户端仍拿到原文。
+    from starlette.middleware.gzip import GZipMiddleware
+
+    gzip_app = GZipMiddleware(
+        sse_app, minimum_size=1024, compresslevel=6, exclude_content_types=(),
+    )
     wrapped = Starlette(
-        routes=[Mount("/", app=sse_app)],
+        routes=[Mount("/", app=gzip_app)],
         middleware=[MW(BearerAuthMiddleware)],
     )
     return wrapped
