@@ -255,7 +255,7 @@ function refreshOnActive() {
   const now = Date.now()
   if (now - lastActiveRefreshAt < ACTIVE_REFRESH_MIN_MS) return
   lastActiveRefreshAt = now
-  guard(vaultStore.fetchCredentials())
+  guard(vaultStore.refreshCredentials())
   guard(vaultStore.fetchGroups())
 }
 function handleVisibility() {
@@ -325,7 +325,7 @@ onMounted(() => {
     onEvent(EVENTS.credentialUpdated, (detail) => vaultStore.applyCredentialUpdated(detail)),
   )
   disposers.push(
-    onEvent(EVENTS.credentialsChanged, () => guard(vaultStore.fetchCredentials())),
+    onEvent(EVENTS.credentialsChanged, () => guard(vaultStore.refreshCredentials())),
   )
   disposers.push(
     onEvent(EVENTS.pluginsChanged, () => guard(vaultStore.fetchPlugins())),

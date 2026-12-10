@@ -499,8 +499,81 @@ def list_credentials(
     creds = db.list_credentials(group_id=group_id, credential_type=credential_type,
                                 status=status, search=search,
                                 credential_types=credential_types or None)
-    # 附加敏感字段掩码（如 sk-123…abcd），供列表页直接展示部分凭据信息。
-    # 仅在保险库已解锁时计算；锁定时返回空掩码。
+    return _decorate_credentials(creds)
+
+
+# 服务端分页支持的排序字段 → SQL 列。时间字段在 SQL 里的 NULL 顺序与前端
+# 「空值当 0」一致（ASC 最前、DESC 最后）；名称 / 分组 / 状态仍走前端排序。
+_PAGE_SORT_SQL = {
+    "created_at": "c.created_at",
+    "last_verified": "c.last_verified_at",
+    "last_valid": "c.last_valid_at",
+}
+
+
+def list_credentials_page(
+    group_id: Optional[int] = None,
+    credential_type: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    credential_types: Optional[list] = None,
+    offset: int = 0,
+    limit: int = 50,
+    sort_field: str = "created_at",
+    sort_dir: str = "desc",
+) -> dict:
+    """凭据列表的服务端分页（仅支持时间类排序，供大凭据库的表格使用）。
+
+    名称 / 分组 / 状态的排序语义依赖前端（中文 Collator、插件禁用派生状态），
+    这些排序在前端切回「全量加载 + 本地排序」，见 ``Credentials.vue``。
+    """
+    try:
+        offset = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        offset = 0
+    try:
+        limit = min(500, max(1, int(limit or 50)))
+    except (TypeError, ValueError):
+        limit = 50
+    column = _PAGE_SORT_SQL.get(str(sort_field or ""), "c.created_at")
+    direction = "ASC" if str(sort_dir or "").lower() == "asc" else "DESC"
+    # id 作同值时的稳定次序，避免翻页时行在相邻页之间跳动
+    order_by = f"{column} {direction}, c.id {direction}"
+    creds = db.list_credentials(
+        group_id=group_id, credential_type=credential_type, status=status,
+        search=search, credential_types=credential_types or None,
+        limit=limit, offset=offset, order_by=order_by,
+    )
+    total = db.count_credentials(
+        group_id=group_id, credential_type=credential_type, status=status,
+        search=search, credential_types=credential_types or None,
+    )
+    return {
+        "items": _decorate_credentials(creds),
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+    }
+
+
+def count_credentials(
+    group_id: Optional[int] = None,
+    credential_type: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    credential_types: Optional[list] = None,
+    ungrouped: bool = False,
+) -> dict:
+    """某筛选条件下的凭据总数（分组页统计未分组数量用，不必拉全量列表）。"""
+    return {"total": db.count_credentials(
+        group_id=group_id, credential_type=credential_type, status=status,
+        search=search, credential_types=credential_types or None,
+        ungrouped=bool(ungrouped),
+    )}
+
+
+def _decorate_credentials(creds: list) -> list:
+    """补敏感字段掩码，并去掉前端用不到的密文列（就地修改并返回）。"""
     key = _get_key()
     if key:
         schema_map = {p["credential_type"]: p for p in db.list_plugins()}

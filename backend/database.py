@@ -397,6 +397,38 @@ def delete_group(group_id: int):
 
 # ── credentials ───────────────────────────────────────────
 
+def _credential_where(
+    group_id: Optional[int] = None,
+    credential_type: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    credential_types: Optional[list] = None,
+    ungrouped: bool = False,
+) -> tuple[str, list]:
+    """凭据列表 / 计数的公共 WHERE（``c`` 为 credentials 表别名）。"""
+    clauses = ["1=1"]
+    params: list = []
+    if group_id is not None:
+        clauses.append("c.group_id=?")
+        params.append(group_id)
+    if credential_type:
+        clauses.append("c.credential_type=?")
+        params.append(credential_type)
+    if credential_types:
+        placeholders = ",".join("?" for _ in credential_types)
+        clauses.append(f"c.credential_type IN ({placeholders})")
+        params += list(credential_types)
+    if status:
+        clauses.append("c.status=?")
+        params.append(status)
+    if search:
+        clauses.append("(c.name LIKE ? OR c.data_plain LIKE ?)")
+        params += [f"%{search}%", f"%{search}%"]
+    if ungrouped:
+        clauses.append("c.group_id IS NULL")
+    return " AND ".join(clauses), params
+
+
 def list_credentials(
     group_id: Optional[int] = None,
     credential_type: Optional[str] = None,
@@ -404,11 +436,15 @@ def list_credentials(
     search: Optional[str] = None,
     credential_types: Optional[list] = None,
     include_data: bool = True,
+    limit: Optional[int] = None,
+    offset: int = 0,
+    order_by: str = "c.updated_at DESC",
 ) -> list[dict]:
     """列出凭据。
 
     ``include_data=False`` 时不取 ``data_encrypted`` / ``data_plain`` 两列——
     仪表盘这类只做聚合统计的调用方用不到凭据值，省掉密文传输与 JSON 解析。
+    ``limit`` / ``offset`` 供服务端分页（``order_by`` 由调用方给受控常量）。
     """
     if include_data:
         columns = "c.*"
@@ -416,30 +452,18 @@ def list_credentials(
         columns = ("c.id, c.name, c.credential_type, c.group_id, c.status, "
                    "c.status_detail, c.last_verified_at, c.last_valid_at, "
                    "c.created_at, c.updated_at")
+    where, params = _credential_where(group_id, credential_type, status, search,
+                                      credential_types)
     sql = f"""
         SELECT {columns}, g.name as group_name
         FROM credentials c
         LEFT JOIN groups g ON g.id = c.group_id
-        WHERE 1=1
+        WHERE {where}
+        ORDER BY {order_by}
     """
-    params: list = []
-    if group_id is not None:
-        sql += " AND c.group_id=?"
-        params.append(group_id)
-    if credential_type:
-        sql += " AND c.credential_type=?"
-        params.append(credential_type)
-    if credential_types:
-        placeholders = ",".join("?" for _ in credential_types)
-        sql += f" AND c.credential_type IN ({placeholders})"
-        params += list(credential_types)
-    if status:
-        sql += " AND c.status=?"
-        params.append(status)
-    if search:
-        sql += " AND (c.name LIKE ? OR c.data_plain LIKE ?)"
-        params += [f"%{search}%", f"%{search}%"]
-    sql += " ORDER BY c.updated_at DESC"
+    if limit is not None:
+        sql += " LIMIT ? OFFSET ?"
+        params += [int(limit), max(0, int(offset or 0))]
     with _lock:
         rows = get_conn().execute(sql, params).fetchall()
     results = []
@@ -451,6 +475,23 @@ def list_credentials(
             d["status_detail"] = json.loads(d.get("status_detail") or "{}")
         results.append(d)
     return results
+
+
+def count_credentials(
+    group_id: Optional[int] = None,
+    credential_type: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    credential_types: Optional[list] = None,
+    ungrouped: bool = False,
+) -> int:
+    """与 ``list_credentials`` 同一套筛选条件下的总条数（服务端分页用）。"""
+    where, params = _credential_where(group_id, credential_type, status, search,
+                                      credential_types, ungrouped)
+    with _lock:
+        row = get_conn().execute(
+            f"SELECT COUNT(*) FROM credentials c WHERE {where}", params).fetchone()
+    return int(row[0] if row else 0)
 
 
 def get_credential(cred_id: int) -> Optional[dict]:

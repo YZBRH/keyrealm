@@ -217,6 +217,18 @@ class VaultApi:
                          search=None, credential_types=None):
         return api.list_credentials(group_id, credential_type, status, search, credential_types)
 
+    def list_credentials_page(self, group_id=None, credential_type=None, status=None,
+                              search=None, credential_types=None, offset=0, limit=50,
+                              sort_field="created_at", sort_dir="desc"):
+        return api.list_credentials_page(group_id, credential_type, status, search,
+                                         credential_types, offset, limit,
+                                         sort_field, sort_dir)
+
+    def count_credentials(self, group_id=None, credential_type=None, status=None,
+                          search=None, credential_types=None, ungrouped=False):
+        return api.count_credentials(group_id, credential_type, status, search,
+                                     credential_types, ungrouped)
+
     def get_credential(self, credential_id: int):
         return api.get_credential(credential_id)
 

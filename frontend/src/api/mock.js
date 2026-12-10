@@ -379,6 +379,32 @@ export function createMockApi() {
     state.logs.push({ level, text: logLine(level, name, message) })
   }
 
+  // 凭据列表的公共实现（list_credentials / 分页 / 计数共用）。
+  // 注意不能写成 `this.list_credentials`：桥接层是 `const fn = bridge[method]; fn(...)`，
+  // 方法调用时 this 是 undefined。
+  const listAllCredentials = async (groupId = null, credentialType = null, status = null,
+    search = null, credentialTypes = null) => {
+    await delay()
+    requireUnlocked()
+    const keyword = search ? String(search).toLowerCase() : null
+    const typeSet = Array.isArray(credentialTypes) && credentialTypes.length ? new Set(credentialTypes) : null
+    const items = state.credentials
+      .filter((item) => (groupId == null ? true : item.group_id === groupId))
+      .filter((item) => (credentialType == null ? true : item.credential_type === credentialType))
+      .filter((item) => (typeSet == null ? true : typeSet.has(item.credential_type)))
+      .filter((item) => (status == null ? true : item.status === status))
+      .filter((item) => {
+        if (!keyword) return true
+        const plugin = pluginOf(item.credential_type)
+        const haystack = [item.name, item.credential_type, plugin ? plugin.name : '', groupName(item.group_id) || '']
+          .join(' ')
+          .toLowerCase()
+        return haystack.includes(keyword)
+      })
+      .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
+    return clone(items.map(decorate))
+  }
+
   return {
     // ── 认证 / 锁 ──────────────────────────────────────────
     async is_initialized() {
@@ -429,29 +455,36 @@ export function createMockApi() {
 
     // ── 凭据 ──────────────────────────────────────────────
     async list_credentials(groupId = null, credentialType = null, status = null, search = null, credentialTypes = null) {
-      await delay()
-      requireUnlocked()
-      const keyword = search ? String(search).toLowerCase() : null
-      const typeSet = Array.isArray(credentialTypes) && credentialTypes.length ? new Set(credentialTypes) : null
-      const items = state.credentials
-        .filter((item) => (groupId == null ? true : item.group_id === groupId))
-        .filter((item) => (credentialType == null ? true : item.credential_type === credentialType))
-        .filter((item) => (typeSet == null ? true : typeSet.has(item.credential_type)))
-        .filter((item) => (status == null ? true : item.status === status))
-        .filter((item) => {
-          if (!keyword) return true
-          const plugin = pluginOf(item.credential_type)
-          const haystack = [item.name, item.credential_type, plugin ? plugin.name : '', groupName(item.group_id) || '']
-            .join(' ')
-            .toLowerCase()
-          return haystack.includes(keyword)
-        })
-        .sort((a, b) => b.updated_at.localeCompare(a.updated_at))
-      return clone(items.map(decorate))
+      return listAllCredentials(groupId, credentialType, status, search, credentialTypes)
     },
 
-    async get_credential(id) {
-      await delay(40)
+    // 服务端分页（mock：内存里排序 + 切片，语义与真实后端一致）
+    async list_credentials_page(groupId = null, credentialType = null, status = null,
+      search = null, credentialTypes = null, offset = 0, limit = 50,
+      sortField = 'created_at', sortDir = 'desc') {
+      const all = await listAllCredentials(groupId, credentialType, status, search, credentialTypes)
+      const key = sortField === 'last_verified' ? 'last_verified_at'
+        : sortField === 'last_valid' ? 'last_valid_at' : 'created_at'
+      const sign = String(sortDir).toLowerCase() === 'asc' ? 1 : -1
+      all.sort((a, b) => sign * String(a[key] || '').localeCompare(String(b[key] || '')))
+      return {
+        items: all.slice(offset, offset + limit),
+        total: all.length,
+        offset,
+        limit,
+      }
+    },
+
+    async count_credentials(groupId = null, credentialType = null, status = null,
+      search = null, credentialTypes = null, ungrouped = false) {
+      const all = await listAllCredentials(groupId, credentialType, status, search, credentialTypes)
+      const rows = ungrouped
+        ? all.filter((item) => item.group_id === null || item.group_id === undefined)
+        : all
+      return { total: rows.length }
+    },
+
+    async get_credential(id) {      await delay(40)
       requireUnlocked()
       const found = state.credentials.find((item) => item.id === Number(id))
       if (!found) throw new Error(`凭据 #${id} 不存在`)

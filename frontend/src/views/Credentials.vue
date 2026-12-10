@@ -67,9 +67,29 @@ function isBatchVerifying(id) {
   return batchVerifyIds.value.has(String(id))
 }
 
-function openBatchPick() {
+// 批量验证 / 批量删除 / 去重对话框需要「当前筛选下的全量列表」（可跨分页）。
+// 表格走服务端分页时只有当前页，所以打开对话框时单独拉一次全量，避免这些操作
+// 被悄悄限制在当前页的 10 条上。
+const dialogRows = ref([])
+const dialogRowsLoading = ref(false)
+
+async function ensureDialogRows() {
+  dialogRowsLoading.value = true
+  try {
+    dialogRows.value = await vaultStore.fetchAllCredentials()
+  } catch (err) {
+    ElMessage.error(err.message || '加载凭据列表失败')
+    dialogRows.value = []
+  } finally {
+    dialogRowsLoading.value = false
+  }
+  return dialogRows.value
+}
+
+async function openBatchPick() {
   // 批量验证进行中不允许再开一轮（按钮也已置灰，这里防的是快捷键/程序化入口）
   if (batchRunning.value) return
+  await ensureDialogRows()
   batchPickVisible.value = true
 }
 
@@ -79,27 +99,28 @@ const deletePickVisible = ref(false)
 const deletePickIds = ref([])
 const deleteStarting = ref(false)
 
-// 勾选范围是 vaultStore.credentials（当前树 / 筛选过滤后的整批，与批量验证同源，天然跨分页）
+// 勾选范围是 dialogRows（当前树 / 筛选过滤后的整批，与批量验证同源，天然跨分页）
 const deleteAllChecked = computed(
   () =>
-    vaultStore.credentials.length > 0 &&
-    deletePickIds.value.length === vaultStore.credentials.length,
+    dialogRows.value.length > 0 &&
+    deletePickIds.value.length === dialogRows.value.length,
 )
 const deleteIndeterminate = computed(
   () =>
     deletePickIds.value.length > 0 &&
-    deletePickIds.value.length < vaultStore.credentials.length,
+    deletePickIds.value.length < dialogRows.value.length,
 )
 
-function openBatchDelete() {
+async function openBatchDelete() {
   // 手动批量验证进行中整页互斥（按钮也已置灰，这里防的是快捷键 / 程序化入口）
   if (batchRunning.value) return
+  await ensureDialogRows()
   deletePickIds.value = []
   deletePickVisible.value = true
 }
 
 function onDeletePickAll(checked) {
-  deletePickIds.value = checked ? vaultStore.credentials.map((c) => c.id) : []
+  deletePickIds.value = checked ? dialogRows.value.map((c) => c.id) : []
 }
 
 async function startBatchDelete() {
@@ -147,22 +168,23 @@ const dedupeMergeNotes = ref({})    // 组下标 → 是否合并描述/备注
 
 const dedupeAllChecked = computed(
   () =>
-    vaultStore.credentials.length > 0 &&
-    dedupeScopeIds.value.length === vaultStore.credentials.length,
+    dialogRows.value.length > 0 &&
+    dedupeScopeIds.value.length === dialogRows.value.length,
 )
 const dedupeIndeterminate = computed(
   () =>
     dedupeScopeIds.value.length > 0 &&
-    dedupeScopeIds.value.length < vaultStore.credentials.length,
+    dedupeScopeIds.value.length < dialogRows.value.length,
 )
 const dedupeDuplicateCount = computed(
   () => dedupeGroups.value.reduce((n, g) => n + g.items.length, 0),
 )
 
-function openDedupe() {
+async function openDedupe() {
   if (batchRunning.value) return
+  await ensureDialogRows()
   // 默认全选当前列表（受目录树 / 筛选影响），与批量验证、批量删除同源
-  dedupeScopeIds.value = vaultStore.credentials.map((c) => c.id)
+  dedupeScopeIds.value = dialogRows.value.map((c) => c.id)
   dedupeGroups.value = []
   dedupeScanned.value = false
   dedupeKeep.value = {}
@@ -171,7 +193,7 @@ function openDedupe() {
 }
 
 function onDedupePickAll(checked) {
-  dedupeScopeIds.value = checked ? vaultStore.credentials.map((c) => c.id) : []
+  dedupeScopeIds.value = checked ? dialogRows.value.map((c) => c.id) : []
 }
 
 async function scanDuplicates() {
@@ -228,7 +250,7 @@ async function applyDedupe() {
       kept += 1
       deleted += (res && res.deleted != null) ? res.deleted : removeIds.length
     }
-    await vaultStore.fetchCredentials()
+    await loadRows()
     ElMessage.success(`去重完成：保留 ${kept} 组，删除 ${deleted} 条重复凭据`)
     dedupeVisible.value = false
   } catch (err) {
@@ -1025,7 +1047,7 @@ async function runActionForm() {
     if (Array.isArray(res?.data_updated) && res.data_updated.length) {
       const id = dialog.credentialId
       ElMessage.success(`已更新凭据字段：${res.data_updated.join('、')}`)
-      await vaultStore.fetchCredentials()
+      await loadRows()
       const row = (vaultStore.credentials || []).find((c) => c.id === id)
       if (row) verifyRow(row)
     }
@@ -1818,6 +1840,15 @@ const sortDir = ref(localStorage.getItem(SORT_DIR_KEY) === 'asc' ? 'asc' : 'desc
 watch(sortField, (value) => localStorage.setItem(SORT_FIELD_KEY, value))
 watch(sortDir, (value) => localStorage.setItem(SORT_DIR_KEY, value))
 
+// 服务端分页只覆盖**时间类**排序：后端返回的页就是全局有序的。
+// 名称 / 分组 / 状态依赖中文 Collator 与「插件禁用」派生状态，仍切回全量加载 + 本地排序，
+// 保证排序语义与大凭据库之外的行为完全一致。
+const PAGED_SORT_FIELDS = new Set(['created_at', 'last_verified', 'last_valid'])
+const serverPaged = computed(() => PAGED_SORT_FIELDS.has(sortField.value))
+const totalCount = computed(() => (serverPaged.value
+  ? (vaultStore.credentialTotal || 0)
+  : (vaultStore.credentials || []).length))
+
 // 状态排序权重：需要处理的排前面（配合「升序」= 异常优先）
 // plugin_disabled 排最后：它的凭据是「暂时动不了」，不是「有问题等你处理」，
 // 混进异常堆里只会挡住真正要看的行。
@@ -1846,6 +1877,8 @@ const SORT_COMPARATORS = {
 }
 
 const sortedCredentials = computed(() => {
+  // 服务端分页模式下后端已按时间排序并切好页，直接展示。
+  if (serverPaged.value) return vaultStore.credentials || []
   const rows = [...(vaultStore.credentials || [])]
   const compare = SORT_COMPARATORS[sortField.value] || SORT_COMPARATORS.created_at
   const sign = sortDir.value === 'asc' ? 1 : -1
@@ -1903,7 +1936,7 @@ function onPageSizeChange(value) {
 }
 
 const totalPages = computed(() =>
-  Math.max(1, Math.ceil((vaultStore.credentials?.length || 0) / pageSize.value)),
+  Math.max(1, Math.ceil(totalCount.value / pageSize.value)),
 )
 
 // 条数变少（删除 / 筛选命中更少 / 调大每页条数）后停在越界页会看到一张空表，
@@ -1922,8 +1955,9 @@ function onPageJump(value) {
     : 1
 }
 
-/** 当前页要展示的行。总条数 ≤ 每页条数时就是全部行（1 页）。 */
+/** 当前页要展示的行。服务端分页时后端已经切好页；全量模式在本地切片。 */
 const pagedCredentials = computed(() => {
+  if (serverPaged.value) return sortedCredentials.value
   const start = (currentPage.value - 1) * pageSize.value
   return sortedCredentials.value.slice(start, start + pageSize.value)
 })
@@ -2022,13 +2056,36 @@ onBeforeUnmount(() => {
 
 // ── 数据加载与操作 ────────────────────────────────────────
 
+async function loadRows() {
+  if (serverPaged.value) {
+    return vaultStore.fetchCredentialsPage({
+      offset: (currentPage.value - 1) * pageSize.value,
+      limit: pageSize.value,
+      sortField: sortField.value,
+      sortDir: sortDir.value,
+    })
+  }
+  return vaultStore.fetchCredentials()
+}
+
 async function load() {
   try {
-    await Promise.all([vaultStore.fetchCredentials(), vaultStore.fetchGroups(), vaultStore.fetchPlugins()])
+    await Promise.all([loadRows(), vaultStore.fetchGroups(), vaultStore.fetchPlugins()])
   } catch (err) {
     ElMessage.error(err.message || '加载凭据失败')
   }
 }
+
+// 服务端分页下的翻页 / 改每页条数 / 换时间类排序都要重新请求；
+// 在「时间类 ↔ 名称类」排序之间切换时也要重拉（两种模式的数据集不同）。
+watch([currentPage, pageSize], () => {
+  if (serverPaged.value) loadRows().catch((err) => ElMessage.error(err.message || '加载失败'))
+})
+watch([sortField, sortDir, serverPaged], ([, , paged], [, , prevPaged]) => {
+  if (paged || prevPaged) {
+    loadRows().catch((err) => ElMessage.error(err.message || '加载失败'))
+  }
+})
 
 let searchTimer = null
 watch(
@@ -2037,7 +2094,7 @@ watch(
     if (searchTimer) clearTimeout(searchTimer)
     searchTimer = setTimeout(() => {
       currentPage.value = 1
-      vaultStore.fetchCredentials().catch((err) => ElMessage.error(err.message || '搜索失败'))
+      loadRows().catch((err) => ElMessage.error(err.message || '搜索失败'))
     }, 350)
   },
 )
@@ -2046,7 +2103,7 @@ function applyFilters() {
   // 换了筛选条件就是另一批数据，停在第 5 页没有意义 —— 一律回第 1 页。
   // （排序不在此列：顺序变了但总条数不变，留在原页更符合预期。）
   currentPage.value = 1
-  vaultStore.fetchCredentials().catch((err) => ElMessage.error(err.message || '筛选失败'))
+  loadRows().catch((err) => ElMessage.error(err.message || '筛选失败'))
 }
 
 function resetFilters() {
@@ -2146,7 +2203,7 @@ onMounted(async () => {
   <div class="page">
     <div class="page-toolbar">
       <h2 class="section-title">凭据管理</h2>
-      <span class="text-muted">共 {{ vaultStore.credentials.length }} 条</span>
+      <span class="text-muted">共 {{ totalCount }} 条</span>
       <div class="spacer" />
       <el-select v-model="sortField" class="sort-field" :prefix-icon="Sort">
         <el-option v-for="opt in SORT_FIELDS" :key="opt.value" :label="opt.label" :value="opt.value" />
@@ -2220,7 +2277,7 @@ onMounted(async () => {
              最右是翻页箭头（左右箭头 = 上一页 / 下一页），其左是「每页 xx 条」。
              条数下拉除预设值外允许手输（filterable + allow-create）。
              空列表时不渲染（「1 / 1」和每页条数下拉在空表上没有意义）。 -->
-        <div v-if="vaultStore.credentials.length" class="pager">
+        <div v-if="totalCount" class="pager">
           <!-- 「每页」「条」写在选择框外面：allow-create 造出来的选项 label 就是用户输入的原文，
                若把单位塞进预设项的 label（「每页 20 条」），自定义值就会显示成光秃秃的「37」，
                两种形态混在一处很难看。单位放外面，两种来源的显示就一致了。 -->
@@ -2483,7 +2540,7 @@ onMounted(async () => {
       </el-card>
     </div>
 
-    <BatchVerifyDialog v-model="batchPickVisible" :candidates="vaultStore.credentials" />
+    <BatchVerifyDialog v-model="batchPickVisible" :candidates="dialogRows" />
 
     <el-dialog
       v-model="deletePickVisible"
@@ -2499,7 +2556,7 @@ onMounted(async () => {
           @change="onDeletePickAll"
         >全选</el-checkbox>
         <span class="pick-count text-muted">
-          已选 {{ deletePickIds.length }} / {{ vaultStore.credentials.length }}
+          已选 {{ deletePickIds.length }} / {{ dialogRows.length }}
         </span>
       </div>
       <el-alert
@@ -2513,7 +2570,7 @@ onMounted(async () => {
         <el-checkbox-group v-model="deletePickIds">
           <!-- 与批量验证不同：这里**不置灰任何行**。删除是纯本地数据操作，
                插件禁用与否都不影响能否删掉这条凭据。 -->
-          <div v-for="row in vaultStore.credentials" :key="row.id" class="pick-row">
+          <div v-for="row in dialogRows" :key="row.id" class="pick-row">
             <el-checkbox :value="row.id" :disabled="deleteStarting">
               <span class="pick-name">{{ row.name }}</span>
               <span class="pick-type text-muted">{{ typeLabel(row.credential_type) }}</span>
@@ -2521,7 +2578,7 @@ onMounted(async () => {
           </div>
         </el-checkbox-group>
         <el-empty
-          v-if="!vaultStore.credentials.length"
+          v-if="!dialogRows.length"
           description="暂无可删除的凭据"
           :image-size="60"
         />
@@ -2554,7 +2611,7 @@ onMounted(async () => {
           @change="onDedupePickAll"
         >全选</el-checkbox>
         <span class="pick-count text-muted">
-          扫描范围 {{ dedupeScopeIds.length }} / {{ vaultStore.credentials.length }}
+          扫描范围 {{ dedupeScopeIds.length }} / {{ dialogRows.length }}
         </span>
         <el-button
           size="small"
@@ -2567,7 +2624,7 @@ onMounted(async () => {
 
       <div v-if="!dedupeScanned" class="pick-list">
         <el-checkbox-group v-model="dedupeScopeIds">
-          <div v-for="row in vaultStore.credentials" :key="row.id" class="pick-row">
+          <div v-for="row in dialogRows" :key="row.id" class="pick-row">
             <el-checkbox :value="row.id" :disabled="dedupeScanning">
               <span class="pick-name">{{ row.name }}</span>
               <span class="pick-type text-muted">{{ typeLabel(row.credential_type) }}</span>
@@ -2575,7 +2632,7 @@ onMounted(async () => {
           </div>
         </el-checkbox-group>
         <el-empty
-          v-if="!vaultStore.credentials.length"
+          v-if="!dialogRows.length"
           description="暂无可去重的凭据"
           :image-size="60"
         />

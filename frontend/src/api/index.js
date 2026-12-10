@@ -153,6 +153,31 @@ export const api = {
       filters.search ? filters.search.trim() : null,
       filters.credential_types ?? null,
     ),
+  // 服务端分页（只支持时间类排序；名称/分组/状态排序仍由前端全量加载后处理）
+  listCredentialsPage: (filters = {}, offset = 0, limit = 50,
+    sortField = 'created_at', sortDir = 'desc') =>
+    call(
+      'list_credentials_page',
+      filters.group_id ?? null,
+      filters.credential_type ?? null,
+      filters.status ?? null,
+      filters.search ? filters.search.trim() : null,
+      filters.credential_types ?? null,
+      offset,
+      limit,
+      sortField,
+      sortDir,
+    ),
+  countCredentials: (filters = {}, ungrouped = false) =>
+    call(
+      'count_credentials',
+      filters.group_id ?? null,
+      filters.credential_type ?? null,
+      filters.status ?? null,
+      filters.search ? filters.search.trim() : null,
+      filters.credential_types ?? null,
+      ungrouped,
+    ),
   getCredential: (id) => call('get_credential', id),
   // 注意：pywebview 桥接只支持位置参数，顺序必须与后端
   // VaultApi.create_credential(name, credential_type, data, group_id, auto_verify) 严格一致

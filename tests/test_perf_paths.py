@@ -92,6 +92,36 @@ def test_has_actions_static_without_import():
     assert plugin_manager._loaded_modules == {}
 
 
+def test_server_side_paging_and_count():
+    key = api._get_key()
+    for i in range(25):
+        db.create_credential(
+            name=f"page-{i:02d}", credential_type="llm_moonshot",
+            data_encrypted=encrypt_dict(key, {"api_key": f"sk-page-{i}"}),
+            data_plain={"notes": ""},
+        )
+    first = api.list_credentials_page(
+        credential_type="llm_moonshot", offset=0, limit=10,
+        sort_field="created_at", sort_dir="asc")
+    assert first["total"] == 25 and len(first["items"]) == 10
+    assert [c["name"] for c in first["items"]] == [f"page-{i:02d}" for i in range(10)]
+    assert all("data_encrypted" not in c for c in first["items"])
+
+    last = api.list_credentials_page(
+        credential_type="llm_moonshot", offset=20, limit=10,
+        sort_field="created_at", sort_dir="asc")
+    assert len(last["items"]) == 5
+
+    desc = api.list_credentials_page(
+        credential_type="llm_moonshot", offset=0, limit=3,
+        sort_field="created_at", sort_dir="desc")
+    assert [c["name"] for c in desc["items"]] == ["page-24", "page-23", "page-22"]
+
+    assert api.count_credentials(credential_type="llm_moonshot")["total"] == 25
+    assert api.count_credentials(credential_type="llm_moonshot", ungrouped=True)["total"] == 25
+    assert api.count_credentials(credential_type="llm_moonshot", search="page-1")["total"] == 10
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

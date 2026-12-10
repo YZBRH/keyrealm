@@ -4,6 +4,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Delete, Edit, Plus, Refresh } from '@element-plus/icons-vue'
 
 import { useVaultStore } from '@/stores/vault'
+import { api } from '@/api'
 import { formatDateTime } from '@/utils/format'
 
 const vaultStore = useVaultStore()
@@ -24,9 +25,9 @@ const rules = {
   ],
 }
 
-const ungroupedCount = computed(
-  () => vaultStore.credentials.filter((item) => item.group_id === null || item.group_id === undefined).length,
-)
+// 未分组数量走后端 COUNT，不再为了一个数字拉全量凭据列表
+const ungroupedTotal = ref(0)
+const ungroupedCount = computed(() => ungroupedTotal.value)
 
 const isEdit = computed(() => editingId.value !== null)
 
@@ -99,7 +100,11 @@ async function remove(row) {
 
 async function reload() {
   try {
-    await Promise.all([vaultStore.fetchGroups(), vaultStore.fetchCredentials()])
+    const [, count] = await Promise.all([
+      vaultStore.fetchGroups(),
+      api.countCredentials({}, true),
+    ])
+    ungroupedTotal.value = Number(count && count.total) || 0
   } catch (err) {
     ElMessage.error(err.message || '加载分组失败')
   }

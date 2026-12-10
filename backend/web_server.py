@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
 import json
 import secrets
 from datetime import datetime
@@ -28,6 +29,9 @@ from . import api, logger
 from . import database as db
 
 _log = logger.get_logger(__name__)
+
+# 大于该字节数的 JSON 响应才 gzip（小响应压缩反而不划算）。浏览器 fetch 会自动解压。
+_GZIP_MIN = 1024
 
 # 这些接口依赖本机窗口 / 原生文件对话框，Web 模式下由前端桥接层单独处理或拒绝。
 _BLOCKED_METHODS = {
@@ -83,13 +87,18 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
             return _safe_equal(auth[7:].strip(), token)
         return _safe_equal(request.query_params.get("token", ""), token)
 
-    def json_response(payload: Any, status_code: int = 200) -> Response:
+    def json_response(payload: Any, status_code: int = 200, request=None) -> Response:
         # 与 pywebview 的 JS-API 序列化口径一致：未知类型一律 str()
-        return Response(
-            json.dumps(payload, ensure_ascii=False, default=str),
-            status_code=status_code,
-            media_type="application/json",
-        )
+        raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+        headers = {}
+        if request is not None and len(raw) >= _GZIP_MIN:
+            accept = (request.headers.get("accept-encoding") or "").lower()
+            if "gzip" in accept:
+                raw = gzip.compress(raw, 6)
+                headers["Content-Encoding"] = "gzip"
+                headers["Vary"] = "Accept-Encoding"
+        return Response(raw, status_code=status_code, media_type="application/json",
+                        headers=headers)
 
     async def index(request):
         if not authorized(request):
@@ -155,7 +164,7 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
             _log.exception("Web API 调用失败：%s", method)
             return JSONResponse({"ok": False, "message": f"{type(exc).__name__}: {exc}"},
                                 status_code=500)
-        return json_response(result)
+        return json_response(result, request=request)
 
     async def export_backup(request):
         if not authorized(request):
@@ -171,14 +180,14 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
             api.build_backup_doc, scope, encrypted, credential_ids,
         )
         if not built.get("ok"):
-            return json_response(built)
+            return json_response(built, request=request)
         doc = built["document"]
         count = int((doc.get("counts") or {}).get("credentials") or 0)
         filename = f"keyrealm-backup-{datetime.now():%Y%m%d-%H%M%S}.json"
         return json_response({
             "ok": True, "document": doc, "filename": filename,
             "count": count, "encrypted": encrypted, "scope": scope,
-        })
+        }, request=request)
 
     async def import_backup(request):
         if not authorized(request):
@@ -197,7 +206,7 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
         )
         if isinstance(result, dict) and result.get("need_password"):
             result["path"] = source
-        return json_response(result)
+        return json_response(result, request=request)
 
     async def log_file(request):
         if not authorized(request):

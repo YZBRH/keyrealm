@@ -10,8 +10,10 @@ TLS 版本策略 `tls_version()` 与 `ssl_context()`（`auto`/`1.0`/`1.1`/`1.2`/
 **插件只允许 `import backend.plugin_sdk`，不得 import backend 的其它模块** —— 本模块是框架
 与插件之间唯一被承诺稳定的边界，backend 内部实现可自由重构而不影响插件。
 
-本模块是**叶子模块**：只依赖标准库与 httpx，不 import 任何 backend 模块——自包含、可单独
-拷出去用，也不会与 backend 内部形成循环依赖。
+本模块是**叶子模块**：只依赖标准库，不 import 任何 backend 模块——自包含、可单独
+拷出去用，也不会与 backend 内部形成循环依赖。httpx 与 TLS 传输类延迟到
+``make_client()`` 时才导入（见 ``backend/http_transport.py``），保证不发请求的
+命令不必为它付启动时间。
 
 插件需实现的接口（标「可选」的未实现即视为不支持，框架侧在 `backend/plugin_base.py` 做
 鸭子类型适配，签名对不上也不报错）：
@@ -36,8 +38,6 @@ import ssl
 import sys
 from dataclasses import dataclass
 from typing import Optional
-
-import httpx
 
 
 @dataclass
@@ -249,39 +249,7 @@ def _chain_text(exc: BaseException, limit: int = 4) -> str:
     return " <- ".join(parts)
 
 
-class _TlsPolicyTransport(httpx.HTTPTransport):
-    """``auto`` 下握手在连接阶段失败时，用 TLS 1.2 重发一次（证书校验照旧）。
-
-    放 transport 层的原因：插件调用处看不到「握手失败」这个中间状态，没有重试机会。
-    ``handle_request`` 收到的是已缓冲的请求，重发不丢 body。
-    """
-
-    def __init__(self, *, tls_mode: str = "auto", verify=True, **kwargs):
-        self._mode = tls_mode
-        self._verify = verify
-        self._kwargs = kwargs
-        self._fallback: Optional[httpx.HTTPTransport] = None
-        pinned = tls_mode if tls_mode in _PINNED_VERSIONS else None
-        # 一律自建 context（不传 verify=True）：`_ssl_context` 除了版本与校验，还挂着
-        # 兼容中间设备的开关，交给 httpx 默认上下文会漏掉它。
-        super().__init__(verify=_ssl_context(pinned, verify), **kwargs)
-
-    def handle_request(self, request: httpx.Request) -> httpx.Response:
-        try:
-            return super().handle_request(request)
-        except httpx.ConnectError as exc:
-            if self._mode != "auto" or not _is_tls_failure(exc):
-                raise
-            if self._fallback is None:
-                log("TLS 握手在连接阶段失败（疑似目标只接受特定 TLS 版本）→ 回退 TLS 1.2 重试一次")
-                log(f"  首次失败原因：{_chain_text(exc)}")
-                self._fallback = httpx.HTTPTransport(
-                    verify=_ssl_context("1.2", self._verify), **self._kwargs)
-            try:
-                return self._fallback.handle_request(request)
-            except httpx.ConnectError as retry_exc:
-                log(f"  TLS 1.2 回退仍失败：{_chain_text(retry_exc)}")
-                raise
+# TLS 传输层（需要 httpx）在 backend/http_transport.py，由 make_client() 延迟导入。
 
 
 
@@ -293,7 +261,12 @@ def make_client(follow_redirects: bool = True,
     ``request_timeout`` 为空时用全局超时 ``timeout()``。
     ``verify=False`` 关闭证书校验（自签内网自建用）；``None`` = 默认校验。
     """
-    transport = _TlsPolicyTransport(
+    # httpx 与 TLS 传输类按需导入：本函数的调用方必然是发请求的插件，此时多付一次
+    # 约 35ms 的导入是值得的；而 status / list 这类命令完全不会走到这里。
+    import httpx
+    from .http_transport import TlsPolicyTransport
+
+    transport = TlsPolicyTransport(
         tls_mode=tls_version(),
         verify=False if verify is False else True,
         proxy=proxy(),
@@ -350,6 +323,9 @@ def guarded(fn):
     """
 
     def wrapper(*args, **kwargs):
+        # 只在真的要兜异常时才导入 httpx（纯本地命令 / 不出网的插件用不到）。
+        import httpx
+
         try:
             return fn(*args, **kwargs)
         except httpx.TimeoutException:

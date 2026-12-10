@@ -54,9 +54,17 @@ function applyTreeOrder(items, order, keyOf) {
   return ordered
 }
 
+// 列表请求序号：快速翻页 / 连续改筛选时，只让最后一次请求的结果落到 state，
+// 避免慢的旧响应把界面覆盖回上一页。
+let credentialsFetchSeq = 0
+
 export const useVaultStore = defineStore('vault', {
   state: () => ({
     credentials: [],
+    // 当前筛选条件下的总条数（服务端分页时来自后端 COUNT；全量模式 = credentials.length）
+    credentialTotal: 0,
+    // 最近一次列表请求，用于「凭据变化」事件后按当前模式刷新（避免每次都拉全量）
+    lastCredentialsRequest: null,
     groups: [],
     plugins: [],
     // 目录树的自定义顺序（类别 / 插件两层）。存的是**顺序清单**而非全量快照：没被列到的
@@ -154,7 +162,11 @@ export const useVaultStore = defineStore('vault', {
 
   actions: {
     clear() {
+      // 作废在途的列表请求：锁库后旧响应不能再把凭据塞回内存
+      credentialsFetchSeq += 1
       this.credentials = []
+      this.credentialTotal = 0
+      this.lastCredentialsRequest = null
       this.groups = []
       this.plugins = []
       this.treeOrder = { categories: [], plugins: [] }
@@ -166,14 +178,50 @@ export const useVaultStore = defineStore('vault', {
 
     // ── 凭据 ──────────────────────────────────────────────
     async fetchCredentials() {
+      const seq = ++credentialsFetchSeq
       this.loadingCredentials = true
       try {
         const items = await api.listCredentials(this.filters)
+        if (seq !== credentialsFetchSeq) return this.credentials
         this.credentials = Array.isArray(items) ? items : []
+        this.credentialTotal = this.credentials.length
+        this.lastCredentialsRequest = { kind: 'full' }
       } finally {
-        this.loadingCredentials = false
+        if (seq === credentialsFetchSeq) this.loadingCredentials = false
       }
       return this.credentials
+    },
+
+    /** 服务端分页：只拉当前页（时间类排序由后端保证全局有序）。 */
+    async fetchCredentialsPage({ offset = 0, limit = 50, sortField = 'created_at',
+      sortDir = 'desc' } = {}) {
+      const seq = ++credentialsFetchSeq
+      this.loadingCredentials = true
+      try {
+        const res = await api.listCredentialsPage(this.filters, offset, limit,
+          sortField, sortDir)
+        if (seq !== credentialsFetchSeq) return this.credentials
+        this.credentials = Array.isArray(res && res.items) ? res.items : []
+        this.credentialTotal = Number(res && res.total) || 0
+        this.lastCredentialsRequest = { kind: 'page', offset, limit, sortField, sortDir }
+      } finally {
+        if (seq === credentialsFetchSeq) this.loadingCredentials = false
+      }
+      return this.credentials
+    },
+
+    /** 按最近一次请求的模式刷新（凭据增删改 / 事件回调后调用）。 */
+    async refreshCredentials() {
+      const last = this.lastCredentialsRequest
+      if (!last) return this.credentials
+      if (last.kind === 'page') return this.fetchCredentialsPage(last)
+      return this.fetchCredentials()
+    },
+
+    /** 拉取当前筛选下的**全量**列表但不覆盖表格数据（批量/删除/去重对话框用）。 */
+    async fetchAllCredentials() {
+      const items = await api.listCredentials(this.filters)
+      return Array.isArray(items) ? items : []
     },
 
     async createCredential(payload) {
