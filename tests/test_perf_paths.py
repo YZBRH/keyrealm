@@ -82,6 +82,16 @@ def test_sync_plugins_can_skip_module_imports():
     plugin_manager._loaded_modules.clear()
 
 
+def test_has_actions_static_without_import():
+    """插件页查询 has_actions 不应导入插件模块（72 个模块约 80ms / 数 MB）。"""
+    plugin_manager.sync_plugins(load_modules=False)
+    plugin_manager._loaded_modules.clear()
+    plugin_manager._plugin_source_cache.clear()
+    assert plugin_manager.has_actions("llm_glm") is True
+    assert plugin_manager.has_actions("api_fofa") is False
+    assert plugin_manager._loaded_modules == {}
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

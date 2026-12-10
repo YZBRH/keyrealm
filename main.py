@@ -176,7 +176,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
 # 而 Web/CLI 模式也必须能在没有图形环境的服务器上启动（无 DISPLAY 时 import pystray 会直接抛异常）。
 #   · `webview` 在 main()（桌面模式）里按需导入；
 #   · `tray` 见下方模块级 `tray = None`，同样由 main() 注入。
-from backend import api, autostart, database as db, idle_lock, logger, mcp_server, plugin_manager, scheduler, single_instance, webview_cache
+from backend import api, autostart, database as db, idle_lock, logger, plugin_manager, scheduler, single_instance, webview_cache
 from backend import vault_proxy_ctx, vault_tls_ctx
 from backend.paths import app_dir, is_frozen, resource_dir
 
@@ -696,6 +696,7 @@ def _shutdown_services():
     _quitting = True
     scheduler.stop_scheduler()
     idle_lock.stop()
+    from backend import mcp_server
     mcp_server.stop_server()
     try:
         api.close_ssh_sessions()

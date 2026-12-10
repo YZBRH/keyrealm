@@ -23,7 +23,6 @@ from . import data_upgrades
 from . import database as db
 from . import idle_lock
 from . import logger
-from . import mcp_server
 from . import plugin_manager
 from . import preset_store
 from . import proxy as proxy_config
@@ -176,9 +175,9 @@ def push_event(event_name: str, detail: Any = None):
 
 def get_tray_status() -> dict:
     return {
-        "mcp_running": mcp_server.is_running(),
-        "mcp_host": mcp_server.get_host(),
-        "mcp_port": mcp_server.get_port(),
+        "mcp_running": _mcp().is_running(),
+        "mcp_host": _mcp().get_host(),
+        "mcp_port": _mcp().get_port(),
         "active_tokens": 1 if db.get_mcp_token_record() else 0,
         "is_locked": _get_key() is None,
     }
@@ -186,10 +185,26 @@ def get_tray_status() -> dict:
 
 # ── 初始化回调注入 ────────────────────────────────────────
 
+# ── MCP 子模块的按需导入 ──────────────────────────────────
+# mcp_server 会连带导入 asyncio / starlette，~20ms。CLI 一次性命令与绝大多数
+# 桌面启动路径用不到它，因此不在模块级导入；第一次真正查询 / 启动 MCP 时才加载，
+# 并在同一处补上回调注入（必须在服务启动前完成）。
+_mcp_ready = False
+
+
+def _mcp():
+    global _mcp_ready
+    from . import mcp_server
+
+    if not _mcp_ready:
+        mcp_server.set_callbacks(_get_key, push_event)
+        _mcp_ready = True
+    return mcp_server
+
+
 def init_callbacks():
     scheduler.set_callbacks(push_event, _get_key)
-    mcp_server.set_callbacks(_get_key, push_event)
-    # 空闲自动锁定：看门狗线程命中超时后回调 lock_vault；未解锁时不动它
+        # 空闲自动锁定：看门狗线程命中超时后回调 lock_vault；未解锁时不动它
     idle_lock.set_callbacks(lock_vault, lambda: _get_key() is not None)
     # 后台任务状态一变就推给前端（任务列表与侧栏角标据此刷新）
     tasks.set_notifier(lambda snapshot: push_event("vault:tasks", snapshot))
@@ -1752,24 +1767,24 @@ def _wait_mcp_stopped(timeout: float = 3.0) -> bool:
     """等服务真正停下来（uvicorn 退出后端口才释放，紧接着启动会撞上自己）。"""
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not mcp_server.is_running():
+        if not _mcp().is_running():
             return True
         time.sleep(0.1)
-    return not mcp_server.is_running()
+    return not _mcp().is_running()
 
 
 def get_mcp_status() -> dict:
-    running = mcp_server.is_running()
+    running = _mcp().is_running()
     # 未运行时 mcp_server.get_host/get_port 只是模块默认值；应以“上次保存的监听地址”为准，
     # 否则停止状态会显示成 127.0.0.1:8765，和设置页/实际配置对不上。
-    host = mcp_server.get_host() if running else _mcp_host()
-    port = mcp_server.get_port() if running else _mcp_port()
+    host = _mcp().get_host() if running else _mcp_host()
+    port = _mcp().get_port() if running else _mcp_port()
     return {
         "running": running,
         "host": host,
         "port": port,
         "active_tokens": 1 if db.get_mcp_token_record() else 0,
-        "url": mcp_server.get_url() if running else "",
+        "url": _mcp().get_url() if running else "",
     }
 
 
@@ -1777,7 +1792,7 @@ def get_mcp_options() -> dict:
     """MCP 监听地址（供设置页回填）。"""
     return {"ok": True, "host": _mcp_host(), "port": _mcp_port(),
             "defaults": {"host": MCP_DEFAULT_HOST, "port": MCP_DEFAULT_PORT},
-            "running": mcp_server.is_running()}
+            "running": _mcp().is_running()}
 
 
 def set_mcp_options(host: str, port) -> dict:
@@ -1796,15 +1811,15 @@ def set_mcp_options(host: str, port) -> dict:
         return {"ok": False, "message": "端口需在 1–65535 之间"}
 
     old_host, old_port = _mcp_host(), _mcp_port()
-    was_running = mcp_server.is_running()
+    was_running = _mcp().is_running()
     if was_running:
-        mcp_server.stop_server()
+        _mcp().stop_server()
         _wait_mcp_stopped()
 
     if was_running:
-        ok, actual_port, url = mcp_server.start_server(port, host)
+        ok, actual_port, url = _mcp().start_server(port, host)
         if not ok:
-            mcp_server.start_server(old_port, old_host)   # 回滚：服务照旧跑着
+            _mcp().start_server(old_port, old_host)   # 回滚：服务照旧跑着
             _push_mcp_status()
             return {"ok": False, "message": f"端口 {port} 已被占用，配置未保存（服务已按原地址恢复）"}
     else:
@@ -1820,7 +1835,7 @@ def set_mcp_options(host: str, port) -> dict:
 
 def start_mcp() -> dict:
     host, port = _mcp_host(), _mcp_port()
-    ok, actual_port, url = mcp_server.start_server(port, host)
+    ok, actual_port, url = _mcp().start_server(port, host)
     _push_mcp_status()
     if not ok:
         return {"ok": False, "message": f"端口 {port} 已被占用，请到设置里换一个端口"}
@@ -1829,7 +1844,7 @@ def start_mcp() -> dict:
 
 
 def stop_mcp() -> dict:
-    mcp_server.stop_server()
+    _mcp().stop_server()
     db.set_setting(MCP_ENABLED_KEY, "0")
     _push_mcp_status()
     return {"ok": True}
@@ -1843,7 +1858,7 @@ def autostart_mcp() -> bool:
     if not read_mcp_enabled():
         return False
     host, port = _mcp_host(), _mcp_port()
-    ok, actual_port, _url = mcp_server.start_server(port, host)
+    ok, actual_port, _url = _mcp().start_server(port, host)
     if ok:
         _log.info("MCP 已按上次状态自动启动（%s:%s）", host, actual_port)
     else:
@@ -1889,9 +1904,9 @@ def _push_mcp_status():
     """推送 MCP 状态变化事件（供前端与托盘刷新）。"""
     _update_tray()
     push_event("vault:mcp_status", {
-        "running": mcp_server.is_running(),
-        "host": mcp_server.get_host(),
-        "port": mcp_server.get_port(),
+        "running": _mcp().is_running(),
+        "host": _mcp().get_host(),
+        "port": _mcp().get_port(),
         "active_tokens": 1 if db.get_mcp_token_record() else 0,
     })
 

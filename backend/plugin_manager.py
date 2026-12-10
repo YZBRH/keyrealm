@@ -25,6 +25,7 @@ import base64
 import contextlib
 import hashlib
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -430,6 +431,7 @@ def sync_plugins(*, load_modules: bool = True):
     _icon_image_cache.clear()
     _icon_lift_cache.clear()
     _category_icon_cache.clear()
+    _plugin_source_cache.clear()
     disabled = _read_disabled()
     found: set[str] = set()
     for plugin_dir, category, cat_meta in _scan_plugin_dirs():
@@ -965,9 +967,56 @@ def get_display_summary(credential_type: str, data: dict) -> str:
 
 
 def has_actions(credential_type: str) -> bool:
-    """该插件是否声明了「简易操作」（可选能力）。"""
-    module = get_module(credential_type)
-    return bool(module is not None and hasattr(module, "actions"))
+    """该插件是否声明了「简易操作」（可选能力）。
+
+    已加载模块时直接看属性（最准）；否则只**静态解析** plugin.py 的顶层定义，
+    不导入模块——插件列表页会给 72 个插件各查一次，导入全部模块会多花 ~80ms
+    与十几 MB 内存。真正的 ``actions()`` 仍在打开操作菜单时按需加载。
+    """
+    if not is_plugin_enabled(credential_type):
+        return False
+    module = _loaded_modules.get(credential_type)
+    if module is not None:
+        return hasattr(module, "actions")
+    if credential_type in _load_errors:
+        return False
+    return "actions" in _plugin_source_names(credential_type)
+
+
+# plugin.py 顶层定义名缓存：credential_type -> ((mtime_ns, size), names)
+_plugin_source_cache: dict[str, tuple[tuple[int, int], frozenset[str]]] = {}
+
+
+def _plugin_source_names(credential_type: str) -> frozenset[str]:
+    """静态判断 plugin.py 顶层是否定义了 ``actions``（按 mtime+size 缓存）。
+
+    用行首正则而不是 ``ast.parse``：插件文件有的两千多行，AST 解析 72 个要 180ms，
+    比导入模块还慢；顶层定义一定从第 0 列开始，正则只认行首，又快又不会被缩进的
+    内部函数误命中。
+    """
+    record = db.get_plugin_by_type(credential_type)
+    if not record:
+        return frozenset()
+    path = _resolve_plugin_path(record) / "plugin.py"
+    try:
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size)
+        cached = _plugin_source_cache.get(credential_type)
+        if cached and cached[0] == stamp:
+            return cached[1]
+        text = path.read_text(encoding="utf-8", errors="replace")
+        names: frozenset[str] = frozenset()
+        if _TOP_LEVEL_ACTIONS_RE.search(text):
+            names = frozenset({"actions"})
+        _plugin_source_cache[credential_type] = (stamp, names)
+        return names
+    except Exception:  # noqa: BLE001 - 读取失败按「没有操作」处理（与加载失败一致）
+        return frozenset()
+
+
+# 顶层定义：行首（第 0 列）的 `def actions(` / `async def actions(` / `actions =`
+_TOP_LEVEL_ACTIONS_RE = re.compile(
+    r"^(?:async\s+)?def\s+actions\s*\(|^actions\s*=", re.MULTILINE)
 
 
 def plugin_actions(credential_type: str, data: dict) -> list:

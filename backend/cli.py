@@ -30,7 +30,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
-from . import api, backup, bootstrap, database as db, mcp_server, paths, proxy_store, single_instance, tls_store, updater, version
+from . import api, backup, bootstrap, database as db, paths, proxy_store, single_instance, tls_store, updater, version
 
 
 class CliError(Exception):
@@ -938,6 +938,8 @@ def cmd_mcp_start(args) -> int:
 
     # 用信号处理而不是裸 KeyboardInterrupt：PyInstaller onefile 下 Ctrl+C 可能同时落到
     # 引导进程与子进程，裸异常会在清理途中被第二个信号打断，表现为“停了但没打印/没关端口”。
+    from . import mcp_server
+
     stop_event = threading.Event()
 
     def _request_stop(_signum, _frame):
