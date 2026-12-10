@@ -119,18 +119,24 @@ def _build_mcp_app() -> MCPServer:
         instructions="Keyrealm MCP Server — 管理、验证 LLM API Key 及其他凭据",
     )
 
-    def _tool(fn=None, *, title=None):
+    def _tool(fn=None, *, title=None, structured_output=None):
         """注册工具并记录审计；审计失败不影响工具本身。
 
         可传 ``title`` 作为客户端里显示的名字（例如「导入凭据」），工具名仍是函数名，
         不改 ``vault_*`` 标识（改名会破坏已有客户端配置与权限记录）。
+
+        ``structured_output=False`` 用于列表工具：SDK 默认会按返回注解推断出
+        ``{result: [...]}`` 的结构化输出，并**另行**把整份列表再序列化一遍塞进
+        ``structuredContent``——与逐条的 text 块完全重复，457 条凭据时要多传
+        ~130KB。列表工具统一关掉结构化输出，客户端照旧逐条读 text。
         """
         def register(func):
-            return mcp.tool(title=title)(mcp_audit.audited(func))
+            return mcp.tool(title=title, structured_output=structured_output)(
+                mcp_audit.audited(func))
         return register(fn) if fn is not None else register
 
     # ── vault_list_credentials ────────────────────────────
-    @_tool
+    @_tool(structured_output=False)
     def vault_list_credentials(
         group_id: Optional[int] = None,
         credential_type: Optional[str] = None,
@@ -142,7 +148,8 @@ def _build_mcp_app() -> MCPServer:
         if denied:
             return [denied]
         creds = db.list_credentials(group_id=group_id, credential_type=credential_type,
-                                     status=status, search=search)
+                                     status=status, search=search,
+                                     include_encrypted=False)
         return [
             {
                 "id": c["id"],
@@ -298,7 +305,7 @@ def _build_mcp_app() -> MCPServer:
         return {"ok": True, "total": total, "message": f"批量验证已启动（{total} 条）"}
 
     # ── vault_list_groups ─────────────────────────────────
-    @_tool
+    @_tool(structured_output=False)
     def vault_list_groups() -> list[dict]:
         """列出分组"""
         denied = _perm_denied("vault_list_groups")
@@ -336,7 +343,7 @@ def _build_mcp_app() -> MCPServer:
         return {"ok": True}
 
     # ── vault_list_plugins ────────────────────────────────
-    @_tool
+    @_tool(structured_output=False)
     def vault_list_plugins() -> list[dict]:
         """列出全部插件（含 enabled 状态，被禁用的也在内）"""
         denied = _perm_denied("vault_list_plugins")

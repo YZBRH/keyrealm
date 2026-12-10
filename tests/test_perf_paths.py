@@ -50,6 +50,15 @@ def test_list_credentials_can_skip_encrypted_blob():
     assert light[0]["name"] == "perf-1"
 
 
+def test_list_credentials_plain_only_skips_encrypted_column():
+    """MCP 列表只要公开字段：保留 data_plain、不读密文列。"""
+    light = db.list_credentials(include_encrypted=False)
+    assert light
+    assert "data_encrypted" not in light[0]
+    assert light[0]["data_plain"] == {"notes": "n"}
+    assert light[0]["name"] == "perf-1"
+
+
 def test_icon_downscaled_and_disk_cached():
     from PIL import Image
 

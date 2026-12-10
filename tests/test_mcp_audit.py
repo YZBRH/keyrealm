@@ -128,6 +128,30 @@ def test_tool_wrapper_writes_audit_row():
                for row in rows), rows
 
 
+def test_list_tools_skip_duplicated_structured_output():
+    """列表工具不再声明 outputSchema / structuredContent。
+
+    SDK 会按返回注解把整份列表**再序列化一遍**塞进 structuredContent，
+    与逐条 text 块重复（457 条凭据时约多 210KB）。列表工具应只有 text 块。
+    """
+    db.set_mcp_permission("vault_list_plugins", True)
+    app = mcp_server._build_mcp_app()
+
+    async def call():
+        token = mcp_server._authenticated_var.set(True)
+        try:
+            tools = {t.name: t for t in await app.list_tools()}
+            assert not tools["vault_list_plugins"].output_schema
+            result = await app.call_tool("vault_list_plugins", {})
+        finally:
+            mcp_server._authenticated_var.reset(token)
+        return result
+
+    result = asyncio.run(call())
+    assert result.structured_content is None
+    assert len(result.content) > 0
+
+
 def test_client_ip_extraction():
     from starlette.datastructures import Headers
 

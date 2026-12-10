@@ -436,6 +436,7 @@ def list_credentials(
     search: Optional[str] = None,
     credential_types: Optional[list] = None,
     include_data: bool = True,
+    include_encrypted: bool = True,
     limit: Optional[int] = None,
     offset: int = 0,
     order_by: str = "c.updated_at DESC",
@@ -444,14 +445,20 @@ def list_credentials(
 
     ``include_data=False`` 时不取 ``data_encrypted`` / ``data_plain`` 两列——
     仪表盘这类只做聚合统计的调用方用不到凭据值，省掉密文传输与 JSON 解析。
+
+    ``include_encrypted=False`` 保留 ``data_plain``（非敏感展示字段）但不取
+    ``data_encrypted``：MCP 列表这类只回显公开字段的调用方不必读出手上根本
+    不会用的密文，省掉的正是凭据库里体积最大的一列。
+
     ``limit`` / ``offset`` 供服务端分页（``order_by`` 由调用方给受控常量）。
     """
+    _META = ("c.id, c.name, c.credential_type, c.group_id, c.status, "
+             "c.status_detail, c.last_verified_at, c.last_valid_at, "
+             "c.created_at, c.updated_at")
     if include_data:
-        columns = "c.*"
+        columns = f"{_META}, c.data_plain" if not include_encrypted else "c.*"
     else:
-        columns = ("c.id, c.name, c.credential_type, c.group_id, c.status, "
-                   "c.status_detail, c.last_verified_at, c.last_valid_at, "
-                   "c.created_at, c.updated_at")
+        columns = _META
     where, params = _credential_where(group_id, credential_type, status, search,
                                       credential_types)
     sql = f"""

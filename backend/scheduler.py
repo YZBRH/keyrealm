@@ -157,11 +157,14 @@ def batch_verify(
     """
     if credential_ids:
         wanted = set(int(i) for i in credential_ids)
-        all_creds = [c for c in db.list_credentials() if c.get("id") in wanted]
+        # 这里只需要 id / 名称 / 类型，不必把整库的密文列读出来再丢掉
+        all_creds = [c for c in db.list_credentials(include_data=False)
+                     if c.get("id") in wanted]
     else:
         all_creds = db.list_credentials(
             group_id=group_id if scope == "group" else None,
             credential_type=credential_type if scope == "type" else None,
+            include_data=False,
         )
     batchable = plugin_manager.batchable_types()
     creds = [c for c in all_creds if c.get("credential_type") in batchable]
