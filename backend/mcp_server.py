@@ -474,7 +474,7 @@ def _build_mcp_app() -> MCPServer:
     # api 那层负责写日志、改完重设全局代理的环境变量，并**回吐最新全量列表**——
     # 调用方拿到返回值就知道改完是什么状态，不必再 list 一次。
     # 代理 id 是 **UUID 字符串**（见 database.py 的 proxies 表注释），别当自增整数用。
-    @_tool
+    @_tool(structured_output=False)
     def vault_list_proxies() -> dict:
         """列出全部验证代理 + 当前全局默认代理"""
         denied = _perm_denied("vault_list_proxies")
