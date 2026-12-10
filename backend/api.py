@@ -4,6 +4,7 @@ pywebview JS-API 桥接层
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -488,9 +489,40 @@ def list_credentials(
     key = _get_key()
     if key:
         schema_map = {p["credential_type"]: p for p in db.list_plugins()}
+        key_fp = hashlib.sha1(key).hexdigest()[:12]
         for cred in creds:
-            cred["data_masked"] = _masked_fields(key, cred, schema_map.get(cred["credential_type"]))
+            cred["data_masked"] = _cached_masked_fields(key, key_fp, cred, schema_map)
+        _prune_mask_cache({c.get("id") for c in creds})
+    # 密文只用于上面的掩码计算，前端列表用不到；去掉后 2000 条凭据的响应从
+    # ~1.3MB 降到 ~0.9MB，也避免把整个保险库的密文每页刷新一次送进 JS 堆。
+    for cred in creds:
+        cred.pop("data_encrypted", None)
     return creds
+
+
+# 掩码缓存：解密 + 截断只依赖「密文 + 当前密钥」，两者都没变就直接复用。
+# 列表页每次刷新 / 切页都会走这里，2000 条可省掉约 20ms 的 AES-GCM 解密。
+_mask_cache: dict[int, tuple[str, str, dict]] = {}
+_MASK_CACHE_LIMIT = 4096
+
+
+def _cached_masked_fields(key: bytes, key_fp: str, cred: dict, schema_map: dict) -> dict:
+    blob = str(cred.get("data_encrypted") or "")
+    digest = hashlib.sha1(blob.encode("utf-8")).hexdigest() if blob else ""
+    cached = _mask_cache.get(cred["id"])
+    if cached and cached[0] == key_fp and cached[1] == digest:
+        return cached[2]
+    masked = _masked_fields(key, cred, schema_map.get(cred["credential_type"]))
+    _mask_cache[cred["id"]] = (key_fp, digest, masked)
+    return masked
+
+
+def _prune_mask_cache(seen_ids: set) -> None:
+    """缓存超过上限时只保留本次列表里的凭据（已删除的 id 顺带清掉）。"""
+    if len(_mask_cache) <= _MASK_CACHE_LIMIT:
+        return
+    for cred_id in [cid for cid in _mask_cache if cid not in seen_ids]:
+        _mask_cache.pop(cred_id, None)
 
 
 def _masked_fields(key: bytes, cred: dict, plugin_record: Optional[dict]) -> dict:
@@ -1361,7 +1393,8 @@ def dashboard_overview() -> dict:
     （前端 ``call()`` 会把顶层 ``error`` 当失败抛出）。
     """
     now = datetime.now(timezone.utc)
-    credentials = db.list_credentials()
+    # 仪表盘只做聚合：不取凭据密文 / 明文，省掉整列传输与解析。
+    credentials = db.list_credentials(include_data=False)
     plugins = db.list_plugins()
     groups = db.list_groups()
     schedules = db.list_schedules()

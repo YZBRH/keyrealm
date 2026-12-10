@@ -484,6 +484,11 @@ def _model_items(protocol: str, base_url: str, api_key: str, force: bool = False
     items = _fetch_model_items(protocol, base_url, api_key)
     if items:
         cache = _cache_read()
+        # 顺手清掉 7 天没碰过的条目：缓存键含密钥指纹，换 Key / 换站点后旧条目永远不会再命中，
+        # 不清就会随凭据数量无限累积。
+        stale_cutoff = now - 7 * 86400
+        cache = {k: v for k, v in cache.items()
+                 if isinstance(v, dict) and float(v.get("ts") or 0) >= stale_cutoff}
         cache[key] = {"ts": now, "items": items}
         _cache_write(cache)
     return items

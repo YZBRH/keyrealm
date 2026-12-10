@@ -10,15 +10,15 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Callable, Optional
 
-from apscheduler.schedulers.background import BackgroundScheduler
-from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
-
 from . import database as db
 from . import logger
 from . import plugin_manager
 from . import tasks
 from . import verify_options
+
+# APScheduler 只在真正启动调度器（桌面 / Web 常驻模式）时才需要；CLI 一次性命令
+# 与锁屏态的启动路径不该为它付 ~30ms 的导入时间，故延迟到 start_scheduler /
+# _build_trigger 内部再导入。类型注解靠 `from __future__ import annotations` 保持字符串。
 
 _log = logger.get_logger(__name__)
 
@@ -300,6 +300,9 @@ def _mark_ran(schedule: dict):
 
 
 def _build_trigger(trigger_type: str, trigger_args: dict):
+    from apscheduler.triggers.cron import CronTrigger
+    from apscheduler.triggers.interval import IntervalTrigger
+
     if trigger_type == "interval":
         return IntervalTrigger(**trigger_args)
     elif trigger_type == "cron":
@@ -309,6 +312,8 @@ def _build_trigger(trigger_type: str, trigger_args: dict):
 
 def start_scheduler():
     """启动调度器，加载所有已保存的计划"""
+    from apscheduler.schedulers.background import BackgroundScheduler
+
     global _scheduler
     if _scheduler and _scheduler.running:
         return

@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import hashlib
 import json
 import sys
 from pathlib import Path
@@ -86,6 +87,11 @@ _ICON_IMAGE_MIME = {
     ".gif": "image/gif",
 }
 _icon_image_cache: dict[str, Optional[str]] = {}
+
+# 插件 logo 在界面上最大显示约 40px，按 72px（≈2x）下采样足够清晰；原图常见 400KB，
+# 72px PNG 只有 2~5KB —— `list_plugins` 一次下发的 base64 从 ~640KB 降到 ~120KB。
+_ICON_MAX_PX = 72
+_RasterIconExt = (".png", ".jpg", ".jpeg", ".webp")
 
 # 深色主题下「这个 logo 要不要垫浅色底」的缓存（credential_type -> bool），
 # 与 _icon_image_cache 同生命周期：同一个 logo 只分析一次，清缓存只在扫描插件时。
@@ -237,10 +243,63 @@ def _icon_path(record: dict) -> Optional[Path]:
     return path if path.is_relative_to(plugin_dir) and path.is_file() else None
 
 
+def _icon_cache_file(path: Path) -> Optional[Path]:
+    """下采样图标在数据目录里的缓存文件（按源路径 + mtime + 尺寸命名）。"""
+    try:
+        stat = path.stat()
+        digest = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
+        folder = db.DATA_DIR / ".icon_cache"
+        return folder / f"{digest}-{stat.st_mtime_ns}-{stat.st_size}-{_ICON_MAX_PX}.png"
+    except Exception:  # noqa: BLE001 - 缓存路径算不出来就退回现算
+        return None
+
+
+def _read_icon_bytes(path: Path, ext: str) -> tuple[bytes, str]:
+    """读取插件图标；位图按 ``_ICON_MAX_PX`` 下采样（带磁盘缓存）。
+
+    矢量图（svg）与不常见的 ico/gif 原样返回，避免 Pillow 转换丢格式。
+    """
+    mime = _ICON_IMAGE_MIME[ext]
+    if ext not in _RasterIconExt:
+        return path.read_bytes(), mime
+    cache = _icon_cache_file(path)
+    if cache is not None:
+        try:
+            if cache.is_file():
+                return cache.read_bytes(), "image/png"
+        except OSError:
+            pass
+    try:
+        from PIL import Image
+        import io
+
+        with Image.open(path) as image:
+            image = image.convert("RGBA")
+            image.thumbnail((_ICON_MAX_PX, _ICON_MAX_PX), Image.LANCZOS)
+            buffer = io.BytesIO()
+            image.save(buffer, "PNG", optimize=True)
+        data = buffer.getvalue()
+    except Exception as e:  # noqa: BLE001 - 转换失败就用原图，不影响展示
+        _log.warning("插件图标下采样失败 %s: %s", path, e)
+        return path.read_bytes(), mime
+    if len(data) >= path.stat().st_size:
+        return path.read_bytes(), mime
+    if cache is not None:
+        try:
+            cache.parent.mkdir(parents=True, exist_ok=True)
+            tmp = cache.with_suffix(".tmp")
+            tmp.write_bytes(data)
+            tmp.replace(cache)
+        except OSError:
+            pass
+    return data, "image/png"
+
+
 def get_icon_image(record: dict) -> Optional[str]:
     """插件自定义图标：manifest 的 icon 为插件目录内图片文件时读取为 data URL。
 
-    icon 不是图片文件名（如 emoji）时返回 None，前端回退到默认展示。
+    位图会下采样到 72px（结果缓存到 ``data/.icon_cache``），控制 ``list_plugins``
+    的响应体积；icon 不是图片文件名（如 emoji）时返回 None，前端回退到默认展示。
     """
     ext = Path((record.get("icon") or "").strip()).suffix.lower()
     ct = record.get("credential_type", "")
@@ -250,8 +309,8 @@ def get_icon_image(record: dict) -> Optional[str]:
     path = _icon_path(record)
     if path is not None:
         try:
-            b64 = base64.b64encode(path.read_bytes()).decode()
-            result = f"data:{_ICON_IMAGE_MIME[ext]};base64,{b64}"
+            data, mime = _read_icon_bytes(path, ext)
+            result = f"data:{mime};base64,{base64.b64encode(data).decode()}"
         except Exception as e:
             _log.warning("插件图标读取失败 %s: %s", ct, e)
     _icon_image_cache[ct] = result
@@ -263,6 +322,9 @@ def icon_needs_lift(record: dict) -> bool:
 
     icon 不是图片文件名（emoji 等）时恒为 False —— 那种情况前端根本不走 <img>。
     分析失败时返回 True：垫了只是不好看，不垫就直接看不见。
+
+    分析本身是纯 Python 像素扫描（72 个 logo 约 110ms），结果按「源文件 mtime + 尺寸」
+    落盘缓存到 ``data/.icon_cache``，同一份图标跨进程只算一次。
     """
     ct = record.get("credential_type", "")
     if ct in _icon_lift_cache:
@@ -270,11 +332,28 @@ def icon_needs_lift(record: dict) -> bool:
     need = False
     path = _icon_path(record)
     if path is not None:
+        marker = None
+        cache = _icon_cache_file(path)
+        if cache is not None:
+            marker = cache.with_suffix(".lift")
+            try:
+                if marker.is_file():
+                    need = marker.read_text(encoding="ascii").strip() == "1"
+                    _icon_lift_cache[ct] = need
+                    return need
+            except OSError:
+                pass
         try:
             need = icon_ink.needs_lift(path)
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001
             _log.warning("插件图标可见度分析失败（按需要垫底处理） %s: %s", ct, e)
             need = True
+        if marker is not None:
+            try:
+                marker.parent.mkdir(parents=True, exist_ok=True)
+                marker.write_text("1" if need else "0", encoding="ascii")
+            except OSError:
+                pass
     _icon_lift_cache[ct] = need
     return need
 
@@ -332,7 +411,7 @@ def _looks_like_secret_field(field) -> bool:
     return any(hint in key for hint in _SECRET_HINTS)
 
 
-def sync_plugins():
+def sync_plugins(*, load_modules: bool = True):
     """扫描 plugins/ 目录，同步插件注册表、DB 的 enabled 镜像与已加载模块。
 
     - 新目录 → 注册并加载（放入即生效）；
@@ -340,6 +419,10 @@ def sync_plugins():
     - 被禁用的插件 → 卸载模块（功能闸门随之关闭），记录里 enabled 记 0；
     - 磁盘上已消失的目录 → 移除模块、删除数据库记录、清理状态文件里的残余键
       （删除即卸载，凭据保留）。
+
+    ``load_modules=False`` 只同步注册表、不导入 72 个插件模块——启动时用这个模式：
+    锁屏态 / CLI 一次性命令用不到它们，省掉约 80ms 启动时间与十几 MB 常驻内存。
+    模块在任何调用 ``get_module`` 时都会懒加载；插件页「刷新」走默认值，仍会重载。
 
     启用/禁用的唯一事实来源是 plugins/.state.json；DB 的 plugins.enabled 列只是它的
     **只读镜像**，不参与任何功能判定（真正的闸门是 get_module）。
@@ -386,9 +469,9 @@ def sync_plugins():
                 enabled=is_on,
                 commit=False,
             )
-            if is_on:
+            if is_on and load_modules:
                 load_plugin(ct)
-            else:
+            elif not is_on:
                 # 禁用的插件不该占着内存；顺带清掉加载错误，免得重新启用后还带着旧提示
                 _unload_plugin(ct)
                 _load_errors.pop(ct, None)

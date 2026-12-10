@@ -19,7 +19,10 @@
 > `data/` 与 `keyrealm.conf.json` 均已加入 `.gitignore`。应用启动时自动创建当前数据目录；
 > `plugins/` 与单实例锁**不随**数据目录移动。
 
-SQLite 开启 WAL 模式，支持读写并发。
+SQLite 开启 WAL 模式，支持读写并发。连接参数固定为 `journal_mode=WAL`、
+`synchronous=NORMAL`、`busy_timeout=5000`：WAL 下 NORMAL 仍保证库一致（进程崩溃不丢已
+提交事务），只有整机断电可能回滚最后若干事务，换来的是单次 commit 从 ~4ms 降到 ~30µs
+（批量导入 2000 条凭据由秒级降到亚秒级）。
 
 ---
 

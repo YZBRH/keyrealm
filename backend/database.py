@@ -39,6 +39,12 @@ def get_conn() -> sqlite3.Connection:
         _conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
         _conn.row_factory = sqlite3.Row
         _conn.execute("PRAGMA journal_mode=WAL")
+        # WAL + NORMAL：进程崩溃不会丢已提交事务（数据在 OS 页缓存 / WAL 里），只有
+        # **整机断电**才可能回滚最后若干事务；数据库本身仍保持一致。默认的 FULL 会让
+        # 每次 commit 都 fsync，单条写入 ~4ms、导入 2000 条要 8 秒以上；NORMAL 下同样的
+        # 2000 次提交约 70ms。凭据库的写入是低频交互操作，这个取舍是值得的。
+        _conn.execute("PRAGMA synchronous=NORMAL")
+        _conn.execute("PRAGMA busy_timeout=5000")
         _conn.execute("PRAGMA foreign_keys=ON")
     return _conn
 
@@ -397,9 +403,21 @@ def list_credentials(
     status: Optional[str] = None,
     search: Optional[str] = None,
     credential_types: Optional[list] = None,
+    include_data: bool = True,
 ) -> list[dict]:
-    sql = """
-        SELECT c.*, g.name as group_name
+    """列出凭据。
+
+    ``include_data=False`` 时不取 ``data_encrypted`` / ``data_plain`` 两列——
+    仪表盘这类只做聚合统计的调用方用不到凭据值，省掉密文传输与 JSON 解析。
+    """
+    if include_data:
+        columns = "c.*"
+    else:
+        columns = ("c.id, c.name, c.credential_type, c.group_id, c.status, "
+                   "c.status_detail, c.last_verified_at, c.last_valid_at, "
+                   "c.created_at, c.updated_at")
+    sql = f"""
+        SELECT {columns}, g.name as group_name
         FROM credentials c
         LEFT JOIN groups g ON g.id = c.group_id
         WHERE 1=1
@@ -427,8 +445,10 @@ def list_credentials(
     results = []
     for r in rows:
         d = dict(r)
-        d["data_plain"] = json.loads(d.get("data_plain") or "{}")
-        d["status_detail"] = json.loads(d.get("status_detail") or "{}")
+        if "data_plain" in d:
+            d["data_plain"] = json.loads(d.get("data_plain") or "{}")
+        if "status_detail" in d:
+            d["status_detail"] = json.loads(d.get("status_detail") or "{}")
         results.append(d)
     return results
 

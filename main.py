@@ -9,7 +9,6 @@ import os
 import secrets
 import sys
 import threading
-import webbrowser
 from pathlib import Path
 from urllib.parse import quote
 
@@ -1141,6 +1140,7 @@ def run_web_mode(host: str = "127.0.0.1", port: int = 8766,
     if open_browser:
         def _open() -> None:
             try:
+                import webbrowser
                 webbrowser.open(url)
             except Exception:  # noqa: BLE001 - 打开浏览器失败不影响服务
                 pass

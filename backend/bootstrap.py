@@ -41,7 +41,10 @@ def init_core(mode: str = "desktop", *, full: bool = True, gpu_reason: str = "")
     if gpu_reason:
         log.info("图形回退：已退回软件渲染（原因：%s）", gpu_reason)
 
-    plugin_manager.sync_plugins()
+    # 启动时只同步插件注册表，**不导入** 72 个插件模块：模块在第一次真正用到时
+    # （验证 / 插件页 / MCP 工具枚举）按需加载。这样锁屏态 / CLI 一次性命令少占
+    # 约 16MB 常驻内存、少花 ~80ms；插件页打开时会一次性加载，用户感知不到差异。
+    plugin_manager.sync_plugins(load_modules=False)
     api.init_callbacks()
 
     if full:
