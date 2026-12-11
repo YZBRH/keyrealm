@@ -93,7 +93,7 @@ let unsubs = []
 
 const STATUS_META = {
   valid: { label: '有效', color: 'var(--v-success)' },
-  restricted: { label: '受限', color: 'var(--v-primary)' },
+  restricted: { label: '受限', color: 'var(--v-restricted)' },
   invalid: { label: '失效', color: 'var(--v-danger)' },
   error: { label: '异常', color: 'var(--v-warning)' },
   unknown: { label: '未知', color: 'var(--v-info)' },

@@ -26,6 +26,7 @@
   --v-warning: #facc15;
   --v-danger: #f87171;
   --v-info: #a1a1aa;
+  --v-restricted: #818cf8;
 
   /* 背景层：实底，不透明 */
   --v-bg: #09090b;

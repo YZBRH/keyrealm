@@ -635,7 +635,9 @@ h4 {
     border-color var(--v-fast) var(--v-ease), color var(--v-fast) var(--v-ease);
 }
 
-.el-tag--primary {
+/* 只作用于非状态标签（如分组计数）；状态标签 StatusBadge 自带统一的浅底彩字样式，
+   若这里对 .el-tag--primary 直接设 background/color，会压过状态标签的内联变量。 */
+.el-tag--primary:not(.status-badge) {
   background: color-mix(in srgb, var(--v-primary) 12%, transparent);
   border-color: color-mix(in srgb, var(--v-primary) 26%, transparent);
   color: var(--v-primary);
