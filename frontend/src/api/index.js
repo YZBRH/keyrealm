@@ -358,6 +358,11 @@ export const api = {
   getAutostart: () => call('get_autostart'),
   setAutostart: (enabled) => call('set_autostart', enabled),
 
+  // ── 系统设置批量读取 ────────────────────────────────────
+  // 设置页首屏一次取回全部只读状态（字段与对应 getter 同语义），减少桥接往返。
+  // 返回 { ok, close_action, auto_lock, …, db_migration_status, errors }。
+  getSettingsBundle: () => call('get_settings_bundle'),
+
   // ── 凭据目录树顺序 ──────────────────────────────────────
   // 用户在「凭据目录」里拖拽调整「类别 / 插件」两层顺序后回存。存的是顺序清单而非全量快照：
   // 未列到的条目（如新装插件）由前端按自然顺序追加到末尾，故新增插件不会让顺序失效。

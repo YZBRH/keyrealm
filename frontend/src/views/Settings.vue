@@ -359,9 +359,10 @@ const closeActionOptions = ref([
 ])
 const closeSaving = ref(false)
 
-async function loadCloseAction() {
+async function loadCloseAction(data) {
   try {
-    const config = await api.getCloseAction()
+    const config = data === undefined ? await api.getCloseAction() : data
+    if (!config) return
     if (config.action) closeAction.value = config.action
     if (Array.isArray(config.options) && config.options.length) {
       closeActionOptions.value = config.options
@@ -397,9 +398,10 @@ const autoLockOptions = ref([
 ])
 const autoLockSaving = ref(false)
 
-async function loadAutoLock() {
+async function loadAutoLock(data) {
   try {
-    const config = await api.getAutoLock()
+    const config = data === undefined ? await api.getAutoLock() : data
+    if (!config) return
     if (typeof config.minutes === 'number') autoLockMinutes.value = config.minutes
     if (Array.isArray(config.options) && config.options.length) {
       autoLockOptions.value = config.options
@@ -427,9 +429,10 @@ const neverLock = ref(false)
 const neverLockInfo = ref({ persisted: false, protection_label: '' })
 const neverLockSaving = ref(false)
 
-async function loadNeverLock() {
+async function loadNeverLock(data) {
   try {
-    const config = await api.getNeverLock()
+    const config = data === undefined ? await api.getNeverLock() : data
+    if (!config) return
     neverLock.value = Boolean(config.enabled)
     neverLockInfo.value = {
       persisted: Boolean(config.persisted),
@@ -464,9 +467,10 @@ async function applyNeverLock(value) {
 const lightMode = ref(false)
 const lightModeSaving = ref(false)
 
-async function loadLightMode() {
+async function loadLightMode(data) {
   try {
-    const config = await api.getLightMode()
+    const config = data === undefined ? await api.getLightMode() : data
+    if (!config) return
     lightMode.value = Boolean(config.enabled)
   } catch (err) {
     ElMessage.error(err.message || '加载轻量模式设置失败')
@@ -494,9 +498,10 @@ const splashAlways = ref(false)
 const splashSaving = ref(false)
 const splashAlwaysSaving = ref(false)
 
-async function loadSplashDisabled() {
+async function loadSplashDisabled(data) {
   try {
-    const config = await api.getSplashDisabled()
+    const config = data === undefined ? await api.getSplashDisabled() : data
+    if (!config) return
     splashDisabled.value = Boolean(config.disabled)
     splashAlways.value = Boolean(config.always)
   } catch (err) {
@@ -535,9 +540,10 @@ async function applySplashAlways(value) {
 const secretPreview = ref(true)
 const secretPreviewSaving = ref(false)
 
-async function loadSecretPreview() {
+async function loadSecretPreview(data) {
   try {
-    const config = await api.getSecretPreview()
+    const config = data === undefined ? await api.getSecretPreview() : data
+    if (!config) return
     secretPreview.value = Boolean(config.enabled)
   } catch (err) {
     ElMessage.error(err.message || '加载敏感值预览设置失败')
@@ -562,9 +568,10 @@ async function applySecretPreview(value) {
 const anonymousMode = ref(false)
 const anonymousModeSaving = ref(false)
 
-async function loadAnonymousMode() {
+async function loadAnonymousMode(data) {
   try {
-    const config = await api.getAnonymousMode()
+    const config = data === undefined ? await api.getAnonymousMode() : data
+    if (!config) return
     anonymousMode.value = Boolean(config.enabled)
   } catch (err) {
     ElMessage.error(err.message || '加载匿名模式设置失败')
@@ -592,9 +599,10 @@ async function applyAnonymousMode(value) {
 const autostart = ref({ supported: true, enabled: false, platform: '', target: '' })
 const autostartSaving = ref(false)
 
-async function loadAutostart() {
+async function loadAutostart(data) {
   try {
-    const config = await api.getAutostart()
+    const config = data === undefined ? await api.getAutostart() : data
+    if (!config) return
     autostart.value = {
       supported: Boolean(config.supported),
       enabled: Boolean(config.enabled),
@@ -697,9 +705,9 @@ const updateFoundTitle = computed(() => {
 const updateAutoCheck = ref(true)
 const updateAutoCheckSaving = ref(false)
 
-async function loadUpdateAutoCheck() {
+async function loadUpdateAutoCheck(data) {
   try {
-    const res = await api.getUpdateAutoCheck()
+    const res = data === undefined ? await api.getUpdateAutoCheck() : data
     if (res && res.enabled !== undefined) updateAutoCheck.value = Boolean(res.enabled)
   } catch { /* 容错：不阻塞其它卡片 */ }
 }
@@ -722,9 +730,9 @@ async function applyUpdateAutoCheck(value) {
 const updateProxySpec = ref('global')
 const updateProxyResolved = ref('')
 
-async function loadUpdateProxy() {
+async function loadUpdateProxy(data) {
   try {
-    const res = await api.getUpdateProxy()
+    const res = data === undefined ? await api.getUpdateProxy() : data
     if (res && res.ok !== false) {
       updateProxySpec.value = res.mode === 'proxy' ? (res.proxy_id || 'global') : (res.mode || 'global')
       updateProxyResolved.value = res.resolved || ''
@@ -752,9 +760,9 @@ const updateTokenMask = ref('')
 const updateTokenInput = ref('')
 const updateTokenSaving = ref(false)
 
-async function loadUpdateToken() {
+async function loadUpdateToken(data) {
   try {
-    const res = await api.getUpdateToken()
+    const res = data === undefined ? await api.getUpdateToken() : data
     if (res && res.ok !== false) {
       updateTokenConfigured.value = !!res.configured
       updateTokenMask.value = res.mask || ''
@@ -808,9 +816,9 @@ async function clearUpdateToken() {
   }
 }
 
-async function loadUpdateChannel() {
+async function loadUpdateChannel(data) {
   try {
-    const res = await api.getUpdateChannel()
+    const res = data === undefined ? await api.getUpdateChannel() : data
     if (res && res.channel) updateChannel.value = res.channel
   } catch { /* 容错：不阻塞其它卡片 */ }
 }
@@ -825,17 +833,17 @@ async function applyUpdateChannel(value) {
   }
 }
 
-async function loadUpdateStatus() {
+async function loadUpdateStatus(data) {
   try {
-    updateLastStatus.value = await api.updateStatus()
+    updateLastStatus.value = data === undefined ? await api.updateStatus() : data
   } catch {
     updateLastStatus.value = null
   }
 }
 
-async function loadDbMigrationStatus() {
+async function loadDbMigrationStatus(data) {
   try {
-    const res = await api.dbMigrationStatus()
+    const res = data === undefined ? await api.dbMigrationStatus() : data
     dbMigration.value = res && res.ok !== false ? res : null
   } catch {
     dbMigration.value = null
@@ -860,9 +868,9 @@ async function checkUpdate() {
   }
 }
 
-async function loadUpdateCheckResult() {
+async function loadUpdateCheckResult(data) {
   try {
-    const res = await api.getUpdateCheckResult()
+    const res = data === undefined ? await api.getUpdateCheckResult() : data
     if (res && Object.keys(res).length) updateResult.value = res
   } catch { /* 容错：不阻塞其它卡片 */ }
 }
@@ -977,8 +985,9 @@ const tlsVersions = ref(['auto', '1.0', '1.1', '1.2', '1.3'])
 
 const tlsLabel = (v) => (v === 'auto' ? 'auto（先 TLS 1.3，握手失败回退 1.2）' : `固定 TLS ${v}`)
 
-async function loadTls() {
-  const res = await api.getTlsOptions().catch(() => null)
+async function loadTls(data) {
+  let res = data
+  if (res === undefined) res = await api.getTlsOptions().catch(() => null)
   if (!res || res.ok === false) return
   tlsVersion.value = res.tls_version || 'auto'
   if (Array.isArray(res.tls_versions) && res.tls_versions.length) tlsVersions.value = res.tls_versions
@@ -993,29 +1002,62 @@ async function changeTlsVersion(value) {
   ElMessage.success('全局 TLS 版本已更新')
 }
 
+/** 把批量读取结果分发到各 ref；传入空对象时各 loader 回退为单次读取。 */
+function settingsLoaderTasks(bundle) {
+  return [
+    loadCloseAction(bundle.close_action),
+    loadAutoLock(bundle.auto_lock),
+    loadNeverLock(bundle.never_lock),
+    loadLightMode(bundle.light_mode),
+    loadSecretPreview(bundle.secret_preview),
+    loadAnonymousMode(bundle.anonymous_mode),
+    loadSplashDisabled(bundle.splash_disabled),
+    loadAutostart(bundle.autostart),
+    loadTls(bundle.tls_options),
+    loadUpdateChannel(bundle.update_channel),
+    loadUpdateProxy(bundle.update_proxy),
+    loadUpdateToken(bundle.update_token),
+    loadUpdateAutoCheck(bundle.update_auto_check),
+    loadUpdateStatus(bundle.update_status),
+    loadUpdateCheckResult(bundle.update_check_result),
+    loadDbMigrationStatus(bundle.db_migration_status),
+  ]
+}
+
+// 与原逐个 getter 一致的加载失败文案；未列出的项（更新 / TLS 卡片）本来就不弹错。
+const SETTINGS_LOAD_ERRORS = {
+  close_action: '加载关闭设置失败',
+  auto_lock: '加载空闲锁定设置失败',
+  never_lock: '加载「不锁定」设置失败',
+  light_mode: '加载轻量模式设置失败',
+  splash_disabled: '加载开屏动画设置失败',
+  secret_preview: '加载敏感值预览设置失败',
+  anonymous_mode: '加载匿名模式设置失败',
+  autostart: '加载开机自启动设置失败',
+}
+
 async function refreshAll(showSpinner = true) {
   if (showSpinner) refreshing.value = true
+  // 代理列表 / 托盘状态与设置 bundle 并发，保持与改造前一致的首屏节奏
+  const sideTasks = [
+    proxyStore.fetch().catch(() => {}),
+    appStore.refreshTray().catch(() => {}),
+  ]
   try {
-    await Promise.all([
-      loadCloseAction(),
-      loadAutoLock(),
-      loadNeverLock(),
-      loadLightMode(),
-      loadSecretPreview(),
-      loadAnonymousMode(),
-      loadSplashDisabled(),
-      loadAutostart(),
-      loadTls(),
-      loadUpdateChannel(),
-      loadUpdateProxy(),
-      loadUpdateToken(),
-      loadUpdateAutoCheck(),
-      loadUpdateStatus(),
-      loadUpdateCheckResult(),
-      loadDbMigrationStatus(),
-      proxyStore.fetch().catch(() => {}),
-      appStore.refreshTray().catch(() => {}),
-    ])
+    let bundle = null
+    try {
+      bundle = await api.getSettingsBundle()
+    } catch {
+      // 批量接口不可用（旧后端 / 桥接异常）：退回逐项读取，错误提示与原来一致
+      bundle = null
+    }
+    const data = bundle && typeof bundle === 'object' ? bundle : {}
+    await Promise.all([...settingsLoaderTasks(data), ...sideTasks])
+    // 批量读取中单项失败：按原来的文案提示，其余项照常显示
+    Object.entries(data.errors || {}).forEach(([key, message]) => {
+      const fallback = SETTINGS_LOAD_ERRORS[key]
+      if (fallback) ElMessage.error(message || fallback)
+    })
   } finally {
     if (showSpinner) refreshing.value = false
   }

@@ -502,6 +502,10 @@ class VaultApi:
     def set_autostart(self, enabled: bool):
         return api.set_autostart(enabled)
 
+    # ── 系统设置批量读取 ──────────────────────────────────
+    def get_settings_bundle(self):
+        return api.get_settings_bundle()
+
     # ── 凭据目录树顺序 ────────────────────────────────────
     def get_tree_order(self):
         return api.get_tree_order()

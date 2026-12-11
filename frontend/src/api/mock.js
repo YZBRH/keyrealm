@@ -405,7 +405,7 @@ export function createMockApi() {
     return clone(items.map(decorate))
   }
 
-  return {
+  const api = {
     // ── 认证 / 锁 ──────────────────────────────────────────
     async is_initialized() {
       await delay(30)
@@ -1180,6 +1180,54 @@ export function createMockApi() {
       // 开发模式下只打浏览器控制台，够用了。
       console.error('[Keyrealm][mock] 前端报错：', message)
       return { ok: true }
+    },
+
+    // ── 系统设置批量读取 ──────────────────────────────────
+    // 与后端 get_settings_bundle() 同结构：一次调用返回设置页所需的全部只读状态。
+    // 各字段直接复用下面对应的 getter，语义保持一致。
+    async get_settings_bundle() {
+      const [
+        closeAction, autoLock, neverLock, lightMode, secretPreview, anonymousMode,
+        splashDisabled, autostart, tlsOptions, updateChannel, updateProxy, updateToken,
+        updateAutoCheck, updateStatus, updateCheckResult, dbMigrationStatus,
+      ] = await Promise.all([
+        api.get_close_action(),
+        api.get_auto_lock(),
+        api.get_never_lock(),
+        api.get_light_mode(),
+        api.get_secret_preview(),
+        api.get_anonymous_mode(),
+        api.get_splash_disabled(),
+        api.get_autostart(),
+        api.get_tls_options(),
+        api.get_update_channel(),
+        api.get_update_proxy(),
+        api.get_update_token(),
+        api.get_update_auto_check(),
+        api.update_status(),
+        api.get_update_check_result(),
+        api.db_migration_status(),
+      ])
+      return {
+        ok: true,
+        close_action: closeAction,
+        auto_lock: autoLock,
+        never_lock: neverLock,
+        light_mode: lightMode,
+        secret_preview: secretPreview,
+        anonymous_mode: anonymousMode,
+        splash_disabled: splashDisabled,
+        autostart,
+        tls_options: tlsOptions,
+        update_channel: updateChannel,
+        update_proxy: updateProxy,
+        update_token: updateToken,
+        update_auto_check: updateAutoCheck,
+        update_status: updateStatus,
+        update_check_result: updateCheckResult,
+        db_migration_status: dbMigrationStatus,
+        errors: {},
+      }
     },
 
     // ── 关闭窗口行为 ──────────────────────────────────────
@@ -2064,6 +2112,8 @@ export function createMockApi() {
       return { ok: true, message: 'dev mock：已模拟交棒安装（不会真的关闭程序）' }
     },
   }
+
+  return api
 }
 
 /** 在普通浏览器中安装 Mock 桥接（仅开发模式调用）。 */

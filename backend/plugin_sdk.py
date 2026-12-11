@@ -3,6 +3,8 @@
 提供：结果类型 `VerifyResult`；日志 `log`/`log_debug`；代理 `proxy` 与客户端 `make_client`；
 TLS 版本策略 `tls_version()` 与 `ssl_context()`（`auto`/`1.0`/`1.1`/`1.2`/`1.3`；`make_client`
 自动应用，**走裸 TCP 的插件**（如邮箱的 smtplib / imaplib）用 `ssl_context()` 复用同一策略）；
+`make_client()` 返回**进程内共享**的 httpx 客户端租约（同样的键复用同一条连接池，批量验证
+不再反复做 TCP+TLS 握手；`VAULT_HTTP_POOL=0` 可退回每次新建，见 `make_client` 文档）；
 响应解析 `safe_json`/`body_snippet`；异常兜底 `guarded`；超时 `TIMEOUT`（默认值）与
 `timeout()`（实际生效值，读 `VAULT_TIMEOUT`）；写/列表辅助 `download_to_file`/`first_list`；
 脱敏 `mask_secret`（写日志/提示时用，**不要自己切字符串**）。
@@ -32,10 +34,13 @@ TLS 版本策略 `tls_version()` 与 `ssl_context()`（`auto`/`1.0`/`1.1`/`1.2`/
 """
 from __future__ import annotations
 
+import atexit
 import logging
 import os
 import ssl
 import sys
+import threading
+import time
 from dataclasses import dataclass
 from typing import Optional
 
@@ -252,30 +257,230 @@ def _chain_text(exc: BaseException, limit: int = 4) -> str:
 # TLS 传输层（需要 httpx）在 backend/http_transport.py，由 make_client() 延迟导入。
 
 
+# ── 进程内 httpx 客户端池 ────────────────────────────────
+#
+# 插件普遍写成 ``with make_client() as client:``：每次进入都新建 httpx.Client，退出即
+# 关闭 —— 批量验证同一主机的几十把 Key 就是几十次 TCP+TLS 握手。这里把「建客户端」
+# 换成「借客户端」：同样的配置（代理 / TLS / verify / 重定向 / 超时）复用同一个
+# httpx.Client，连接池里的 keep-alive 连接因此跨操作存活。
+#
+# 线程安全：httpx.Client 本身可并发使用（插件已有跨线程共享 client 的用法）；
+# 池字典只在自己的锁内读写，**建客户端放在锁外**（TLS 上下文构建可能慢），
+# 竞态下多建的客户端会在锁外关掉。淘汰/关闭一律在锁外做，避免持锁时阻塞网络收尾。
+#
+# 失效策略：代理、TLS 版本等环境一变，键就不同，天然拿到新客户端，不做显式失效。
+
+_POOL_LIMIT = 32            # 池内最多保留的客户端数（超出时淘汰最久未用的空闲项）
+_POOL_IDLE_SECONDS = 300.0  # 空闲超过该秒数的客户端在下次借用时清掉
+
+
+class _PoolEntry:
+    __slots__ = ("client", "refs", "last_used")
+
+    def __init__(self, client):
+        self.client = client
+        self.refs = 0                    # 当前活跃租约数；>0 时绝不淘汰/关闭
+        self.last_used = time.monotonic()
+
+
+_pool: dict[tuple, _PoolEntry] = {}
+_pool_lock = threading.Lock()
+
+
+def _close_clients(clients) -> None:
+    """在锁外关闭一批客户端；单个关闭失败不影响其余项。"""
+    for client in clients:
+        try:
+            client.close()
+        except Exception:  # noqa: BLE001 - 收尾路径，绝不能抛出
+            pass
+
+
+def _collect_expired_locked(now: float, sink: list) -> None:
+    """（持锁调用）把空闲超时的客户端摘出池并放进 sink，调用方在锁外关闭。"""
+    for key, entry in list(_pool.items()):
+        if entry.refs == 0 and now - entry.last_used >= _POOL_IDLE_SECONDS:
+            sink.append(_pool.pop(key).client)
+
+
+def _evict_overflow_locked(sink: list) -> None:
+    """（持锁调用）池超上限时，按最久未用淘汰空闲项；在用的一律不动。"""
+    overflow = len(_pool) - _POOL_LIMIT
+    if overflow <= 0:
+        return
+    idle = sorted(
+        ((entry.last_used, key) for key, entry in _pool.items() if entry.refs == 0),
+        key=lambda item: item[0],
+    )
+    for _, key in idle[:overflow]:
+        sink.append(_pool.pop(key).client)
+
+
+def _pool_acquire(key: tuple, factory) -> object:
+    """借一个底层客户端（或新建并放入池）。返回的客户端 refs 已 +1。"""
+    now = time.monotonic()
+    stale: list = []
+    with _pool_lock:
+        entry = _pool.get(key)
+        if entry is not None:
+            entry.refs += 1
+            entry.last_used = now
+            _collect_expired_locked(now, stale)
+            client = entry.client
+        else:
+            client = None
+    if client is not None:
+        _close_clients(stale)
+        return client
+
+    # 建客户端放锁外：TLS 上下文构建 / 导入的开销不阻塞其他线程借还。
+    created = factory()
+    with _pool_lock:
+        entry = _pool.get(key)
+        if entry is not None:
+            # 并发下别的线程先建好了：用它的，自己建的稍后在锁外关掉。
+            entry.refs += 1
+            entry.last_used = time.monotonic()
+            stale.append(created)
+            client = entry.client
+        else:
+            entry = _PoolEntry(created)
+            _pool[key] = entry
+            entry.refs = 1
+            client = created
+            _evict_overflow_locked(stale)
+    _close_clients(stale)
+    return client
+
+
+def _pool_release(key: tuple) -> None:
+    """归还一个租约（不关闭底层客户端，留给后续请求复用）。"""
+    with _pool_lock:
+        entry = _pool.get(key)
+        if entry is None:
+            return
+        if entry.refs > 0:
+            entry.refs -= 1
+        entry.last_used = time.monotonic()
+
+
+def _pool_close_all() -> None:
+    """进程退出时统一关闭池内客户端（atexit 注册）。"""
+    with _pool_lock:
+        clients = [entry.client for entry in _pool.values()]
+        _pool.clear()
+    _close_clients(clients)
+
+
+atexit.register(_pool_close_all)
+
+
+def _pool_enabled() -> bool:
+    """池默认开启；``VAULT_HTTP_POOL=0``（或 off/false/no）退回「每次新建」。"""
+    return os.environ.get("VAULT_HTTP_POOL", "").strip().lower() not in (
+        "0", "off", "false", "no")
+
+
+class _ClientLease:
+    """``make_client()`` 返回的租约包装：对插件透明的 httpx 客户端外壳。
+
+    - ``with make_client() as client:`` 进入返回**同一个底层客户端**（池内共享），
+      退出只归还租约、不关闭 —— 连接因此能跨操作复用；
+    - ``get``/``post``/``request``/``stream``/``send``/… 全部委托给底层客户端
+      （属性经 ``__getattr__`` 转发）；
+    - ``close()`` 只释放本租约，绝不关闭底层客户端（它归池管理）。重复 ``close`` 安全。
+    """
+
+    __slots__ = ("_client", "_key", "_released")
+
+    def __init__(self, client, key=None):
+        self._client = client
+        self._key = key
+        self._released = False
+
+    @property
+    def client(self):
+        """底层 httpx.Client（一般无需直接触碰；留作调试/特殊场景）。"""
+        return self._client
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+        return False
+
+    def close(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        _pool_release(self._key)
+
+    def __getattr__(self, name):
+        # 只会在常规属性（slots）找不到时触发，即 get/post/stream/send/headers 等。
+        return getattr(self._client, name)
+
+    def __repr__(self) -> str:
+        return f"<ClientLease key={self._key!r} released={self._released}>"
+
 
 def make_client(follow_redirects: bool = True,
                 request_timeout: Optional[float] = None,
-                verify: Optional[bool] = None) -> httpx.Client:
-    """建一个 httpx 客户端（自动带上代理、超时与 TLS 版本策略）。
+                verify: Optional[bool] = None):
+    """借一个 httpx 客户端（自动带上代理、超时与 TLS 版本策略），返回租约包装。
 
     ``request_timeout`` 为空时用全局超时 ``timeout()``。
     ``verify=False`` 关闭证书校验（自签内网自建用）；``None`` = 默认校验。
+
+    行为对插件透明：照旧 ``with make_client() as client:`` 使用即可。同配置（代理 /
+    TLS 版本 / verify / 重定向 / 超时）复用同一个底层客户端与连接池；退出 ``with``
+    不会关闭它，因此批量验证同一主机时不必反复 TCP+TLS 握手。``client.close()``
+    只释放本次租约。需要「每次全新客户端」时设 ``VAULT_HTTP_POOL=0``。
     """
     # httpx 与 TLS 传输类按需导入：本函数的调用方必然是发请求的插件，此时多付一次
     # 约 35ms 的导入是值得的；而 status / list 这类命令完全不会走到这里。
     import httpx
     from .http_transport import TlsPolicyTransport
 
-    transport = TlsPolicyTransport(
-        tls_mode=tls_version(),
-        verify=False if verify is False else True,
-        proxy=proxy(),
-    )
-    return httpx.Client(
-        timeout=timeout() if request_timeout is None else request_timeout,
-        follow_redirects=follow_redirects,
-        transport=transport,
-    )
+    # 每项都解析成**值**再入键：环境（代理 / TLS / 超时）一变，键就不同，天然新建。
+    # proxy() 在匿名模式下会拒绝直连（抛 RuntimeError），保持与改前一致的失败语义。
+    resolved_proxy = proxy()
+    tls_mode = tls_version()
+    verify_flag = False if verify is False else True
+    resolved_timeout = timeout() if request_timeout is None else request_timeout
+    key = (resolved_proxy, tls_mode, verify_flag, follow_redirects, resolved_timeout)
+
+    def _create():
+        transport = TlsPolicyTransport(
+            tls_mode=tls_mode,
+            verify=verify_flag,
+            proxy=resolved_proxy,
+        )
+        return httpx.Client(
+            timeout=resolved_timeout,
+            follow_redirects=follow_redirects,
+            transport=transport,
+        )
+
+    if not _pool_enabled():
+        # 逃生舱：退回「每次新建、退出即关」的旧行为（排障 / 对照基线用）。
+        return _DirectClient(_create())
+    return _ClientLease(_pool_acquire(key, _create), key)
+
+
+class _DirectClient(_ClientLease):
+    """池关闭时的直通包装：``close()`` 真的关闭底层客户端（旧行为）。"""
+
+    __slots__ = ()
+
+    def close(self) -> None:
+        if self._released:
+            return
+        self._released = True
+        try:
+            self._client.close()
+        except Exception:  # noqa: BLE001 - 收尾路径，绝不能抛出
+            pass
 
 
 def ssl_context(verify: Optional[bool] = None) -> ssl.SSLContext:

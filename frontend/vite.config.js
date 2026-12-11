@@ -42,6 +42,25 @@ export default defineConfig({
     emptyOutDir: true,
     target: 'es2020',
     chunkSizeWarningLimit: 600,
+    rollupOptions: {
+      output: {
+        // 把「框架运行时」（Vue / 路由 / 状态库）从入口 chunk 里拆出来：
+        // 启动时要用的代码总量不变，但浏览器可以并行下载、并行后台编译两个脚本，
+        // 主线程编译单个大 chunk 的长任务随之变短。
+        //
+        // 只拆框架核心，不动 element-plus：EP 的组件模块很多是懒加载页面才用到的，
+        // 若按包整体成块会把它们提前拉进入口，反而增大启动解码量。
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          // /node_modules/(vue|@vue|vue-router|pinia|vue-demi|@vueuse)/…
+          // 含 @vue/devtools-api（vue-router / pinia 的依赖），避免两 chunk 互相引用。
+          if (/[\\/]node_modules[\\/](vue|@vue|vue-router|pinia|vue-demi|@vueuse)[\\/]/.test(id)) {
+            return 'vendor-vue'
+          }
+          return undefined
+        },
+      },
+    },
   },
   server: {
     port: 5173,

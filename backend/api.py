@@ -3212,6 +3212,44 @@ def get_update_check_result() -> dict:
     return updater.read_last_check()
 
 
+def get_settings_bundle() -> dict:
+    """系统设置页所需状态的批量读取（一次桥接调用）。
+
+    每项都直接复用对应的 getter，返回值与其单独调用完全一致（含脱敏 / 掩码规则）；
+    单项读取抛异常时记入 ``errors``，不影响其余项——设置页不会因为一个子系统不可用
+    （例如系统自启条目读不到）而整页失败。
+    """
+    errors: dict = {}
+
+    def item(key: str, fn):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001 - 单项失败不应拖垮整张设置页
+            errors[key] = str(exc) or type(exc).__name__
+            return None
+
+    return {
+        "ok": True,
+        "close_action": item("close_action", get_close_action),
+        "auto_lock": item("auto_lock", get_auto_lock),
+        "never_lock": item("never_lock", get_never_lock),
+        "light_mode": item("light_mode", get_light_mode),
+        "secret_preview": item("secret_preview", get_secret_preview),
+        "anonymous_mode": item("anonymous_mode", get_anonymous_mode),
+        "splash_disabled": item("splash_disabled", get_splash_disabled),
+        "autostart": item("autostart", get_autostart),
+        "tls_options": item("tls_options", get_tls_options),
+        "update_channel": item("update_channel", get_update_channel),
+        "update_proxy": item("update_proxy", get_update_proxy),
+        "update_token": item("update_token", get_update_token),
+        "update_auto_check": item("update_auto_check", get_update_auto_check),
+        "update_status": item("update_status", update_status),
+        "update_check_result": item("update_check_result", get_update_check_result),
+        "db_migration_status": item("db_migration_status", db_migration_status),
+        "errors": errors,
+    }
+
+
 def start_update_check() -> dict:
     """「检查更新」——**后台任务**：结果持久化，换页 / 重启后仍在，直到被新结果替换。"""
     return _start_check("manual")

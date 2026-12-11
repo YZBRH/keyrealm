@@ -9,7 +9,9 @@ import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import api, { EVENTS, onEvent } from '@/api'
 import SplashAuth from '@/components/SplashAuth.vue'
 // 开屏动画：自包含 Web Component（Shadow DOM，零网络请求）。
-import '@/splash/keyrealm-splash.js'
+// 改为首次真正播放时再动态 import（见 ensureSplashModule）：它只服务开屏，而开屏
+// 在「本次会话已播过 / 已禁用 / 窗口过小」时根本不会出现。把它留在静态图里会让
+// 每个启动都白白解析近百 KB 的组件代码。
 import { useAppStore } from '@/stores/app'
 import { useVaultStore } from '@/stores/vault'
 import { useMcpStore } from '@/stores/mcp'
@@ -64,7 +66,32 @@ function viewportTooSmall() {
   return w > 0 && h > 0 && (w < SPLASH_MIN_WIDTH || h < SPLASH_MIN_HEIGHT)
 }
 
+// 开屏 Web Component 的模块按需加载（并发调用共用同一个 Promise）。
+let splashModulePromise = null
+function ensureSplashModule() {
+  if (window.KeyrealmSplash || window.customElements?.get?.('keyrealm-splash')) {
+    return Promise.resolve()
+  }
+  if (!splashModulePromise) {
+    splashModulePromise = import('@/splash/keyrealm-splash.js').catch((err) => {
+      splashModulePromise = null
+      throw err
+    })
+  }
+  return splashModulePromise
+}
+
 async function createSplashElement() {
+  // 自定义元素模块按需加载：这是本组件里最大的一块静态依赖，只有真要播开屏时才需要。
+  try {
+    await ensureSplashModule()
+  } catch {
+    // 模块加载失败不能把底层页面一直锁在 inert 状态
+    splashMounted.value = false
+    splashPlaying.value = false
+    splashBlocking.value = false
+    return
+  }
   // 自定义元素用 JS 主动实例化，避开「先渲染成 HTMLUnknownElement、再升级」的时序问题。
   let Ctor = window.KeyrealmSplash || window.customElements?.get?.('keyrealm-splash')
   if (!Ctor) {

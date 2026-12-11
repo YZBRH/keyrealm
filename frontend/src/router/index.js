@@ -2,7 +2,6 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 import { useAppStore } from '@/stores/app'
 
 import AppLayout from '@/components/AppLayout.vue'
-import Setup from '@/views/Setup.vue'
 import Unlock from '@/views/Unlock.vue'
 import Dashboard from '@/views/Dashboard.vue'
 
@@ -29,7 +28,9 @@ const router = createRouter({
         { path: 'about', name: 'about', component: LAZY_VIEWS['/about'], meta: { title: '关于' } },
       ],
     },
-    { path: '/setup', name: 'setup', component: Setup },
+    // 注册页只在「尚未初始化」时需要，正常启动（已初始化 → 解锁页）永远用不到。
+    // 改成路由级懒加载，把它的组件与样式从启动主 chunk 里拿出去。
+    { path: '/setup', name: 'setup', component: () => import('@/views/Setup.vue') },
     { path: '/unlock', name: 'unlock', component: Unlock },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
