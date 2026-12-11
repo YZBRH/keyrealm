@@ -104,9 +104,15 @@ _ICON_IMAGE_MIME = {
 }
 _icon_image_cache: dict[str, Optional[str]] = {}
 
-# 插件 logo 在界面上最大显示约 40px，按 72px（≈2x）下采样足够清晰；原图常见 400KB，
-# 72px PNG 只有 2~5KB —— `list_plugins` 一次下发的 base64 从 ~640KB 降到 ~120KB。
+# 插件 logo 在界面上最大显示约 40px，按 72px（≈2x）下采样足够清晰；原图常见 400KB。
+# 位图统一再编码为 WebP（q80）：72px WebP 比同尺寸 PNG 约小 48%，`list_plugins`
+# 一次下发的 icon_image base64 从约 253KB 降到约 156KB。
 _ICON_MAX_PX = 72
+_ICON_WEBP_QUALITY = 80
+# 缓存目录带版本号。旧版本把下采样 PNG 缓存在 data/.icon_cache/ 根下；换成 WebP 后
+# 必须换目录，否则会读到旧的 .png 缓存，出现「代码改了但图标体积没变」。
+# 旧缓存不自动删除（39 张共约 150KB），可安全手删。
+_ICON_CACHE_VERSION = "v2"
 _RasterIconExt = (".png", ".jpg", ".jpeg", ".webp")
 
 # 深色主题下「这个 logo 要不要垫浅色底」的缓存（credential_type -> bool），
@@ -300,30 +306,39 @@ def _icon_path(record: dict) -> Optional[Path]:
     return path if path.is_relative_to(plugin_dir) and path.is_file() else None
 
 
-def _icon_cache_file(path: Path) -> Optional[Path]:
-    """下采样图标在数据目录里的缓存文件（按源路径 + mtime + 尺寸命名）。"""
+def _icon_cache_file(path: Path, suffix: str = ".webp") -> Optional[Path]:
+    """下采样图标在数据目录里的缓存文件（按源路径 + mtime + 尺寸命名）。
+
+    目录带 ``_ICON_CACHE_VERSION``：位图编码格式变化时换目录即可整体失效，
+    不会读到旧格式的缓存。``suffix`` 用于区分实际编码（.webp / 回退 .png）与
+    可见度标记（icon_needs_lift 用同名 .lift）。
+    """
     try:
         stat = path.stat()
         digest = hashlib.sha1(str(path.resolve()).encode("utf-8")).hexdigest()[:12]
-        folder = db.DATA_DIR / ".icon_cache"
-        return folder / f"{digest}-{stat.st_mtime_ns}-{stat.st_size}-{_ICON_MAX_PX}.png"
+        folder = db.DATA_DIR / ".icon_cache" / _ICON_CACHE_VERSION
+        return folder / f"{digest}-{stat.st_mtime_ns}-{stat.st_size}-{_ICON_MAX_PX}{suffix}"
     except Exception:  # noqa: BLE001 - 缓存路径算不出来就退回现算
         return None
 
 
 def _read_icon_bytes(path: Path, ext: str) -> tuple[bytes, str]:
-    """读取插件图标；位图按 ``_ICON_MAX_PX`` 下采样（带磁盘缓存）。
+    """读取插件图标；位图按 ``_ICON_MAX_PX`` 下采样并编码为 WebP（带磁盘缓存）。
 
     矢量图（svg）与不常见的 ico/gif 原样返回，避免 Pillow 转换丢格式。
+    WebP 编码不可用时（Pillow 未带 WebP 支持等）自动回退 PNG，缓存扩展名随之变
+    为 .png，下次仍能命中；读缓存时先看 .webp 再看 .png。
     """
     mime = _ICON_IMAGE_MIME[ext]
     if ext not in _RasterIconExt:
         return path.read_bytes(), mime
-    cache = _icon_cache_file(path)
-    if cache is not None:
+    for suffix, cached_mime in ((".webp", "image/webp"), (".png", "image/png")):
+        cache = _icon_cache_file(path, suffix)
+        if cache is None:
+            break
         try:
             if cache.is_file():
-                return cache.read_bytes(), "image/png"
+                return cache.read_bytes(), cached_mime
         except OSError:
             pass
     try:
@@ -334,13 +349,24 @@ def _read_icon_bytes(path: Path, ext: str) -> tuple[bytes, str]:
             image = image.convert("RGBA")
             image.thumbnail((_ICON_MAX_PX, _ICON_MAX_PX), Image.LANCZOS)
             buffer = io.BytesIO()
-            image.save(buffer, "PNG", optimize=True)
-        data = buffer.getvalue()
+            try:
+                image.save(buffer, "WEBP", quality=_ICON_WEBP_QUALITY)
+                data, out_mime, suffix = buffer.getvalue(), "image/webp", ".webp"
+            except Exception as e:  # noqa: BLE001 - 无 WebP 支持时回退 PNG
+                _log.warning("插件图标 WebP 编码不可用，回退 PNG %s: %s", path, e)
+                buffer = io.BytesIO()
+                image.save(buffer, "PNG", optimize=True)
+                data, out_mime, suffix = buffer.getvalue(), "image/png", ".png"
     except Exception as e:  # noqa: BLE001 - 转换失败就用原图，不影响展示
         _log.warning("插件图标下采样失败 %s: %s", path, e)
         return path.read_bytes(), mime
-    if len(data) >= path.stat().st_size:
-        return path.read_bytes(), mime
+    # 极端情况下（源图本来就极小且高度优化）重新编码反而更大：这种情况直接用原图。
+    try:
+        if len(data) >= path.stat().st_size:
+            return path.read_bytes(), mime
+    except OSError:
+        pass
+    cache = _icon_cache_file(path, suffix)
     if cache is not None:
         try:
             cache.parent.mkdir(parents=True, exist_ok=True)
@@ -349,7 +375,7 @@ def _read_icon_bytes(path: Path, ext: str) -> tuple[bytes, str]:
             tmp.replace(cache)
         except OSError:
             pass
-    return data, "image/png"
+    return data, out_mime
 
 
 def get_icon_image(record: dict) -> Optional[str]:

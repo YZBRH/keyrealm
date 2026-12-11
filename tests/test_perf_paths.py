@@ -83,12 +83,13 @@ def test_icon_downscaled_and_disk_cached():
     record = {"credential_type": "perf_icon", "icon": "logo.png", "plugin_path": "."}
     with patch.object(plugin_manager, "_icon_path", lambda _record: src):
         data_url = plugin_manager.get_icon_image(record)
-        assert data_url.startswith("data:image/png;base64,")
+        assert data_url.startswith("data:image/webp;base64,")
         size = len(base64.b64decode(data_url.split(",", 1)[1]))
         assert size < original_size / 2, (size, original_size)
         # 第二次走内存缓存，返回同一结果
         assert plugin_manager.get_icon_image(record) == data_url
-    assert list((SANDBOX / ".icon_cache").glob("*.png"))
+    # 位图缓存统一落在带版本号的目录里，扩展名反映编码格式（WebP）
+    assert list((SANDBOX / ".icon_cache" / "v2").glob("*.webp"))
 
 
 def test_sync_plugins_can_skip_module_imports():

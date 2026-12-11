@@ -35,6 +35,13 @@ _log = logger.get_logger(__name__)
 # 大于该字节数的 JSON 响应才 gzip（小响应压缩反而不划算）。浏览器 fetch 会自动解压。
 _GZIP_MIN = 1024
 
+# 超过该字节数的正文把 gzip 丢到线程池执行，避免压缩期间事件循环无法处理
+# 其他请求 / SSE 推送。小响应直接同步压缩：线程调度开销反而更贵。
+_GZIP_OFFLOAD_MIN = 64 * 1024
+
+# 顶层容器按子项分块序列化，累计到该字节数就让出一次事件循环。
+_JSON_CHUNK_BYTES = 32 * 1024
+
 # 静态资源中值得 gzip 的文本类型；图片/字体/压缩包等二进制类型不处理。
 _GZIP_STATIC_SUFFIXES = {".html", ".js", ".mjs", ".css", ".svg", ".json", ".txt", ".map"}
 _GZIP_STATIC_MEDIA_TYPES = {
@@ -96,6 +103,50 @@ def _safe_equal(a: str, b: str) -> bool:
         return False
 
 
+def _dump_json_item(value: Any) -> bytes:
+    # 与 pywebview 的 JS-API 序列化口径一致：未知类型一律 str()
+    return json.dumps(value, ensure_ascii=False, default=str).encode("utf-8")
+
+
+async def _dump_json_async(payload: Any) -> bytes:
+    """序列化 JSON；大容器按顶层子项分块，块间让出事件循环。
+
+    ``json.dumps`` 是 C 实现且全程持有 GIL，丢线程池并不能让事件循环拿回 CPU
+    （GIL 仍在 dumps 手里），只能在本线程分段、段间 ``await``。输出与
+    ``json.dumps(payload, ensure_ascii=False, default=str)`` 逐字节一致。
+    """
+    if isinstance(payload, list):
+        parts: list[bytes] = []
+        buf = bytearray()
+        for idx, item in enumerate(payload):
+            if idx:
+                buf += b", "
+            buf += _dump_json_item(item)
+            if len(buf) >= _JSON_CHUNK_BYTES:
+                parts.append(bytes(buf))
+                buf.clear()
+                await asyncio.sleep(0)
+        if buf:
+            parts.append(bytes(buf))
+        return b"[" + b"".join(parts) + b"]"
+    if isinstance(payload, dict):
+        parts = []
+        buf = bytearray()
+        for idx, (key, value) in enumerate(payload.items()):
+            if idx:
+                buf += b", "
+            # 用单键对象让编码器负责键的类型转换（int/float/bool/None → 字符串）
+            buf += _dump_json_item({key: value})[1:-1]
+            if len(buf) >= _JSON_CHUNK_BYTES:
+                parts.append(bytes(buf))
+                buf.clear()
+                await asyncio.sleep(0)
+        if buf:
+            parts.append(bytes(buf))
+        return b"{" + b"".join(parts) + b"}"
+    return _dump_json_item(payload)
+
+
 class EventBus:
     """把任意线程里的 ``push_event`` 广播给所有 SSE 订阅者。"""
 
@@ -135,14 +186,17 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
             return _safe_equal(auth[7:].strip(), token)
         return _safe_equal(request.query_params.get("token", ""), token)
 
-    def json_response(payload: Any, status_code: int = 200, request=None) -> Response:
-        # 与 pywebview 的 JS-API 序列化口径一致：未知类型一律 str()
-        raw = json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8")
+    async def json_response(payload: Any, status_code: int = 200, request=None) -> Response:
+        raw = await _dump_json_async(payload)
         headers = {}
         if request is not None and len(raw) >= _GZIP_MIN:
             accept = (request.headers.get("accept-encoding") or "").lower()
             if "gzip" in accept:
-                raw = gzip.compress(raw, 6)
+                if len(raw) >= _GZIP_OFFLOAD_MIN:
+                    # 大正文：压缩放线程池，别把事件循环堵住
+                    raw = await run_in_threadpool(gzip.compress, raw, 6)
+                else:
+                    raw = gzip.compress(raw, 6)
                 headers["Content-Encoding"] = "gzip"
                 headers["Vary"] = "Accept-Encoding"
         return Response(raw, status_code=status_code, media_type="application/json",
@@ -212,7 +266,7 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
             _log.exception("Web API 调用失败：%s", method)
             return JSONResponse({"ok": False, "message": f"{type(exc).__name__}: {exc}"},
                                 status_code=500)
-        return json_response(result, request=request)
+        return await json_response(result, request=request)
 
     async def export_backup(request):
         if not authorized(request):
@@ -228,11 +282,11 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
             api.build_backup_doc, scope, encrypted, credential_ids,
         )
         if not built.get("ok"):
-            return json_response(built, request=request)
+            return await json_response(built, request=request)
         doc = built["document"]
         count = int((doc.get("counts") or {}).get("credentials") or 0)
         filename = f"keyrealm-backup-{datetime.now():%Y%m%d-%H%M%S}.json"
-        return json_response({
+        return await json_response({
             "ok": True, "document": doc, "filename": filename,
             "count": count, "encrypted": encrypted, "scope": scope,
         }, request=request)
@@ -254,7 +308,7 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
         )
         if isinstance(result, dict) and result.get("need_password"):
             result["path"] = source
-        return json_response(result, request=request)
+        return await json_response(result, request=request)
 
     async def log_file(request):
         if not authorized(request):
