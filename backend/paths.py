@@ -86,6 +86,33 @@ def data_dir() -> Path:
     return _data_dir_override or default_data_dir()
 
 
+# 启动器把自己的真实路径写在这里（data 下的小文件）。用户可能给启动器改名；某些启动方式
+# （macOS 的 `open` / LaunchServices）不会把 KEYREALM_LAUNCHER 环境变量传给应用，只有落盘
+# 才能让更新/自启继续找到正确入口。文件不含敏感信息，读不到就回退到默认布局。
+LAUNCHER_HINT_FILENAME = ".launcher-path"
+
+
+def launcher_hint_file() -> Path:
+    return data_dir() / LAUNCHER_HINT_FILENAME
+
+
+def read_launcher_hint() -> Optional[Path]:
+    """读取启动器落盘路径；只接受入口目录下的真实文件，否则返回 None。"""
+    try:
+        text = launcher_hint_file().read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError):
+        return None
+    if not text:
+        return None
+    try:
+        candidate = Path(text).expanduser().resolve()
+        if candidate.parent != app_dir().resolve() or not candidate.is_file():
+            return None
+    except OSError:
+        return None
+    return candidate
+
+
 def data_dir_source() -> str:
     """``cli`` / ``config`` / ``default``。"""
     return _data_dir_source

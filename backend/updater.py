@@ -56,7 +56,7 @@ from . import database as db
 from . import logger
 from . import single_instance
 from . import version
-from .paths import app_dir, data_dir as configured_data_dir, is_frozen
+from .paths import app_dir, data_dir as configured_data_dir, is_frozen, read_launcher_hint
 
 _log = logger.get_logger(__name__)
 
@@ -332,8 +332,8 @@ def _launcher_path(root: Optional[Any] = None) -> Optional[Path]:
     """当前发行布局里的启动器路径（``<入口>/Keyrealm``）；不是该布局返回 None。
 
     只有「入口有启动器、且 ``runtime/<同名 exe>`` 存在」才算新布局。源码运行会回落到
-    原来的自更新方式。启动器可被用户改名：它会把真实路径经
-    ``KEYREALM_LAUNCHER`` 传给应用。
+    原来的自更新方式。启动器可被用户改名：优先读 ``KEYREALM_LAUNCHER``，其次读启动器
+    落盘的 ``data/.launcher-path``（某些启动方式不传环境变量）。
     """
     base = repo_root(root)
     runtime_exe = base / "runtime" / _exe_name()
@@ -347,6 +347,13 @@ def _launcher_path(root: Optional[Any] = None) -> Optional[Path]:
                 return candidate
         except OSError:
             pass
+    # 启动器落盘的真实路径：用户改过名、或该启动方式不传环境变量时仍能找到入口。
+    try:
+        hinted = read_launcher_hint()
+    except Exception:  # noqa: BLE001 - 提示文件坏了不能挡住默认布局
+        hinted = None
+    if hinted is not None and hinted.parent == base.resolve():
+        return hinted
     launcher = base / _exe_name()
     if launcher.is_file() and runtime_exe.is_file():
         return launcher

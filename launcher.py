@@ -36,6 +36,7 @@ from typing import Optional
 
 RUNTIME_DIR = "runtime"
 RUNTIME_OLD = "runtime.old"
+LAUNCHER_HINT = ".launcher-path"
 UPDATE_NEW = ".update-new"
 MAX_WAIT_SECONDS = 120.0
 MAX_FINISH_SECONDS = 180.0
@@ -112,7 +113,7 @@ def _child_env(root: Path) -> dict:
     # 应用要知道「用户内容在哪」：运行时自己在 runtime/ 下，默认会把 exe 同级当程序目录。
     env["KEYREALM_APP_DIR"] = str(root)
     # 启动器可能被用户改名；把真实入口路径告诉应用，更新/重启才能找对文件。
-    env["KEYREALM_LAUNCHER"] = str(Path(root) / app_name())
+    env["KEYREALM_LAUNCHER"] = str(_self_launcher_path(root))
     # onefile 启动器的临时解压目录不能漏给子进程（否则子进程会复用、并随启动器退出失效）。
     env.pop("KEYREALM_UPDATE_TOKEN", None)
     env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
@@ -385,6 +386,38 @@ def _app_data_dir(root: Path, argv: list[str]) -> Path:
     return Path(root) / "data"
 
 
+def _self_launcher_path(root: Path) -> Path:
+    """启动器自身的真实路径（用户可能给 exe 改过名）。"""
+    if getattr(sys, "frozen", False):
+        try:
+            candidate = Path(sys.executable).resolve()
+            if candidate.is_file() and candidate.parent == Path(root).resolve():
+                return candidate
+        except OSError:
+            pass
+    return Path(root) / app_name()
+
+
+def _remember_launcher(root: Path, argv: list[str]) -> None:
+    """把启动器真实路径落到应用数据目录的 ``.launcher-path``。
+
+    某启动方式（macOS 的 LaunchServices）不会把 ``KEYREALM_LAUNCHER`` 传给应用；
+    落盘后更新/自启仍能找到用户改过名的入口。写不进去不影响启动。
+    """
+    data_dir = _app_data_dir(root, argv)
+    target = data_dir / LAUNCHER_HINT
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(str(_self_launcher_path(root)) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
 def run_app(root: Path, argv: list[str]) -> int:
     """启动 runtime 里的应用，透传退出码。"""
     root = Path(root)
@@ -397,6 +430,9 @@ def run_app(root: Path, argv: list[str]) -> int:
         return 1
 
     started = time.monotonic()
+    # 纯帮助 / 版本 / 路径打印不落盘，避免仅查询信息也创建数据目录。
+    if not any(arg in ("-h", "--help", "--version", "--print-paths") for arg in argv):
+        _remember_launcher(root, argv)
     try:
         # **不强制 cwd**：CLI 的相对路径（--data-dir、export/import 的文件名）必须按
         # 用户当前工作目录解析；程序目录由 KEYREALM_APP_DIR 传给应用。
@@ -811,6 +847,7 @@ def apply_update(root: Path, argv: list[str]) -> int:
     root = Path(root)
     kind = _opt(argv, "--apply-update", "formal") or "formal"
     data_dir = _app_data_dir(root, argv).resolve()
+    _remember_launcher(root, argv)
     request = _read_json(data_dir / ".update-request.json")
     if request and not _request_fresh(request):
         request = {}                       # 陈旧请求不得影响本次安装的渠道 / 重启参数

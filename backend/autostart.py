@@ -26,7 +26,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .paths import app_dir, is_frozen
+from .paths import app_dir, is_frozen, read_launcher_hint
 
 _log = logging.getLogger(__name__)
 
@@ -73,6 +73,13 @@ def launch_argv() -> list[str]:
                     return [override, "--autostart"]
             except OSError:
                 pass
+        # 启动器落盘的真实路径：用户改过名、或该启动方式不传环境变量时仍能找到入口。
+        try:
+            hinted = read_launcher_hint()
+        except Exception:  # noqa: BLE001 - 提示文件坏了就回退默认布局
+            hinted = None
+        if hinted is not None:
+            return [str(hinted), "--autostart"]
         candidate = app_dir() / Path(sys.executable).name
         if (app_dir() / "runtime").is_dir() and candidate.is_file():
             return [str(candidate), "--autostart"]
