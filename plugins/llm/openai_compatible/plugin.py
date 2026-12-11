@@ -194,7 +194,7 @@ def _verify_openai_fallback(data: dict, base_url: str, api_key: str,
 
     chat_result = probe_openai_chat(base_url, api_key, model, token_param=TOKEN_PARAM)
     if chat_result.status in ("valid", "invalid", "restricted"):
-        # models 探针已给出的 model_count 等附加信息不能被对话结果覆盖
+        # models 探针已给出的附加信息不能被对话结果覆盖
         info = dict(chat_result.account_info or {})
         for key, value in (models_result.account_info or {}).items():
             info.setdefault(key, value)

@@ -152,9 +152,6 @@
   曾把百度千帆的 `invalid_iam_token` Key 判成有效），改为「受限」；400 正文含
   `Please pass a valid API key` / `invalid_iam_token` 等明确鉴权文案时判无效；
   `/models` 404/405 且填写了「探测使用的模型」时自动改用最小对话探测。
-- **附加信息补可用模型数**：OpenAI / Anthropic / Gemini / 火山方舟 / SiliconFlow 等
-  `GET /models` 成功的凭据，附加信息新增「模型数」；OpenRouter 仍显示余额。SiliconFlow 的
-  `/v1/user/info` 已返回 410 + `20092 deprecated`，余额接口未恢复，插件维持不查余额。
 
 ## [1.6.0] - 2026-12-03
 

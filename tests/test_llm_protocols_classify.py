@@ -1,4 +1,4 @@
-"""LLM 通用探针判定修正：429 / 400 鉴权文案 / model_count / 404 提示。
+"""LLM 通用探针判定修正：429 / 400 鉴权文案 / 404 提示。
 
 覆盖 `_interpret_simple`（GET /models 类）与 `_interpret_chat`（对话类）的关键分支。
 运行：.venv/bin/python tests/test_llm_protocols_classify.py
@@ -40,18 +40,19 @@ def test_simple_400_other_is_error():
     assert result.status == "error"
 
 
-def test_simple_200_models_list_sets_model_count():
+def test_simple_200_models_list_has_no_account_info():
+    # 模型列表本身不作为「附加信息」展示（用户明确不要“模型数”）
     result = llm_protocols._interpret_simple(_resp(
         200, '{"object":"list","data":[{"id":"a"},{"id":"b"},{"id":"c"}]}'))
     assert result.status == "valid"
-    assert result.account_info["model_count"] == 3
+    assert result.account_info is None
 
 
-def test_simple_200_gemini_models_list_sets_model_count():
+def test_simple_200_keeps_org_info():
     result = llm_protocols._interpret_simple(_resp(
-        200, '{"models":[{"name":"models/a"},{"name":"models/b"}]}'))
+        200, '{"object":"list","data":[],"org_id":"org-1"}'))
     assert result.status == "valid"
-    assert result.account_info["model_count"] == 2
+    assert result.account_info == {"org_id": "org-1"}
 
 
 def test_simple_404_message_is_actionable():

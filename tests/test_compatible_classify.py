@@ -72,24 +72,24 @@ def test_models_404_without_probe_model_asks_for_model():
     chat_mock.assert_not_called()
 
 
-def test_models_valid_does_not_trigger_chat_and_keeps_model_count():
+def test_models_valid_does_not_trigger_chat_and_keeps_org_info():
     models = VerifyResult(status="valid", message="凭证有效",
-                          account_info={"model_count": 42})
+                          account_info={"organization": "org-42"})
     result, _, chat_mock = _verify(_base_data(probe_model="gpt-4o-mini"), models)
 
     assert result.status == "valid"
-    assert result.account_info["model_count"] == 42
+    assert result.account_info["organization"] == "org-42"
     chat_mock.assert_not_called()
 
 
-def test_chat_fallback_keeps_models_model_count():
+def test_chat_fallback_keeps_models_account_info():
     models = VerifyResult(status="error", message="无法确认凭证状态 (HTTP 404)",
-                          account_info={"model_count": 42})
+                          account_info={"organization": "org-42"})
     chat = VerifyResult(status="valid", message="凭证有效")
     result, _, chat_mock = _verify(_base_data(probe_model="gpt-4o-mini"), models, chat)
 
     assert result.status == "valid"
-    assert result.account_info["model_count"] == 42
+    assert result.account_info["organization"] == "org-42"
     chat_mock.assert_called_once()
 
 

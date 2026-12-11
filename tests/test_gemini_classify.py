@@ -1,4 +1,4 @@
-"""Gemini 验证分类：403/429 的 restricted / invalid 判定与 200 的 model_count。
+"""Gemini 验证分类：403/429 的 restricted / invalid 判定。
 
 运行：.venv/bin/python tests/test_gemini_classify.py
 """
@@ -112,23 +112,17 @@ def test_rate_limit_is_restricted():
     assert "未能确认" in result.message
 
 
-def test_success_reports_model_count():
-    result = _probe(200, {
-        "models": [
-            {"name": "models/gemini-2.5-flash"},
-            {"name": "models/gemini-2.5-pro"},
-            {"name": "models/gemini-embedding-001"},
-        ],
-    })
+def test_success_does_not_add_model_count():
+    # 模型列表不作为附加信息展示；没有组织字段时 account_info 为空
+    result = _probe(200, {"models": [{"name": "models/gemini-2.5-flash"}]})
     assert result.status == "valid"
-    assert result.account_info["model_count"] == 3
+    assert result.account_info is None
 
 
-def test_success_keeps_org_info_with_model_count():
+def test_success_keeps_org_info():
     result = _probe(200, {"models": [], "org_id": "org-1"})
     assert result.status == "valid"
-    assert result.account_info["model_count"] == 0
-    assert result.account_info["org_id"] == "org-1"
+    assert result.account_info == {"org_id": "org-1"}
 
 
 def test_failed_precondition_region_is_error():

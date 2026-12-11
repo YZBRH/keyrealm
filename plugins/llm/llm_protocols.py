@@ -1132,11 +1132,9 @@ def is_subscription_missing(text: str) -> bool:
 
 
 def _extract_account_info(payload: Any) -> Optional[dict]:
-    """从响应中提取账号信息（organization / org_id / model_count）。
+    """从响应中提取账号信息（organization / org_id）。
 
     LLM 的「附加信息」只展示余额 / 使用率；余额由各厂商 plugin.py 自行查询后合并。
-    models 类探针 HTTP 200 时顺带记下可用模型数量（``data`` / ``models`` 为列表），
-    作为「附加信息」补全，不影响其它字段。
     """
     if not isinstance(payload, dict):
         return None
@@ -1144,9 +1142,4 @@ def _extract_account_info(payload: Any) -> Optional[dict]:
     for key in ("organization", "org_id"):
         if payload.get(key):
             info[key] = payload[key]
-    for key in ("data", "models"):
-        items = payload.get(key)
-        if isinstance(items, list):
-            info["model_count"] = len(items)
-            break
     return info or None

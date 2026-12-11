@@ -111,15 +111,6 @@ def _google_error(payload) -> tuple[str, str]:
     return str(err.get("status") or ""), reason
 
 
-def _account_info(payload) -> Optional[dict]:
-    """200 响应的附加信息：组织字段 + 可用模型数（``models`` 列表长度）。"""
-    info = _org_info(payload) or {}
-    models = payload.get("models") if isinstance(payload, dict) else None
-    if isinstance(models, list):
-        info["model_count"] = len(models)
-    return info or None
-
-
 def _probe(base_url: str, api_key: str) -> VerifyResult:
     url = base_url.rstrip("/") + "/models"
     with make_client() as client:
@@ -131,7 +122,7 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
         return VerifyResult(
             status="valid",
             message="凭证有效",
-            account_info=_account_info(payload),
+            account_info=_org_info(payload),
         )
 
     # 400/403 不统一判为无效：先看是否是 Key 被吊销（invalid），再看是否只是
