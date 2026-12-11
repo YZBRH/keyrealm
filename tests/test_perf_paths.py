@@ -131,6 +131,32 @@ def test_server_side_paging_and_count():
     assert api.count_credentials(credential_type="llm_moonshot", search="page-1")["total"] == 10
 
 
+def test_credentials_sort_indexes_present():
+    """分页 / 仪表盘排序所需的索引存在，且排序不再走临时 B 树。"""
+    conn = db.get_conn()
+    indexes = {row[1] for row in conn.execute("PRAGMA index_list(credentials)")}
+    required = {
+        "idx_credentials_created_at",
+        "idx_credentials_updated_at",
+        "idx_credentials_last_verified",
+        "idx_credentials_status_updated",
+    }
+    assert required <= indexes, sorted(required - indexes)
+    # 倒序 + id 兜底应能用索引反向扫描，不再 USE TEMP B-TREE FOR ORDER BY
+    plans = {
+        "created": "ORDER BY created_at DESC, id DESC LIMIT 50 OFFSET 0",
+        "created_deep": "ORDER BY created_at DESC, id DESC LIMIT 50 OFFSET 10000",
+        "updated": "ORDER BY updated_at DESC LIMIT 50",
+        "last_verified": "ORDER BY last_verified_at DESC LIMIT 20",
+        "status_updated": "WHERE status='valid' ORDER BY updated_at DESC LIMIT 50",
+    }
+    for name, clause in plans.items():
+        rows = conn.execute(
+            f"EXPLAIN QUERY PLAN SELECT id FROM credentials {clause}").fetchall()
+        detail = " ".join(str(r[3]) for r in rows).upper()
+        assert "TEMP B-TREE" not in detail, (name, detail)
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

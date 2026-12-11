@@ -3,11 +3,14 @@
  * 仪表盘中央核心：状态环 + 轨道粒子 + 健康度数字。
  *
  * 零图表依赖：环用 SVG（颜色直接吃 --v-* 主题令牌），粒子用 Canvas（从主题令牌现读颜色）。
- * 粒子**只做缓慢公转、不做透明度闪烁**；6 套主题切换时通过 MutationObserver 重新取色；
- * 侧栏折叠不会触发 window.resize，因此尺寸用 ResizeObserver 跟踪；
+ * 粒子**只做缓慢公转、不做透明度闪烁**，绘制节流到 30fps；外圈旋转用 stroke-dashoffset
+ * （SVG transform: rotate 会让 Chrome 每帧重排，实测占掉大半个核）；6 套主题切换时通过
+ * MutationObserver 重新取色；侧栏折叠不会触发 window.resize，因此尺寸用 ResizeObserver 跟踪；
  * prefers-reduced-motion 下只画静态帧、不跑 RAF。
  */
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import {
+  computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch,
+} from 'vue'
 
 const props = defineProps({
   health: { type: Object, default: () => ({ rate: 0, valid: 0, total: 0 }) },
@@ -112,6 +115,10 @@ let particles = []
 let colors = []
 let startedAt = 0
 let running = false
+let lastDrawAt = 0
+// Canvas 绘制节流到 30fps：rAF 仍按显示器节奏调度（保持调度轻量），
+// 但只有距上一帧 ≥ DRAW_INTERVAL 时才真正 clear + 重绘粒子。
+const DRAW_INTERVAL = 1000 / 30
 let resizeObserver = null
 let themeObserver = null
 
@@ -183,7 +190,11 @@ function draw(now) {
 
 function frame(now) {
   if (!running) return
-  draw(now)
+  // 30fps 上限：未到间隔只续约 rAF，不重绘。
+  if (now - lastDrawAt >= DRAW_INTERVAL - 0.5) {
+    lastDrawAt = now
+    draw(now)
+  }
   raf = requestAnimationFrame(frame)
 }
 
@@ -191,6 +202,7 @@ function startLoop() {
   if (running || prefersReduced()) return
   running = true
   startedAt = performance.now()
+  lastDrawAt = 0
   raf = requestAnimationFrame(frame)
 }
 
@@ -209,6 +221,14 @@ watch(() => props.active, (active) => {
   else if (!document.hidden) startLoop()
 })
 
+// keep-alive 兜底：props.active 要等父页面重渲染后才传下来。若父组件在
+// deactivated 期间暂停渲染，或 activated/deactivated 与 props 更新穿插，
+// 子组件自己的 keep-alive 钩子能保证「一旦离屏就停」，不依赖 props 时序。
+onActivated(() => {
+  if (props.active && !document.hidden) startLoop()
+})
+onDeactivated(() => stopLoop())
+
 function onReducedChange() {
   stopLoop()
   if (prefersReduced()) draw(0)
@@ -218,7 +238,8 @@ function onReducedChange() {
 onMounted(() => {
   readColors()
   resize()
-  startLoop()
+  // 非激活（例如 keep-alive 里首次挂载就被切走）不要空转 rAF。
+  if (props.active && !document.hidden) startLoop()
   if (typeof ResizeObserver !== 'undefined') {
     resizeObserver = new ResizeObserver(() => resize())
     if (canvasRef.value && canvasRef.value.parentElement) {
@@ -351,8 +372,11 @@ onBeforeUnmount(() => {
   stroke: var(--v-primary);
   stroke-width: 1;
   opacity: 0.34;
-  transform-origin: 50% 50%;
-  animation: core-spin 46s linear infinite;
+  /* 用 stroke-dashoffset 代替 transform: rotate 驱动旋转：
+     SVG 元素上的 rotate 会让 Chrome 每帧重排整棵 SVG（实测 5s 内 layout 约 0.5s），
+     dashoffset 只改变描边相位，视觉等价；steps() 再把刷新节流到 30fps。
+     位移取 84 × (2+9) 个虚线周期，循环首尾无跳变。 */
+  animation: core-orbit-dash 46s steps(1380, end) infinite;
 }
 
 .core-scan {
@@ -362,8 +386,8 @@ onBeforeUnmount(() => {
   stroke-linecap: round;
   opacity: 0.75;
   filter: drop-shadow(0 0 6px var(--v-accent-2));
-  transform-origin: 50% 50%;
-  animation: core-spin 8s linear infinite;
+  /* 位移约等于 2π×142（半径 142 的整圆周长），一圈后无缝衔接。 */
+  animation: core-scan-dash 8s steps(240, end) infinite;
 }
 
 .core-ring-base {
@@ -466,8 +490,12 @@ onBeforeUnmount(() => {
   display: none;
 }
 
-@keyframes core-spin {
-  to { transform: rotate(360deg); }
+@keyframes core-orbit-dash {
+  to { stroke-dashoffset: -924; }
+}
+
+@keyframes core-scan-dash {
+  to { stroke-dashoffset: -892; }
 }
 
 @media (prefers-reduced-motion: reduce) {

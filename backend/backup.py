@@ -58,14 +58,15 @@ def _iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def _sensitive_keys(credential_type: str) -> set:
-    record = db.get_plugin_by_type(credential_type)
-    if not record:
-        return set()
-    return {f["key"] for f in record.get("fields_schema", []) if f.get("sensitive")}
+def _sensitive_keys(credential_type: str, schema: Optional[list] = None) -> set:
+    """该类型声明为 sensitive 的字段名。``schema`` 由调用方缓存后传入，省去重复查库。"""
+    if schema is None:
+        record = db.get_plugin_by_type(credential_type)
+        schema = (record or {}).get("fields_schema", [])
+    return {f.get("key") for f in schema if isinstance(f, dict) and f.get("sensitive")}
 
 
-def _dedupe_key(credential_type: str, data: dict) -> tuple:
+def _dedupe_key(credential_type: str, data: dict, schema: Optional[list] = None) -> tuple:
     """一条凭据的「身份」，用于重复判定。
 
     默认取**敏感字段的值 + 目标字段**（主机 / 端点 / 项目等）——同一个密码用在不同主机上
@@ -74,9 +75,9 @@ def _dedupe_key(credential_type: str, data: dict) -> tuple:
     要么都不算（导入两次就翻一倍）。所以**拿不到敏感身份就退化为整条记录做身份**——
     完全相同才算重复，这正是「重复导入同一份备份不出双份」需要的语义。
     """
-    sens = _sensitive_keys(credential_type)
+    sens = _sensitive_keys(credential_type, schema)
     if any(data.get(k) for k in sens):
-        return plugin_manager.identity_key(credential_type, data)
+        return plugin_manager.identity_key(credential_type, data, schema)
     return tuple(sorted(f"{k}={data[k]}" for k in data if data.get(k)))
 
 
@@ -142,6 +143,44 @@ def _prepare_entry(schema: list, data: dict) -> tuple:
     return effective, errors
 
 
+_MISSING = object()
+
+
+def _plugin_cached(credential_type: str, cache: dict) -> tuple:
+    """按类型缓存 ``(plugin_record, fields_schema)``。
+
+    导入一条凭据会多次需要同一张字段表（取敏感字段、填充默认值、去重身份、取值校验）。
+    每次都走 ``db.get_plugin_by_type`` 等于**逐条**查库并重新 json 解析 manifest——大库
+    几千条时这是纯粹的重复劳动。一次导入内插件表不会变，缓存到本次调用结束即可。
+    """
+    hit = cache.get(credential_type, _MISSING)
+    if hit is _MISSING:
+        record = db.get_plugin_by_type(credential_type)
+        hit = (record, (record or {}).get("fields_schema") or [])
+        cache[credential_type] = hit
+    return hit
+
+
+def _load_export_rows() -> list[tuple]:
+    """导出用的凭据行（只取导出真正需要的列）。
+
+    不复用 ``db.list_credentials()``：那条通用查询还会 JOIN 分组、解析 ``status_detail``，
+    而导出一个字段都用不到它们。大库导出时这几步是按条数线性放大的纯浪费。
+    返回 ``(id, name, credential_type, group_id, data_encrypted, data_plain)``，
+    其中 ``data_plain`` 已解析为 dict。排序与 ``list_credentials`` 默认值一致（``updated_at DESC``）。
+    """
+    with db._lock:
+        rows = db.get_conn().execute(
+            "SELECT id, name, credential_type, group_id, data_encrypted, data_plain "
+            "FROM credentials ORDER BY updated_at DESC"
+        ).fetchall()
+    # 直接用 sqlite3.Row 下标取列再转 tuple：比逐行 dict(row) 少一层拷贝，几千行时可见。
+    return [
+        (row[0], row[1], row[2], row[3], row[4], json.loads(row[5] or "{}"))
+        for row in rows
+    ]
+
+
 def _fname_stamp() -> str:
     return datetime.now().strftime("%Y%m%d-%H%M%S")
 
@@ -177,8 +216,13 @@ def _write_import_logs(records: list[dict], *, encrypted: bool, source: str,
         "=" * 78,
         "",
     ]
-    body = [_render_record(rec, masked=True) for rec in records]
-    log_path.write_text("\n".join(head + body) + "\n", encoding="utf-8")
+    # 逐条写出而非先拼成一个大字符串：几万条时 join 出的整串本身就是几十 MB 的峰值内存。
+    with open(log_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(head))
+        f.write("\n")
+        for rec in records:
+            f.write(_render_record(rec, masked=True))
+            f.write("\n")
     _restrict(log_path)
 
     if not counts["failed"]:
@@ -195,8 +239,14 @@ def _write_import_logs(records: list[dict], *, encrypted: bool, source: str,
         "=" * 78,
         "",
     ]
-    failed_body = [_render_record(rec, masked=False) for rec in records if rec["status"] == "failed"]
-    failed_path.write_text("\n".join(failed_head + failed_body) + "\n", encoding="utf-8")
+    with open(failed_path, "w", encoding="utf-8") as f:
+        f.write("\n".join(failed_head))
+        f.write("\n")
+        for rec in records:
+            if rec["status"] != "failed":
+                continue
+            f.write(_render_record(rec, masked=False))
+            f.write("\n")
     _restrict(failed_path)
     return str(log_path), str(failed_path)
 
@@ -254,26 +304,27 @@ def build_backup(
     - ``credential_ids``：只导出这些凭据（``None`` = 全部）。**不影响** scope 的语义，
       所以「全部 + 选中若干」与「仅凭据 + 选中若干」的差别仍然只是分组/偏好设置。
     """
-    groups = {g["id"]: g["name"] for g in db.list_groups()}
+    group_rows = db.list_groups()
+    groups = {g["id"]: g["name"] for g in group_rows}
     selected: Optional[set] = None
     if credential_ids is not None:
         selected = {int(cid) for cid in credential_ids}
 
     entries: list[dict] = []
-    for cred in db.list_credentials():
-        if selected is not None and cred["id"] not in selected:
+    for cred_id, name, credential_type, group_id, data_encrypted, data_plain in _load_export_rows():
+        if selected is not None and cred_id not in selected:
             continue
         entry: dict[str, Any] = {
-            "name": cred["name"],
-            "credential_type": cred["credential_type"],
-            "group": groups.get(cred["group_id"]),
-            "data_plain": cred.get("data_plain") or {},
+            "name": name,
+            "credential_type": credential_type,
+            "group": groups.get(group_id),
+            "data_plain": data_plain,
         }
         if encrypted:
-            entry["data_encrypted"] = cred["data_encrypted"]
+            entry["data_encrypted"] = data_encrypted
         else:
             try:
-                entry["data"] = decrypt_dict(key, cred["data_encrypted"])
+                entry["data"] = decrypt_dict(key, data_encrypted)
             except Exception:
                 entry["data"] = {}
         entries.append(entry)
@@ -292,7 +343,7 @@ def build_backup(
     if scope == "all":
         doc["groups"] = [
             {"name": g["name"], "description": g.get("description", ""), "color": g.get("color", "#409EFF")}
-            for g in db.list_groups()
+            for g in group_rows
         ]
         # **KDF 材料**：让加密导出能独立还原（原库丢了也解得开）
         doc["vault"] = {
@@ -333,6 +384,31 @@ def _schedule_doc(s: dict) -> dict:
         "credential_ids": s.get("credential_ids") or [],
         "enabled": bool(s.get("enabled")),
     }
+
+
+_INSERT_CREDENTIAL_SQL = """INSERT INTO credentials
+    (name, credential_type, group_id, data_encrypted, data_plain, created_at, updated_at)
+    VALUES (?,?,?,?,?,?,?)"""
+
+# 导入按块批量落库而不是逐条 ``db.create_credential``：后者每条都要 commit 一次并回读整行
+# （回读结果导入根本不使用）。几千条规模下 commit 的 I/O 与回读的 JSON 解析是主要开销。
+_FLUSH_CHUNK = 1000
+
+
+def _flush_credentials(pending: list[tuple]) -> None:
+    """把累积的待插入行（单个事务）写入，随后清空列表。"""
+    if not pending:
+        return
+    with db._lock:
+        conn = db.get_conn()
+        try:
+            conn.executemany(_INSERT_CREDENTIAL_SQL, pending)
+            conn.commit()
+        except Exception:
+            conn.rollback()      # 别把半截未提交事务留给后续操作
+            raise
+        finally:
+            pending.clear()
 
 
 def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
@@ -401,19 +477,30 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
                 db.set_preset_defaults(scope, scope_key, values)
 
     # 2) 现有凭据的敏感值索引（去重）
+    # 插件元数据 / 启用状态按类型缓存：一次导入内它们不会变（插件启停的恢复发生在凭据之后）。
+    plugin_cache: dict[str, tuple] = {}
+    enabled_cache: dict[str, bool] = {}
+
     existing: dict[str, set] = {}
     if dedupe:
-        for cred in db.list_credentials():
+        # 只取判重需要的两列：不解析 data_plain / status_detail，也不 JOIN 分组。
+        with db._lock:
+            existing_rows = db.get_conn().execute(
+                "SELECT credential_type, data_encrypted FROM credentials"
+            ).fetchall()
+        for cred in existing_rows:
+            ct = cred["credential_type"]
+            _, schema = _plugin_cached(ct, plugin_cache)
             try:
                 data = decrypt_dict(key, cred["data_encrypted"])
             except Exception:
                 continue
-            existing.setdefault(cred["credential_type"], set()).add(
-                _dedupe_key(cred["credential_type"], data)
-            )
+            existing.setdefault(ct, set()).add(_dedupe_key(ct, data, schema))
 
     imported = skipped_plugin = skipped_dup = failed = 0
     records: list[dict] = []
+    pending: list[tuple] = []          # 待批量落库的行（见 _flush_credentials）
+    now = _iso()
 
     for idx, row in enumerate(entries, start=1):
         if not isinstance(row, dict):
@@ -433,6 +520,8 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
         records.append(rec)
 
         # 取明文：加密备份用主密码解。解不开说明密码不对，整体中止。
+        decoded = None
+        reuse_blob = False
         if encrypted:
             blob = row.get("data_encrypted")
             if not blob:
@@ -442,25 +531,30 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
             try:
                 data = decrypt_dict(src_key, blob)
             except Exception:
+                # 已判定成功、还没落库的行先落盘，保持「出错前的数据已经导入」的既有语义。
+                _flush_credentials(pending)
                 raise ValueError("备份是加密的，且与提供的密码不匹配，无法导入")
+            decoded = data
+            reuse_blob = True
         else:
             data = row.get("data") or {}
         rec["data"] = data
 
         # 填充式导入的蓝本 = 当前插件。插件不认识这条凭据，就无从谈「往哪儿填」。
-        plugin = db.get_plugin_by_type(ct)
+        plugin, schema = _plugin_cached(ct, plugin_cache)
         if not plugin:
             rec["reasons"].append(f"插件未安装：{ct}")
             skipped_plugin += 1
             failed += 1
             continue
-        if not plugin_manager.is_plugin_enabled(ct):
+        if ct not in enabled_cache:
+            enabled_cache[ct] = plugin_manager.is_plugin_enabled(ct)
+        if not enabled_cache[ct]:
             rec["reasons"].append(f"插件已禁用：{plugin.get('name') or ct}（{ct}）")
             skipped_plugin += 1
             failed += 1
             continue
 
-        schema = plugin.get("fields_schema") or []
         rec["sensitive"] = {f["key"] for f in schema if f.get("sensitive")}
         # 老格式 → 当前格式（一次性数据升级，规则见 backend/data_upgrades.py）：
         # 先升级再校验，于是导入进来的旧备份直接就是当前格式，插件无需做双格式兼容。
@@ -486,23 +580,37 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
             failed += 1
             continue
 
-        values = _dedupe_key(ct, effective)
+        values = _dedupe_key(ct, effective, schema)
         if dedupe and values and values in existing.get(ct, set()):
             rec["status"] = "duplicate"
             skipped_dup += 1
             continue
 
-        db.create_credential(
-            name=row.get("name") or "（导入）",
-            credential_type=ct,
-            data_encrypted=encrypt_dict(key, effective),
-            data_plain={k: v for k, v in effective.items() if k not in rec["sensitive"]},
-            group_id=name_to_id.get(row.get("group") or ""),
-        )
+        # 加密导出且数据原样未变（同一把 key、没有统一代理覆盖、升级与默认值都没改动）时
+        # 直接复用原密文：解密只是为了判重与校验，再用同一把 key 重新加密一遍没有意义。
+        # 跨库导入（src_key != key）或数据确实变了，才必须用当前库的 key 重加密。
+        if reuse_blob and effective == decoded and src_key == key and proxy_override is None:
+            data_encrypted = blob
+        else:
+            data_encrypted = encrypt_dict(key, effective)
+        pending.append((
+            row.get("name") or "（导入）",
+            ct,
+            name_to_id.get(row.get("group") or ""),
+            data_encrypted,
+            json.dumps({k: v for k, v in effective.items() if k not in rec["sensitive"]},
+                       ensure_ascii=False),
+            now, now,
+        ))
+        if len(pending) >= _FLUSH_CHUNK:
+            _flush_credentials(pending)
         if dedupe and values:
             existing.setdefault(ct, set()).add(values)
         rec["status"] = "imported"
         imported += 1
+
+    # 剩余待落库的行一次写完（正常路径的收尾；异常路径已在抛出前落过盘）
+    _flush_credentials(pending)
 
     # 3) 设置 / 定时计划 / MCP / 插件启停（仅整库范围）
     restored = {"settings": 0, "schedules": 0, "mcp_permissions": 0,

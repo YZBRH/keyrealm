@@ -9,6 +9,40 @@ let bootstrapPromise = null
 const ACTIVITY_REPORT_INTERVAL = 30 * 1000
 let lastActivityReport = 0
 
+// ── 仪表盘首屏预取 ──────────────────────────────────────────
+// 解锁成功后到仪表盘挂载之间，有一段「路由切换 + 外层布局挂载」的空窗。
+// dashboard_overview 不依赖这两者，先发起就能把它的 IPC 耗时叠进空窗里。
+// Dashboard.vue 仍然照常调用 api.getDashboardOverview()，这里给该调用挂一个
+// **一次性**缓存：下一次调用直接拿到预取 Promise（消费后失效），因此不会重复请求；
+// 超过 TTL 或已锁库则回落到原始实现。
+const DASHBOARD_PREFETCH_TTL_MS = 5000
+const DASHBOARD_PREFETCH = Symbol.for('keyrealm.dashboardPrefetch')
+
+const dashboardPrefetch = api[DASHBOARD_PREFETCH] || (() => {
+  const state = { current: null }
+  const original = api.getDashboardOverview
+  api.getDashboardOverview = function (...args) {
+    const hit = state.current
+    state.current = null
+    if (hit && Date.now() - hit.at <= DASHBOARD_PREFETCH_TTL_MS) return hit.promise
+    return original.apply(this, args)
+  }
+  state.prefetch = function () {
+    state.current = null
+    const promise = api.getDashboardOverview()
+    // 没人消费（解锁后没进仪表盘就再次锁库）时也要吞掉失败，避免 unhandledRejection；
+    // 真正的错误仍会通过 Dashboard 的 load() 走原有的 error + 重试路径。
+    if (promise && typeof promise.catch === 'function') promise.catch(() => {})
+    state.current = { promise, at: Date.now() }
+    return promise
+  }
+  state.clear = function () {
+    state.current = null
+  }
+  Object.defineProperty(api, DASHBOARD_PREFETCH, { value: state })
+  return state
+})()
+
 export const useAppStore = defineStore('app', {
   state: () => ({
     bootstrapped: false,
@@ -66,14 +100,20 @@ export const useAppStore = defineStore('app', {
       const result = await api.setupMasterPassword(password)
       this.initialized = true
       this.unlocked = true
-      await this.refreshTray()
+      // 托盘里随解锁变化的只有 is_locked，本地同步即可；不再串行等 get_tray_status。
+      this.tray.is_locked = false
+      dashboardPrefetch.prefetch()
       return result
     },
 
     async unlock(password) {
       const result = await api.unlock(password)
       this.unlocked = true
-      await this.refreshTray()
+      // 解锁只改变托盘里的 is_locked，其余字段（MCP 运行状态等）由 vault:mcp_status
+      // 事件维持新鲜、启动时也已拉过一次。这里不再 await get_tray_status——
+      // 免得把一趟 IPC 挡在路由跳转与首屏预取前面。
+      this.tray.is_locked = false
+      dashboardPrefetch.prefetch()
       return result
     },
 
@@ -82,6 +122,8 @@ export const useAppStore = defineStore('app', {
     applyLocked() {
       this.unlocked = false
       this.tray.is_locked = true
+      // 预取快照属于已解锁数据，锁库后必须丢弃，不能再被下一次挂载误用。
+      dashboardPrefetch.clear()
       useVaultStore().clear()
       useMcpStore().clear()
     },
