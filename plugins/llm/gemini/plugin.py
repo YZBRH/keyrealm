@@ -21,8 +21,19 @@ NAME = "Google Gemini"
 DEFAULT_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
 PROTOCOL = "gemini"
 
-# 这些 reason 表示 Key 本身被 Google 识别，只是被 API/来源限制挡住 —— 不是「密钥无效」。
+# Key 已被 Google 吊销/停用（通常是泄漏上报或过期），消息里的特征词。
+_INVALID_KEY_HINTS = (
+    "reported as leaked",
+    "api key expired",
+    "api key not valid",
+)
+
+# 这些 reason 表示 Key 本身被 Google 识别，只是项目未启用 / 权限或来源受限 ——
+# 不是「密钥无效」，统一判 restricted（有效但受限）。
 _RESTRICTED_KEY_REASONS = {
+    "SERVICE_DISABLED",
+    "ACCESS_DENIED",
+    "PERMISSION_DENIED",
     "API_KEY_SERVICE_BLOCKED",
     "API_KEY_HTTP_REFERRER_BLOCKED",
     "API_KEY_IP_ADDRESS_BLOCKED",
@@ -100,6 +111,15 @@ def _google_error(payload) -> tuple[str, str]:
     return str(err.get("status") or ""), reason
 
 
+def _account_info(payload) -> Optional[dict]:
+    """200 响应的附加信息：组织字段 + 可用模型数（``models`` 列表长度）。"""
+    info = _org_info(payload) or {}
+    models = payload.get("models") if isinstance(payload, dict) else None
+    if isinstance(models, list):
+        info["model_count"] = len(models)
+    return info or None
+
+
 def _probe(base_url: str, api_key: str) -> VerifyResult:
     url = base_url.rstrip("/") + "/models"
     with make_client() as client:
@@ -111,23 +131,43 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
         return VerifyResult(
             status="valid",
             message="凭证有效",
-            account_info=_org_info(payload),
+            account_info=_account_info(payload),
         )
-    if status == 429:
-        return VerifyResult(status="valid", message="凭证有效，但触发速率限制 (HTTP 429)")
 
-    # 400/403 不统一判为无效：INVALID_ARGUMENT/API_KEY_INVALID 表示密钥无效，
-    # FAILED_PRECONDITION 或 ``User location is not supported`` 表示出口地区不受支持，凭据状态未知。
+    # 400/403 不统一判为无效：先看是否是 Key 被吊销（invalid），再看是否只是
+    # 项目/权限/来源受限（restricted，Key 本身有效），其余保留 error。
     err_status, reason = _google_error(payload)
     lowered = snippet.lower()
-    if reason == "API_KEY_INVALID" or "api key not valid" in lowered or status == 401:
+    signal = reason or err_status
+    if (reason == "API_KEY_INVALID" or status == 401
+            or any(hint in lowered for hint in _INVALID_KEY_HINTS)):
         return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
-    if reason in _RESTRICTED_KEY_REASONS:
+
+    # 429 说明 Key 已被识别，只是触发限流，无法确认完整权限 → restricted。
+    if status == 429:
         return VerifyResult(
-            status="error",
-            message=f"API Key 有效，但被 API 限制禁止调用 Gemini API（{reason}）；"
+            status="restricted",
+            message="触发限流 (HTTP 429)，未能确认凭证权限，请稍后重试",
+        )
+
+    if status == 403 and signal in _RESTRICTED_KEY_REASONS:
+        if signal == "SERVICE_DISABLED":
+            return VerifyResult(
+                status="restricted",
+                message="Key 有效，但项目未启用 Gemini API（SERVICE_DISABLED）；"
+                        "请在 Google Cloud 控制台启用 Generative Language API",
+            )
+        if signal in ("ACCESS_DENIED", "PERMISSION_DENIED"):
+            return VerifyResult(
+                status="restricted",
+                message=f"Key 有效，但权限被拒绝/项目受限（{signal}）",
+            )
+        return VerifyResult(
+            status="restricted",
+            message=f"API Key 有效，但被 API 限制禁止调用 Gemini API（{signal}）；"
                     "请检查 Key 的 API 限制或项目是否已启用 Generative Language API",
         )
+
     if err_status == "FAILED_PRECONDITION" or "location is not supported" in lowered:
         return VerifyResult(
             status="error",

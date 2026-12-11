@@ -910,6 +910,29 @@ _AUTH_FAILURE_HINTS = (
     "认证", "未授权",
 )
 
+# **HTTP 400 里明确指向「Key 本身无效」的文案**（大小写不敏感）。
+# 400 通常是请求参数问题，但兼容接口/中转站也会用它回鉴权失败——实测两条：
+#   · 某兼容接口 400 `{"error":{"message":"Please pass a valid API key"}}`
+#   · 百度千帆 400/401 `invalid_iam_token`
+# 这类必须判 invalid，否则会被 `_unconfirmed` 归成 error，让用户以为「只是没验证成功」。
+# 只收**鉴权语义明确**的短语；`model` / `parameter` 等请求级文案不在此列。
+_AUTH_FAILURE_MESSAGES = (
+    "invalid api key",
+    "api key not valid",
+    "please pass a valid api key",
+    "invalid_iam_token",
+    "incorrect api key",
+    "invalid_api_key",
+    "api key is invalid",
+    "token expired",
+)
+
+
+def _is_auth_failure_text(text: str) -> bool:
+    """正文是否包含明确的「鉴权失败」文案（大小写不敏感）。"""
+    lowered = (text or "").lower()
+    return any(phrase in lowered for phrase in _AUTH_FAILURE_MESSAGES)
+
 
 def _business_auth_error(payload) -> str:
     """从 HTTP 200 的正文里识别鉴权失败；无鉴权语义返回空串。"""
@@ -977,8 +1000,27 @@ def _interpret_simple(resp: httpx.Response) -> VerifyResult:
         #   百炼   ：403 `AllocationQuota.FreeTierOnly`（免费额度用尽，需认证并充值）
         # 先读响应体，认得出欠费就报「有效 + 账户欠费」，认不出才当无效。
         return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+    if status == 400 and _is_auth_failure_text(snippet):
+        # 兼容接口 / 部分厂商用 400 回鉴权失败（如 "Please pass a valid API key"、
+        # 百度千帆 "invalid_iam_token"）。这些是 Key 本身无效，不是「无法确认」。
+        return VerifyResult(
+            status="invalid",
+            message=f"凭证无效（HTTP 400 鉴权失败）：{snippet}",
+        )
     if status == 429:
-        return VerifyResult(status="valid", message="凭证有效，但触发速率限制 (HTTP 429)")
+        # **429 不能判 valid**：GET /models 的 429 只说明端点限流，鉴权是否通过并未被证明
+        # （中转站常先限流、后鉴权，直接判 valid 会产生假阳性；百度千帆曾出现 429 但外部
+        # 实测 401 invalid_iam_token）。归 restricted：密钥可能有效但受限，需复核。
+        return VerifyResult(
+            status="restricted",
+            message="端点返回限流（HTTP 429），未能完成鉴权确认；密钥可能有效但受限",
+        )
+    if status in (404, 405):
+        message = (f"该端点未提供 /models，无法确认凭证；可填写「探测使用的模型」后"
+                   f"改用对话验证 (HTTP {status})")
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     return _unconfirmed(status, snippet)
 
 
@@ -1020,6 +1062,12 @@ def _interpret_chat(resp: httpx.Response) -> VerifyResult:
     code = _error_code(payload)
     if status == 400 and code in _REQUEST_LEVEL_CODES:
         return VerifyResult(status="valid", message=f"凭证有效，但请求被拒（{code}）：{snippet}")
+    if status == 400 and _is_auth_failure_text(snippet):
+        # 与 `_interpret_simple` 同一套 400 鉴权文案（兼容接口 / 百度千帆等）。
+        return VerifyResult(
+            status="invalid",
+            message=f"凭证无效（HTTP 400 鉴权失败）：{snippet}",
+        )
     if is_subscription_missing(snippet):
         return VerifyResult(status="valid", message="凭证有效，但无可用订阅/套餐")
     if status in (401, 403):
@@ -1084,9 +1132,11 @@ def is_subscription_missing(text: str) -> bool:
 
 
 def _extract_account_info(payload: Any) -> Optional[dict]:
-    """从响应中提取账号信息（organization / org_id）。
+    """从响应中提取账号信息（organization / org_id / model_count）。
 
     LLM 的「附加信息」只展示余额 / 使用率；余额由各厂商 plugin.py 自行查询后合并。
+    models 类探针 HTTP 200 时顺带记下可用模型数量（``data`` / ``models`` 为列表），
+    作为「附加信息」补全，不影响其它字段。
     """
     if not isinstance(payload, dict):
         return None
@@ -1094,4 +1144,9 @@ def _extract_account_info(payload: Any) -> Optional[dict]:
     for key in ("organization", "org_id"):
         if payload.get(key):
             info[key] = payload[key]
+    for key in ("data", "models"):
+        items = payload.get(key)
+        if isinstance(items, list):
+            info["model_count"] = len(items)
+            break
     return info or None

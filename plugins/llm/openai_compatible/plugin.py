@@ -22,6 +22,7 @@ from llm_protocols import (
     fetch_models,
     probe_anthropic_messages,
     probe_anthropic_models,
+    probe_openai_chat,
     probe_openai_models,
     probe_openai_responses,
     resolve_chat_model,
@@ -174,6 +175,42 @@ def _verify_anthropic_fallback(data: dict, base_url: str, api_key: str,
     return last
 
 
+def _verify_openai_fallback(data: dict, base_url: str, api_key: str,
+                            models_result: VerifyResult) -> VerifyResult:
+    """`/models` 404/405 时改用「探测使用的模型」发一次最小对话。
+
+    对话探针能给出鉴权结论（valid/invalid）时直接采用；模型不存在等请求级错误
+    保留原 error，并在 message 里同时说明两个探针的结果。"""
+    model = str(data.get("probe_model") or "").strip()
+    if not model:
+        return VerifyResult(
+            status="error",
+            message=(
+                f"{models_result.message or '模型列表接口不可用'}；该站点未提供可用的 "
+                "/models 接口，请在凭据中填写「探测使用的模型」后用对话探测验证"
+            ),
+            account_info=models_result.account_info,
+        )
+
+    chat_result = probe_openai_chat(base_url, api_key, model, token_param=TOKEN_PARAM)
+    if chat_result.status in ("valid", "invalid", "restricted"):
+        # models 探针已给出的 model_count 等附加信息不能被对话结果覆盖
+        info = dict(chat_result.account_info or {})
+        for key, value in (models_result.account_info or {}).items():
+            info.setdefault(key, value)
+        chat_result.account_info = info or None
+        return chat_result
+
+    return VerifyResult(
+        status="error",
+        message=(
+            f"{models_result.message or '模型列表接口不可用'}；改用模型「{model}」"
+            f"对话探测仍未确认：{chat_result.message or '未能确认凭证状态'}"
+        ),
+        account_info=chat_result.account_info or models_result.account_info,
+    )
+
+
 def _verify(data: dict) -> VerifyResult:
     api_key = (data.get("api_key") or "").strip()
     if not api_key:
@@ -203,6 +240,10 @@ def _verify(data: dict) -> VerifyResult:
             )
     else:
         result = probe_openai_models(base_url, api_key, headers)
+        message = result.message or ""
+        if result.status == "error" and ("HTTP 404" in message or "HTTP 405" in message):
+            # 很多兼容站只实现 /chat/completions、没有 /models；用真实对话补一次鉴权判定。
+            result = _verify_openai_fallback(data, base_url, api_key, result)
 
     # 认证成功：查询余额，负余额标记欠费（Responses 站点通常没有这套 billing 接口）
     if result.status == "valid" and api_style != "openai-responses":

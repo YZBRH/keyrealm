@@ -56,7 +56,7 @@ def test_service_blocked_is_valid_but_restricted():
             "details": [{"reason": "API_KEY_SERVICE_BLOCKED"}],
         }
     })
-    assert result.status == "error"
+    assert result.status == "restricted"
     assert "API Key 有效" in result.message
     assert "API_KEY_SERVICE_BLOCKED" in result.message
 

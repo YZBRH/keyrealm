@@ -144,6 +144,17 @@
   权限不足），但此前只有 valid/invalid/error/unknown 是一等状态——列表显示英文原文、状态
   筛选选不到、仪表盘把它并进「未知」、手动标记也被拒绝。现在前后端都把它当作正式状态：
   显示「受限」、可筛选 / 手动标记、仪表盘单独计数并计入有效时间（仍不计入健康度）。
+- **Gemini 403/429 误判**：`SERVICE_DISABLED`（项目未启用 Gemini API）、`ACCESS_DENIED` /
+  `PERMISSION_DENIED`（权限/来源受限）此前判「错误」，实际 Key 已被识别，现判「受限」；
+  `reported as leaked` / Key 过期等改为「无效」；429 不再直接判有效，改为「受限」并提示
+  未能确认鉴权。
+- **兼容接口 429/400 判定**：`GET /models` 返回 429 时不再判有效（中转站可能先限流后鉴权，
+  曾把百度千帆的 `invalid_iam_token` Key 判成有效），改为「受限」；400 正文含
+  `Please pass a valid API key` / `invalid_iam_token` 等明确鉴权文案时判无效；
+  `/models` 404/405 且填写了「探测使用的模型」时自动改用最小对话探测。
+- **附加信息补可用模型数**：OpenAI / Anthropic / Gemini / 火山方舟 / SiliconFlow 等
+  `GET /models` 成功的凭据，附加信息新增「模型数」；OpenRouter 仍显示余额。SiliconFlow 的
+  `/v1/user/info` 已返回 410 + `20092 deprecated`，余额接口未恢复，插件维持不查余额。
 
 ## [1.6.0] - 2026-12-03
 
