@@ -181,6 +181,17 @@ export const api = {
     ),
   // 按 id 批量取已装饰行（保持顺序、缺失 id 跳过），只用于当前页。
   listCredentialsByIds: (ids) => call('list_credentials_by_ids', ids),
+  // 对话框候选清单：批量验证 / 批量删除 / 去重只需要 id / 名称 / 类型 / 分组 / 状态，
+  // 不再拉全量已装饰行（2 万条会到数 MB）。
+  listCredentialCandidates: (filters = {}) =>
+    call(
+      'list_credential_candidates',
+      filters.group_id ?? null,
+      filters.credential_type ?? null,
+      filters.status ?? null,
+      filters.search ? filters.search.trim() : null,
+      filters.credential_types ?? null,
+    ),
   countCredentials: (filters = {}, ungrouped = false) =>
     call(
       'count_credentials',

@@ -152,6 +152,7 @@ def test_credentials_sort_indexes_present():
         "idx_credentials_created_at",
         "idx_credentials_updated_at",
         "idx_credentials_last_verified",
+        "idx_credentials_last_valid",
         "idx_credentials_status_updated",
     }
     assert required <= indexes, sorted(required - indexes)
@@ -161,6 +162,7 @@ def test_credentials_sort_indexes_present():
         "created_deep": "ORDER BY created_at DESC, id DESC LIMIT 50 OFFSET 10000",
         "updated": "ORDER BY updated_at DESC LIMIT 50",
         "last_verified": "ORDER BY last_verified_at DESC LIMIT 20",
+        "last_valid": "ORDER BY last_valid_at DESC, id DESC LIMIT 50",
         "status_updated": "WHERE status='valid' ORDER BY updated_at DESC LIMIT 50",
     }
     for name, clause in plans.items():

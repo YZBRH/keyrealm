@@ -496,6 +496,25 @@ export function createMockApi() {
       return { items, total: items.length }
     },
 
+    // 对话框候选清单（与真实后端同语义）：当前筛选下只回 id / 名称 / 类型 / 分组 / 状态，
+    // 不含凭据值、掩码与 status_detail。批量验证 / 删除 / 去重对话框只用到这些字段。
+    async list_credential_candidates(groupId = null, credentialType = null, status = null,
+      search = null, credentialTypes = null) {
+      const all = await listAllCredentials(groupId, credentialType, status, search, credentialTypes)
+      const items = all.map((item) => {
+        const row = {
+          id: item.id,
+          name: item.name,
+          credential_type: item.credential_type,
+          group_id: item.group_id,
+          status: item.status,
+        }
+        if (item.group_name != null) row.group_name = item.group_name
+        return row
+      })
+      return { items, total: items.length }
+    },
+
     // 按 id 批量取已装饰行（保持请求顺序、缺失 id 跳过）。
     async list_credentials_by_ids(credentialIds = []) {
       await delay()

@@ -529,10 +529,10 @@ Keyrealm 内置一个 **MCP Server**，Agent 可以直接查询、创建、验�
 | [架构设计](docs/ARCHITECTURE.md) | 模块划分、数据流、线程模型、日志与配置 |
 | [CLI / Web / 数据目录](docs/CLI_WEB.md) | 三种运行形态、命令参考、数据目录优先级、CLI 自更新与 MCP |
 | [前端设计](docs/FRONTEND.md) | 页面结构、交互细节、主题与样式层 |
-| [插件开发指南](docs/PLUGIN_GUIDE.md) | 插件结构、`manifest.json`、`plugin.py` 接口、插件清单 |
+| [插件开发指南](docs/PLUGIN_GUIDE.md) | 插件结构、`manifest.json`、`plugin.py` 接口、连接复用、插件清单 |
 | [签名器校准证据](docs/SIGNER_CALIBRATION.md) | 五家云厂商签名算法的逐字源码依据（含版本 / commit）与重新校准步骤 |
 | [MCP 接口规范](docs/MCP_API.md) | 连接方式、鉴权、全部工具与参数 |
-| [数据库设计](docs/DATABASE.md) | 表结构、ER 图、迁移策略 |
+| [数据库设计](docs/DATABASE.md) | 表结构、排序索引与查询计划、ER 图、迁移策略 |
 | [程序内更新](docs/UPDATE.md) | 两种更新档、应用内 / 命令行更新、备份与回滚、数据库逐级迁移 |
 | [更新日志](CHANGELOG.md) | 各版本变更 |
 

@@ -581,6 +581,31 @@ def list_credential_sort_keys(
     return {"items": items, "total": total}
 
 
+def list_credential_candidates(
+    group_id: Optional[int] = None,
+    credential_type: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    credential_types: Optional[list] = None,
+) -> dict:
+    """对话框候选清单：当前筛选下每条的 id / 名称 / 类型 / 分组 / 状态。
+
+    批量验证、批量删除、去重这三个对话框过去调用 ``list_credentials`` 拉**全量已
+    装饰行**（2 万条约 8.5MB、单次请求近 1 秒），再在浏览器里渲染 2 万个复选框；
+    实际只用到名称与类型。这里只下发展示所需的最小字段，配合前端分页渲染，
+    把打开对话框的成本从「秒级长任务」压回可交互范围。
+    """
+    items = db.list_credential_candidates(
+        group_id=group_id, credential_type=credential_type, status=status,
+        search=search, credential_types=credential_types or None,
+    )
+    total = db.count_credentials(
+        group_id=group_id, credential_type=credential_type, status=status,
+        search=search, credential_types=credential_types or None,
+    )
+    return {"items": items, "total": total}
+
+
 def list_credentials_by_ids(credential_ids: list) -> list:
     """按 id 批量取已装饰行（保持请求顺序、缺失 id 跳过）。
 

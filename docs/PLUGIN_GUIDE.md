@@ -655,6 +655,22 @@ class TunneledSMTP_SSL(smtplib.SMTP_SSL):  # SMTPS
 
 ---
 
+## 2.7 连接复用（`make_client()` 返回共享客户端的租约）
+
+`make_client()` 借出的是**进程内共享客户端的一个租约**，不是一次性客户端。对插件透明：
+照旧 `with make_client() as client:` 使用即可，但要注意下面几点。
+
+- **退出 `with` 不关闭底层客户端**，只归还租约。配置相同（代理 / TLS 版本 / verify /
+  重定向 / 超时全部一致）的请求复用同一条连接池与 TCP+TLS 连接，批量验证不再反复握手。
+  池最多保留 32 个客户端、空闲 5 分钟回收，进程退出时统一关闭。
+- **不要依赖 `client.close()` 关闭底层连接**：它同样只释放本次租约，底层客户端归池管理。
+- **不要修改共享状态**（`client.headers` / `client.cookies` / `client.auth` 等）：它们对同配置
+  的后续请求可见。认证头、Cookie、超时等一律走**请求级参数**，例如
+  `client.get(url, headers={...}, cookies={...})`、`client.post(url, json=..., timeout=...)`。
+- 需要「每次全新客户端、退出即关」时设环境变量 `VAULT_HTTP_POOL=0`（排障或对照基线用）。
+
+---
+
 ## 3. plugin.py 接口
 
 必须暴露 `verify(data)`；可选 `validate(data)` 与 `get_display_summary(data)`。
@@ -869,7 +885,7 @@ def capabilities(data: dict) -> dict:
 |---|---|
 | `VerifyResult` / `guarded()` | 结果类型（`status`/`message`/`account_info`）；`guarded` 兜底未预期异常 → error 结果 |
 | `log()` / `log_debug()` | 写应用统一日志（不要用 `print`，打包成 GUI 后 stdio 已关闭，告警会静默丢失） |
-| `proxy()` / `make_client()` | 本次生效的代理；建 httpx 客户端（自动带上代理与超时） |
+| `proxy()` / `make_client()` | 本次生效的代理；借共享 httpx 客户端租约（自动带上代理与超时，连接复用见 §2.7） |
 | `TIMEOUT` / `timeout()` | 超时的默认值与实际生效值（读 `VAULT_TIMEOUT`，见 §2.3） |
 | `safe_json()` / `body_snippet()` | 响应体解析为 dict；正文压成一行并截断，用于把上游报错带进提示 |
 | `first_list(payload, *keys) -> list` | 从各家五花八门的 JSON 信封里捞第一个列表（`items`/`list`/`data`/`ZoneList`…）。**拿不准就显式传 keys** |

@@ -93,8 +93,11 @@ def init_db():
         CREATE INDEX IF NOT EXISTS idx_credentials_created_at    ON credentials(created_at);
         CREATE INDEX IF NOT EXISTS idx_credentials_updated_at    ON credentials(updated_at);
         CREATE INDEX IF NOT EXISTS idx_credentials_last_verified ON credentials(last_verified_at);
-        -- 状态筛选 + 按更新时间排序（凭据列表默认排序）走复合索引，避免先按状态
-        -- 取全集再排序；2 万行实测 ~5.8ms → ~0.09ms，收益明确。
+        -- 「最后有效」也是凭据列表的排序项（api._PAGE_SORT_SQL），漏建会让该排序
+        -- 退回全表扫描 + 临时 B 树（2 万行实测 ~9.9ms vs 走索引 ~0.1ms）。
+        CREATE INDEX IF NOT EXISTS idx_credentials_last_valid    ON credentials(last_valid_at);
+        -- 状态筛选 + 按更新时间排序（list_credentials / 候选清单的 updated_at 排序）走
+        -- 复合索引，避免先按状态取全集再排序；2 万行实测 ~5.8ms → ~0.09ms。
         CREATE INDEX IF NOT EXISTS idx_credentials_status_updated
             ON credentials(status, updated_at);
 
@@ -532,6 +535,43 @@ def list_credential_sort_keys(
         if isinstance(detail, dict) and detail.get("manual"):
             d["status_manual"] = True
         # 未分组时省略 group_name（前端按空串比较），进一步压缩轻量列。
+        if d.get("group_name") is None:
+            d.pop("group_name", None)
+        results.append(d)
+    return results
+
+
+def list_credential_candidates(
+    group_id: Optional[int] = None,
+    credential_type: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    credential_types: Optional[list] = None,
+) -> list[dict]:
+    """候选清单：批量验证 / 删除 / 去重对话框展示所需的最小字段。
+
+    对话框只需要勾选与回显（id / 名称 / 类型 / 分组 / 状态），既不需要凭据值、
+    掩码，也不需要 ``status_detail``（去重的「手动标记」判断只用于表格状态列）。
+    这里直接把列裁到最小，避免 ``list_credentials`` 在 2 万条时把 ~8.5MB 的
+    已装饰行塞给浏览器；比 ``list_credential_sort_keys`` 再省掉每行的
+    ``status_detail`` 解析与 ``status_manual`` 下发。
+    """
+    where, params = _credential_where(group_id, credential_type, status, search,
+                                      credential_types)
+    sql = f"""
+        SELECT c.id, c.name, c.credential_type, c.group_id, c.status,
+               g.name as group_name
+        FROM credentials c
+        LEFT JOIN groups g ON g.id = c.group_id
+        WHERE {where}
+        ORDER BY c.updated_at DESC, c.id DESC
+    """
+    with _lock:
+        rows = get_conn().execute(sql, params).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        # 未分组时省略 group_name（前端按空串展示），与轻量排序行一致。
         if d.get("group_name") is None:
             d.pop("group_name", None)
         results.append(d)

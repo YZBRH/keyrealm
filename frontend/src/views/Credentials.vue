@@ -18,7 +18,6 @@ const CredentialForm = defineAsyncComponent(() => import('@/components/Credentia
 const ScopeDefaultsDialog = defineAsyncComponent(() => import('@/components/ScopeDefaultsDialog.vue'))
 const SshConsole = defineAsyncComponent(() => import('@/components/SshConsole.vue'))
 const SshFiles = defineAsyncComponent(() => import('@/components/SshFiles.vue'))
-const BatchVerifyDialog = defineAsyncComponent(() => import('@/components/BatchVerifyDialog.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -50,8 +49,19 @@ const createDefaultType = computed(() => {
   return ''
 })
 
-// ── 批量验证：对话框与仪表盘共用 components/BatchVerifyDialog.vue ──
+// ── 批量验证 / 批量删除 / 去重：共用同一份「候选清单」──
+// 候选行只含 id / 名称 / 类型 / 分组 / 状态（见 vaultStore.fetchCredentialCandidates），
+// 并且三个对话框都按固定页大小分页渲染：2 万条时一次建 2 万个复选框会让主线程
+// 停 6~10 秒，分页后首屏只渲染 DIALOG_PICK_PAGE_SIZE 行，勾选状态仍按 id 跨页保留。
+const DIALOG_PICK_PAGE_SIZE = 100
+
 const batchPickVisible = ref(false)
+const batchPickIds = ref([])
+const batchPickPage = ref(1)
+const batchConcurrency = ref(8)
+const batchTimeout = ref(20)
+const batchLimits = ref({ concurrency_range: [1, 32], timeout_range: [5, 300] })
+const batchStarting = ref(false)
 
 // 批量验证的运行状态。两个来源要分开看：
 //   · 手动批量（用户在「批量验证」对话框里点的）→ **整页只读**：新增、编辑、删除、行内动作
@@ -81,7 +91,7 @@ const dialogRowsLoading = ref(false)
 async function ensureDialogRows() {
   dialogRowsLoading.value = true
   try {
-    dialogRows.value = await vaultStore.fetchAllCredentials()
+    dialogRows.value = await vaultStore.fetchCredentialCandidates()
   } catch (err) {
     ElMessage.error(err.message || '加载凭据列表失败')
     dialogRows.value = []
@@ -91,20 +101,117 @@ async function ensureDialogRows() {
   return dialogRows.value
 }
 
+/** 分页切片（对话框候选行渲染用，页大小固定）。 */
+function pageSlice(rows, page) {
+  const start = (Math.max(1, page) - 1) * DIALOG_PICK_PAGE_SIZE
+  return (rows || []).slice(start, start + DIALOG_PICK_PAGE_SIZE)
+}
+
+/** 总页数（至少 1，空列表也显示第 1 页）。 */
+function pageCount(rows) {
+  return Math.max(1, Math.ceil((rows || []).length / DIALOG_PICK_PAGE_SIZE))
+}
+
+/** 勾选 / 取消一条（候选清单可能有 2 万条，逐条改数组而不是整体替换）。 */
+function setPickChecked(targetRef, id, checked) {
+  const current = targetRef.value
+  const has = current.includes(id)
+  if (checked && !has) targetRef.value = [...current, id]
+  else if (!checked && has) targetRef.value = current.filter((item) => item !== id)
+}
+
+// 模板里 ref 会被自动解包，不能在模板直接传 ref 对象，故各对话框各留一个包装。
+function toggleBatchPick(id, checked) {
+  setPickChecked(batchPickIds, id, checked)
+}
+
+function toggleDeletePick(id, checked) {
+  setPickChecked(deletePickIds, id, checked)
+}
+
+function toggleDedupePick(id, checked) {
+  setPickChecked(dedupeScopeIds, id, checked)
+}
+
+/** manifest 里 batch_verify=false 的类型只能手动单条验证；插件被禁用的也排除。 */
+function canBatchVerify(type) {
+  const plugin = pluginFor(type)
+  return isPluginEnabled(type) && (!plugin || plugin.batch_verify !== false)
+}
+
+// ── 批量验证对话框（凭据页版本）──
+// 与共用组件 components/BatchVerifyDialog.vue 保持同样的选择 / 参数语义，只是候选
+// 清单分页渲染：仪表盘仍用共用组件，凭据页在 2 万条时不必一次建 2 万个复选框。
+const batchPickable = computed(
+  () => dialogRows.value.filter((row) => canBatchVerify(row.credential_type)),
+)
+const batchPickRows = computed(() => pageSlice(dialogRows.value, batchPickPage.value))
+const batchPickPages = computed(() => pageCount(dialogRows.value))
+const batchAllChecked = computed(
+  () => batchPickable.value.length > 0
+    && batchPickIds.value.length === batchPickable.value.length,
+)
+const batchIndeterminate = computed(
+  () => batchPickIds.value.length > 0
+    && batchPickIds.value.length < batchPickable.value.length,
+)
+// 用 Set 判定每一行是否勾选：ElCheckboxGroup 的 isChecked 会对**整个 modelValue**
+// 做 map(toRaw)+includes，2 万个 id × 100 行就是数亿次操作（实测单次 4.7 秒长任务）。
+const batchPickSet = computed(() => new Set(batchPickIds.value))
+
+function batchSelectAll(checked) {
+  batchPickIds.value = checked ? batchPickable.value.map((row) => row.id) : []
+}
+
+function loadBatchOptions() {
+  vaultStore.fetchBatchOptions()
+    .then((opt) => {
+      if (!opt || opt.ok === false) return
+      batchConcurrency.value = Number(opt.concurrency) || batchConcurrency.value
+      batchTimeout.value = Number(opt.timeout) || batchTimeout.value
+      if (opt.concurrency_range) batchLimits.value.concurrency_range = opt.concurrency_range
+      if (opt.timeout_range) batchLimits.value.timeout_range = opt.timeout_range
+    })
+    .catch(() => {})
+}
+
 async function openBatchPick() {
   // 批量验证进行中不允许再开一轮（按钮也已置灰，这里防的是快捷键/程序化入口）
   if (batchRunning.value) return
   await ensureDialogRows()
+  batchPickPage.value = 1
+  batchPickIds.value = batchPickable.value.map((row) => row.id)
+  loadBatchOptions()
   batchPickVisible.value = true
+}
+
+async function startBatchPick() {
+  const ids = [...batchPickIds.value]
+  if (!ids.length) return
+  batchPickVisible.value = false
+  batchStarting.value = true
+  try {
+    await vaultStore.batchVerify('all', null, null, ids, batchConcurrency.value,
+      batchTimeout.value)
+  } catch (err) {
+    ElMessage.error(err.message || '批量验证启动失败')
+  } finally {
+    batchStarting.value = false
+  }
 }
 
 // ── 批量删除：与「批量验证」同一套勾选对话框，但默认**全不选**。
 // 破坏性操作不该替用户预勾选——省下的一次点击，代价可能是误删一整批。
 const deletePickVisible = ref(false)
 const deletePickIds = ref([])
+const deletePickPage = ref(1)
 const deleteStarting = ref(false)
 
-// 勾选范围是 dialogRows（当前树 / 筛选过滤后的整批，与批量验证同源，天然跨分页）
+// 勾选范围是 dialogRows（当前树 / 筛选过滤后的整批，与批量验证同源，天然跨分页）；
+// 渲染只取当前页切片，勾选状态按 id 跨页保留。
+const deletePickRows = computed(() => pageSlice(dialogRows.value, deletePickPage.value))
+const deletePickPages = computed(() => pageCount(dialogRows.value))
+const deletePickSet = computed(() => new Set(deletePickIds.value))
 const deleteAllChecked = computed(
   () =>
     dialogRows.value.length > 0 &&
@@ -121,6 +228,7 @@ async function openBatchDelete() {
   if (batchRunning.value) return
   await ensureDialogRows()
   deletePickIds.value = []
+  deletePickPage.value = 1
   deletePickVisible.value = true
 }
 
@@ -166,12 +274,22 @@ async function startBatchDelete() {
 // ── 去重：先选扫描范围（默认全选），检测后逐组选择保留项 ──
 const dedupeVisible = ref(false)
 const dedupeScopeIds = ref([])
+const dedupePickPage = ref(1)
 const dedupeScanning = ref(false)
 const dedupeScanned = ref(false)
 const dedupeGroups = ref([])
 const dedupeResolving = ref(false)
 const dedupeKeep = ref({})          // 组下标 → 保留的凭据 id
 const dedupeMergeNotes = ref({})    // 组下标 → 是否合并描述/备注
+// 单个重复组可能包含很多条目（极端情况下整库都是同一把密钥）。每组先渲染前
+// DEDUPE_ITEMS_PREVIEW 条，其余按需展开，避免一次建上万个单选项。
+const DEDUPE_ITEMS_PREVIEW = 100
+const dedupeExpanded = ref({})
+
+// 扫描范围候选行同样分页渲染（勾选状态按 id 跨页保留）。
+const dedupePickRows = computed(() => pageSlice(dialogRows.value, dedupePickPage.value))
+const dedupePickPages = computed(() => pageCount(dialogRows.value))
+const dedupePickSet = computed(() => new Set(dedupeScopeIds.value))
 
 const dedupeAllChecked = computed(
   () =>
@@ -187,15 +305,27 @@ const dedupeDuplicateCount = computed(
   () => dedupeGroups.value.reduce((n, g) => n + g.items.length, 0),
 )
 
+/** 某组当前要渲染的条目：默认只渲染前 100 条，展开后才是全部。 */
+function dedupeShownItems(group, index) {
+  const items = (group && group.items) || []
+  return dedupeExpanded.value[index] ? items : items.slice(0, DEDUPE_ITEMS_PREVIEW)
+}
+
+function toggleDedupeExpand(index) {
+  dedupeExpanded.value = { ...dedupeExpanded.value, [index]: !dedupeExpanded.value[index] }
+}
+
 async function openDedupe() {
   if (batchRunning.value) return
   await ensureDialogRows()
   // 默认全选当前列表（受目录树 / 筛选影响），与批量验证、批量删除同源
   dedupeScopeIds.value = dialogRows.value.map((c) => c.id)
+  dedupePickPage.value = 1
   dedupeGroups.value = []
   dedupeScanned.value = false
   dedupeKeep.value = {}
   dedupeMergeNotes.value = {}
+  dedupeExpanded.value = {}
   dedupeVisible.value = true
 }
 
@@ -222,6 +352,7 @@ async function scanDuplicates() {
     })
     dedupeKeep.value = keep
     dedupeMergeNotes.value = merge
+    dedupeExpanded.value = {}
     if (!dedupeGroups.value.length) {
       ElMessage.success('未发现重复凭据')
     } else {
@@ -2282,10 +2413,8 @@ let firstActivation = true
 // 也不触发动态 import，模块与依赖的成本推迟到用户真正点开。挂载后常驻（保留关闭动画）。
 const formMounted = ref(false)
 const scopeMounted = ref(false)
-const batchPickMounted = ref(false)
 watch(formVisible, (v) => { if (v) formMounted.value = true })
 watch(() => scopeDialog.value.visible, (v) => { if (v) scopeMounted.value = true })
-watch(batchPickVisible, (v) => { if (v) batchPickMounted.value = true })
 
 // keep-alive：再次进入本页时按当前模式刷新一次（锁定/解锁或别处改动后 store 可能已清空），
 // 并重新测量列宽；离开时停止测量。
@@ -2662,7 +2791,95 @@ onMounted(async () => {
       </el-card>
     </div>
 
-    <BatchVerifyDialog v-if="batchPickMounted" v-model="batchPickVisible" :candidates="dialogRows" />
+    <!-- 批量验证（凭据页）：候选行与批量删除 / 去重同源，按页渲染。仪表盘仍用共用组件。 -->
+    <el-dialog
+      v-model="batchPickVisible"
+      title="批量验证"
+      width="560px"
+      :close-on-click-modal="false"
+    >
+      <div class="pick-toolbar">
+        <el-checkbox
+          :model-value="batchAllChecked"
+          :indeterminate="batchIndeterminate"
+          :disabled="batchRunning"
+          @change="batchSelectAll"
+        >全选</el-checkbox>
+        <span class="pick-count text-muted">
+          已选 {{ batchPickIds.length }} / {{ batchPickable.length }}
+        </span>
+      </div>
+      <div class="pick-options">
+        <span class="pick-opt">
+          <span class="text-muted">并发线程数</span>
+          <el-input-number
+            v-model="batchConcurrency"
+            :min="batchLimits.concurrency_range[0]"
+            :max="batchLimits.concurrency_range[1]"
+            :step="1"
+            step-strictly
+            size="small"
+            controls-position="right"
+          />
+        </span>
+        <span class="pick-opt">
+          <span class="text-muted">超时（秒）</span>
+          <el-input-number
+            v-model="batchTimeout"
+            :min="batchLimits.timeout_range[0]"
+            :max="batchLimits.timeout_range[1]"
+            :step="1"
+            step-strictly
+            size="small"
+            controls-position="right"
+          />
+        </span>
+        <span class="text-muted pick-opt-hint">并发越高越快，但可能触发目标限流</span>
+      </div>
+      <div class="pick-list">
+        <div>
+          <div
+            v-for="row in batchPickRows"
+            :key="row.id"
+            class="pick-row"
+            :class="{ 'is-disabled': !canBatchVerify(row.credential_type) }"
+          >
+            <el-checkbox
+              :model-value="batchPickSet.has(row.id)"
+              :disabled="batchRunning || !canBatchVerify(row.credential_type)"
+              @change="(checked) => toggleBatchPick(row.id, checked)"
+            >
+              <span class="pick-name">{{ row.name }}</span>
+              <span class="pick-type text-muted">{{ typeLabel(row.credential_type) }}</span>
+            </el-checkbox>
+            <el-tag v-if="!canBatchVerify(row.credential_type)" size="small" type="info">
+              {{ isPluginEnabled(row.credential_type) ? '需手动验证' : '插件已禁用' }}
+            </el-tag>
+          </div>
+        </div>
+        <el-empty
+          v-if="!dialogRows.length"
+          description="暂无可验证的凭据"
+          :image-size="60"
+        />
+        <div v-if="dialogRows.length > DIALOG_PICK_PAGE_SIZE" class="pick-pager">
+          <el-button size="small" :disabled="batchPickPage <= 1" @click="batchPickPage--">上一页</el-button>
+          <span class="text-muted">第 {{ batchPickPage }} / {{ batchPickPages }} 页</span>
+          <el-button size="small" :disabled="batchPickPage >= batchPickPages" @click="batchPickPage++">下一页</el-button>
+        </div>
+      </div>
+      <template #footer>
+        <el-button @click="batchPickVisible = false">取消</el-button>
+        <el-button
+          type="primary"
+          :disabled="!batchPickIds.length || batchRunning"
+          :loading="batchStarting"
+          @click="startBatchPick"
+        >
+          验证 {{ batchPickIds.length }} 条
+        </el-button>
+      </template>
+    </el-dialog>
 
     <el-dialog
       v-model="deletePickVisible"
@@ -2689,21 +2906,30 @@ onMounted(async () => {
         title="删除后不可撤销，请确认后再操作"
       />
       <div class="pick-list">
-        <el-checkbox-group v-model="deletePickIds">
+        <div>
           <!-- 与批量验证不同：这里**不置灰任何行**。删除是纯本地数据操作，
                插件禁用与否都不影响能否删掉这条凭据。 -->
-          <div v-for="row in dialogRows" :key="row.id" class="pick-row">
-            <el-checkbox :value="row.id" :disabled="deleteStarting">
+          <div v-for="row in deletePickRows" :key="row.id" class="pick-row">
+            <el-checkbox
+              :model-value="deletePickSet.has(row.id)"
+              :disabled="deleteStarting"
+              @change="(checked) => toggleDeletePick(row.id, checked)"
+            >
               <span class="pick-name">{{ row.name }}</span>
               <span class="pick-type text-muted">{{ typeLabel(row.credential_type) }}</span>
             </el-checkbox>
           </div>
-        </el-checkbox-group>
+        </div>
         <el-empty
           v-if="!dialogRows.length"
           description="暂无可删除的凭据"
           :image-size="60"
         />
+        <div v-if="dialogRows.length > DIALOG_PICK_PAGE_SIZE" class="pick-pager">
+          <el-button size="small" :disabled="deletePickPage <= 1" @click="deletePickPage--">上一页</el-button>
+          <span class="text-muted">第 {{ deletePickPage }} / {{ deletePickPages }} 页</span>
+          <el-button size="small" :disabled="deletePickPage >= deletePickPages" @click="deletePickPage++">下一页</el-button>
+        </div>
       </div>
       <template #footer>
         <el-button @click="deletePickVisible = false">取消</el-button>
@@ -2745,19 +2971,28 @@ onMounted(async () => {
       </div>
 
       <div v-if="!dedupeScanned" class="pick-list">
-        <el-checkbox-group v-model="dedupeScopeIds">
-          <div v-for="row in dialogRows" :key="row.id" class="pick-row">
-            <el-checkbox :value="row.id" :disabled="dedupeScanning">
+        <div>
+          <div v-for="row in dedupePickRows" :key="row.id" class="pick-row">
+            <el-checkbox
+              :model-value="dedupePickSet.has(row.id)"
+              :disabled="dedupeScanning"
+              @change="(checked) => toggleDedupePick(row.id, checked)"
+            >
               <span class="pick-name">{{ row.name }}</span>
               <span class="pick-type text-muted">{{ typeLabel(row.credential_type) }}</span>
             </el-checkbox>
           </div>
-        </el-checkbox-group>
+        </div>
         <el-empty
           v-if="!dialogRows.length"
           description="暂无可去重的凭据"
           :image-size="60"
         />
+        <div v-if="dialogRows.length > DIALOG_PICK_PAGE_SIZE" class="pick-pager">
+          <el-button size="small" :disabled="dedupePickPage <= 1" @click="dedupePickPage--">上一页</el-button>
+          <span class="text-muted">第 {{ dedupePickPage }} / {{ dedupePickPages }} 页</span>
+          <el-button size="small" :disabled="dedupePickPage >= dedupePickPages" @click="dedupePickPage++">下一页</el-button>
+        </div>
       </div>
 
       <div v-else class="dedupe-results">
@@ -2787,7 +3022,7 @@ onMounted(async () => {
             class="dedupe-items"
             :disabled="dedupeResolving"
           >
-            <el-radio v-for="item in group.items" :key="item.id" :value="item.id" class="dedupe-item">
+            <el-radio v-for="item in dedupeShownItems(group, gi)" :key="item.id" :value="item.id" class="dedupe-item">
               <span class="dedupe-name">{{ item.name }}</span>
               <span class="dedupe-meta text-muted">
                 {{ item.group_name || '未分组' }} · {{ item.notes || '无备注' }} ·
@@ -2795,6 +3030,15 @@ onMounted(async () => {
               </span>
             </el-radio>
           </el-radio-group>
+          <el-button
+            v-if="group.items.length > DEDUPE_ITEMS_PREVIEW"
+            link
+            type="primary"
+            size="small"
+            @click="toggleDedupeExpand(gi)"
+          >
+            {{ dedupeExpanded[gi] ? '收起' : `显示全部 ${group.items.length} 条` }}
+          </el-button>
           <el-checkbox
             v-model="dedupeMergeNotes[gi]"
             :disabled="dedupeResolving"
@@ -3484,6 +3728,19 @@ onMounted(async () => {
   padding: 4px 10px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px;
+}
+
+/* 候选清单分页条：2 万条时只渲染当前页，翻页条吸附在滚动区域底部 */
+.pick-pager {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px 0 4px;
+  background: var(--el-bg-color);
+  border-top: 1px solid var(--el-border-color-lighter);
 }
 
 .pick-row {

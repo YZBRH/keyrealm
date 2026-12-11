@@ -289,10 +289,12 @@ export const useVaultStore = defineStore('vault', {
       return this.fetchCredentials()
     },
 
-    /** 拉取当前筛选下的**全量**列表但不覆盖表格数据（批量/删除/去重对话框用）。 */
-    async fetchAllCredentials() {
-      const items = await api.listCredentials(this.filters)
-      return Array.isArray(items) ? items : []
+    /** 当前筛选下的**候选清单**（批量验证 / 删除 / 去重对话框用），不覆盖表格数据。
+     *  只取 id / 名称 / 类型 / 分组 / 状态这些展示与勾选所需的最小字段：完整已装饰行在
+     *  2 万条时约 8.5MB，而对话框既不展示凭据值也不需要掩码。 */
+    async fetchCredentialCandidates() {
+      const res = await api.listCredentialCandidates(this.filters)
+      return Array.isArray(res && res.items) ? res.items : []
     },
 
     async createCredential(payload) {

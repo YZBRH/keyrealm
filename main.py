@@ -228,6 +228,11 @@ class VaultApi:
         return api.list_credential_sort_keys(group_id, credential_type, status, search,
                                              credential_types)
 
+    def list_credential_candidates(self, group_id=None, credential_type=None, status=None,
+                                   search=None, credential_types=None):
+        return api.list_credential_candidates(group_id, credential_type, status, search,
+                                              credential_types)
+
     def list_credentials_by_ids(self, credential_ids):
         return api.list_credentials_by_ids(credential_ids)
 
