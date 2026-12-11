@@ -5,32 +5,43 @@
 2. 常量自洽（``OPTIONS`` 与 ``ALLOWED_MINUTES`` 必须一一对应，否则界面会给出后端拒绝的档位）；
 3. 设置项 ``auto_lock_minutes`` 的读写往返与非法值拒绝。
 
-注意：``tests/`` 直接跑**真实数据库**（无隔离，见 test_schedules.py 的风格），所以凡是
-改动设置的地方都**先存原值、结束还原**。
+隔离方式与 test_dashboard.py 一致：数据库 / 任务文件 / 日志全部落在
+``tempfile.mkdtemp`` 的沙箱目录，结束清理，绝不触碰真实 data/。
 
 运行：.venv/bin/python tests/test_idle_lock.py
 """
 import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend import api
-from backend import database as db
-from backend import idle_lock
+SANDBOX = Path(tempfile.mkdtemp(prefix="keyrealm-idle-"))
 
-_ORIGINAL_SETTING = None
+from backend import database as db  # noqa: E402
+
+db.DATA_DIR = SANDBOX
+db.DB_PATH = SANDBOX / "credentials.db"
+
+from backend import api, idle_lock, logger, tasks  # noqa: E402
+
+# 模块级路径默认指向真实 data/，测试里一并改到沙箱
+tasks._STORE = SANDBOX / "tasks.json"
+tasks._tasks = {}
+tasks._cancel_events = {}
+tasks._loaded = True
+logger.LOG_DIR = SANDBOX / "logs"
+logger.LOG_FILE = logger.LOG_DIR / "keyrealm.log"
 
 
 def setup_module():
-    global _ORIGINAL_SETTING
     db.init_db()
-    _ORIGINAL_SETTING = db.get_setting(idle_lock.SETTING_KEY, "")
 
 
 def teardown_module():
-    # 还原用户原本的设置，避免测试污染真库
-    db.set_setting(idle_lock.SETTING_KEY, _ORIGINAL_SETTING)
+    shutil.rmtree(SANDBOX, ignore_errors=True)
 
 
 # ── 1. 纯判定逻辑 ────────────────────────────────────────

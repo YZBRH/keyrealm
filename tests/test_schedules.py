@@ -5,13 +5,29 @@
 运行：python tests/test_schedules.py
 """
 import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend import database as db
-from backend import api
-from backend import scheduler
+SANDBOX = Path(tempfile.mkdtemp(prefix="keyrealm-schedules-"))
+
+from backend import database as db  # noqa: E402
+
+db.DATA_DIR = SANDBOX
+db.DB_PATH = SANDBOX / "credentials.db"
+
+from backend import api, logger, scheduler, tasks  # noqa: E402
+
+# 模块级路径默认指向真实 data/，测试里一并改到沙箱
+tasks._STORE = SANDBOX / "tasks.json"
+tasks._tasks = {}
+tasks._cancel_events = {}
+tasks._loaded = True
+logger.LOG_DIR = SANDBOX / "logs"
+logger.LOG_FILE = logger.LOG_DIR / "keyrealm.log"
 
 
 def setup_module():
@@ -19,8 +35,7 @@ def setup_module():
 
 
 def teardown_module():
-    for s in db.list_schedules():
-        db.delete_schedule(s["id"])
+    shutil.rmtree(SANDBOX, ignore_errors=True)
 
 
 # ── Bug 1: update_schedule 位置参数契约 ──────────────────

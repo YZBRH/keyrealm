@@ -5,12 +5,29 @@
 运行：python tests/test_credential_update.py
 """
 import os
+import shutil
 import sys
+import tempfile
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from backend import database as db
-from backend import api, crypto, plugin_manager
+SANDBOX = Path(tempfile.mkdtemp(prefix="keyrealm-cred-update-"))
+
+from backend import database as db  # noqa: E402
+
+db.DATA_DIR = SANDBOX
+db.DB_PATH = SANDBOX / "credentials.db"
+
+from backend import api, crypto, logger, plugin_manager, tasks  # noqa: E402
+
+# 模块级路径默认指向真实 data/，测试里一并改到沙箱
+tasks._STORE = SANDBOX / "tasks.json"
+tasks._tasks = {}
+tasks._cancel_events = {}
+tasks._loaded = True
+logger.LOG_DIR = SANDBOX / "logs"
+logger.LOG_FILE = logger.LOG_DIR / "keyrealm.log"
 
 
 def setup_module():
@@ -22,9 +39,8 @@ def setup_module():
 
 
 def teardown_module():
-    for c in db.list_credentials():
-        db.delete_credential(c["id"])
     api._set_key(None)
+    shutil.rmtree(SANDBOX, ignore_errors=True)
 
 
 def _create_cred():
