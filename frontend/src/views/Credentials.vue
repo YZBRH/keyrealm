@@ -154,6 +154,8 @@ async function startBatchDelete() {
     ElMessage.success(`已删除 ${deleted} 条凭据`)
     deletePickVisible.value = false
     deletePickIds.value = []
+    // 批量删除后当前页与计数都可能变化，重取排序键与当前页
+    await loadRows().catch(() => {})
   } catch (err) {
     ElMessage.error(err.message || '批量删除失败')
   } finally {
@@ -1179,8 +1181,12 @@ function canOpenActions(row) {
 // 若把 plugin_disabled 写进 credentials.status，重新启用插件后这些凭据就永远停在「插件禁用」
 // ——成了洗不掉的脏数据。所以这里按插件启用状态实时算：重新启用，状态自动回到原值。
 function effectiveStatus(row) {
+  // 轻量排序行只带 status_manual（完整行才有 status_detail.manual），两种形态都认。
+  const manual = row.status_detail
+    ? row.status_detail.manual
+    : row.status_manual
   // 手动标记是用户主动结论，不是插件给的过期验证结果；插件禁用时也照常展示
-  if (row.status_detail && row.status_detail.manual) return row.status
+  if (manual) return row.status
   return isPluginEnabled(row.credential_type) ? row.status : 'plugin_disabled'
 }
 
@@ -1846,13 +1852,14 @@ watch(sortField, (value) => localStorage.setItem(SORT_FIELD_KEY, value))
 watch(sortDir, (value) => localStorage.setItem(SORT_DIR_KEY, value))
 
 // 服务端分页只覆盖**时间类**排序：后端返回的页就是全局有序的。
-// 名称 / 分组 / 状态依赖中文 Collator 与「插件禁用」派生状态，仍切回全量加载 + 本地排序，
-// 保证排序语义与大凭据库之外的行为完全一致。
+// 名称 / 分组 / 状态依赖中文 Collator 与「插件禁用」派生状态，排序仍在前端做，
+// 但只需拉一份**轻量排序行**（id + 排序键，无凭据值/掩码），排好序后按当前页
+// 截取 id 再批量取已装饰行，避免把全量完整行拉回浏览器。
 const PAGED_SORT_FIELDS = new Set(['created_at', 'last_verified', 'last_valid'])
 const serverPaged = computed(() => PAGED_SORT_FIELDS.has(sortField.value))
 const totalCount = computed(() => (serverPaged.value
   ? (vaultStore.credentialTotal || 0)
-  : (vaultStore.credentials || []).length))
+  : (vaultStore.credentialSortRows || []).length))
 
 // 状态排序权重：需要处理的排前面（配合「升序」= 异常优先）
 // plugin_disabled 排最后：它的凭据是「暂时动不了」，不是「有问题等你处理」，
@@ -1884,7 +1891,8 @@ const SORT_COMPARATORS = {
 const sortedCredentials = computed(() => {
   // 服务端分页模式下后端已按时间排序并切好页，直接展示。
   if (serverPaged.value) return vaultStore.credentials || []
-  const rows = [...(vaultStore.credentials || [])]
+  // 名称 / 分组 / 状态：对轻量排序行排序，表格数据另按当前页 id 取。
+  const rows = [...(vaultStore.credentialSortRows || [])]
   const compare = SORT_COMPARATORS[sortField.value] || SORT_COMPARATORS.created_at
   const sign = sortDir.value === 'asc' ? 1 : -1
   return rows.sort((a, b) => sign * compare(a, b))
@@ -1960,12 +1968,18 @@ function onPageJump(value) {
     : 1
 }
 
-/** 当前页要展示的行。服务端分页时后端已经切好页；全量模式在本地切片。 */
-const pagedCredentials = computed(() => {
-  if (serverPaged.value) return sortedCredentials.value
+/** 当前页在轻量排序结果里的 id 列表（服务端分页模式下即后端页的行）。 */
+const pagedIds = computed(() => {
+  if (serverPaged.value) return (vaultStore.credentials || []).map((row) => row.id)
   const start = (currentPage.value - 1) * pageSize.value
-  return sortedCredentials.value.slice(start, start + pageSize.value)
+  return sortedCredentials.value
+    .slice(start, start + pageSize.value)
+    .map((row) => row.id)
 })
+
+/** 表格要展示的行：store.credentials 始终是**当前页**的已装饰行
+ *  （时间排序由后端切页；名称/分组/状态由前端排序后按 id 批量取）。 */
+const pagedCredentials = computed(() => vaultStore.credentials || [])
 
 // ── 列宽自适应：按**当前页实际内容**测量，夹在 [MIN_COL_WIDTH, 原定义宽度] ──
 // Element Plus 没有「内容自适应 + 上限」的列宽能力，这里量一遍 DOM 再把宽度写死。
@@ -2093,16 +2107,41 @@ onBeforeUnmount(() => {
 
 // ── 数据加载与操作 ────────────────────────────────────────
 
+// 加载代次：只用于丢弃「等待插件表期间已被新请求取代」的取页动作。
+let loadToken = 0
+
+function fetchServerPage() {
+  return vaultStore.fetchCredentialsPage({
+    offset: (currentPage.value - 1) * pageSize.value,
+    limit: pageSize.value,
+    sortField: sortField.value,
+    sortDir: sortDir.value,
+  })
+}
+
+/** 按当前排序结果取当前页的已装饰行（第二段：按 id 批量取）。 */
+async function fetchSortedPage(token) {
+  // 状态排序把「插件禁用」派生进排序键，先确保插件表就绪；其余排序不需要。
+  if (sortField.value === 'status') await vaultStore.ensurePlugins()
+  if (token !== loadToken) return vaultStore.credentials
+  return vaultStore.fetchCredentialsByIds(pagedIds.value)
+}
+
 async function loadRows() {
-  if (serverPaged.value) {
-    return vaultStore.fetchCredentialsPage({
-      offset: (currentPage.value - 1) * pageSize.value,
-      limit: pageSize.value,
-      sortField: sortField.value,
-      sortDir: sortDir.value,
-    })
-  }
-  return vaultStore.fetchCredentials()
+  ++loadToken
+  if (serverPaged.value) return fetchServerPage()
+  // 轻量排序行落地后，下方的 sync watcher 会自动取当前页；这里不重复取页。
+  await vaultStore.fetchCredentialSortRows()
+  return vaultStore.credentials
+}
+
+/** 只重取当前页：轻量排序行没变（翻页 / 改每页条数 / 同模式下换排序键）。 */
+async function loadPageOnly() {
+  if (serverPaged.value) return loadRows()
+  // 还没拉到轻量排序行（首次进入 / store 被清空）→ 走完整重载
+  if (!vaultStore.sortRowsLoaded) return loadRows()
+  const token = ++loadToken
+  return fetchSortedPage(token)
 }
 
 async function load() {
@@ -2113,16 +2152,30 @@ async function load() {
   }
 }
 
-// 服务端分页下的翻页 / 改每页条数 / 换时间类排序都要重新请求；
-// 在「时间类 ↔ 名称类」排序之间切换时也要重拉（两种模式的数据集不同）。
+// 翻页 / 改每页条数：时间类排序由后端切页，轻量模式只重取该页（不重拉排序行）。
 watch([currentPage, pageSize], () => {
-  if (serverPaged.value) loadRows().catch((err) => ElMessage.error(err.message || '加载失败'))
+  const loader = serverPaged.value ? loadRows : loadPageOnly
+  loader().catch((err) => ElMessage.error(err.message || '加载失败'))
 })
+// 换排序：时间类 ↔ 轻量模式之间数据集不同，走完整重载；
+// 轻量模式内部换键 / 换方向只需本地重排 + 重取当前页。
 watch([sortField, sortDir, serverPaged], ([, , paged], [, , prevPaged]) => {
   if (paged || prevPaged) {
     loadRows().catch((err) => ElMessage.error(err.message || '加载失败'))
+  } else {
+    loadPageOnly().catch((err) => ElMessage.error(err.message || '加载失败'))
   }
 })
+// store 在筛选刷新 / 后台事件 / 批量结束后会更新轻量排序行（fetchCredentialSortRows），
+// 这里据此重排并重取当前页——这是轻量模式取页的唯一入口，避免与 loadRows 抢着取两次。
+watch(
+  () => vaultStore.credentialSortRows,
+  () => {
+    if (serverPaged.value || !vaultStore.sortRowsLoaded) return
+    loadPageOnly().catch((err) => ElMessage.error(err.message || '加载失败'))
+  },
+  { flush: 'sync' },
+)
 
 let searchTimer = null
 watch(
@@ -2182,6 +2235,10 @@ async function verifyRow(row) {
     const result = await vaultStore.verifyCredential(row.id)
     if (result.status === 'valid') ElMessage.success(`${row.name}：验证通过`)
     else ElMessage.warning(`${row.name}：${result.message || '验证未通过'}`)
+    // 状态排序下验证结果会改变行的位置：重排并重取当前页
+    if (!serverPaged.value && sortField.value === 'status') {
+      await loadRows().catch(() => {})
+    }
   } catch (err) {
     ElMessage.error(err.message || '验证失败')
   } finally {
@@ -2202,6 +2259,8 @@ async function removeRow(row) {
   try {
     await vaultStore.deleteCredential(row.id)
     ElMessage.success('凭据已删除')
+    // 当前页少了一行：重取排序键与当前页，后续页的行会补上来（计数同步更新）
+    await loadRows()
   } catch (err) {
     ElMessage.error(err.message || '删除失败')
   }

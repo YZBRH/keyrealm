@@ -524,8 +524,9 @@ def list_credentials_page(
 ) -> dict:
     """凭据列表的服务端分页（仅支持时间类排序，供大凭据库的表格使用）。
 
-    名称 / 分组 / 状态的排序语义依赖前端（中文 Collator、插件禁用派生状态），
-    这些排序在前端切回「全量加载 + 本地排序」，见 ``Credentials.vue``。
+    名称 / 分组 / 状态的排序语义依赖前端（中文 Collator、插件禁用派生状态）：这些排序走
+    ``list_credential_sort_keys`` 取轻量排序键，本地排序后再用 ``list_credentials_by_ids``
+    只取当前页，见 ``Credentials.vue``。本函数只服务时间类排序。
     """
     try:
         offset = max(0, int(offset or 0))
@@ -554,6 +555,41 @@ def list_credentials_page(
         "offset": offset,
         "limit": limit,
     }
+
+
+def list_credential_sort_keys(
+    group_id: Optional[int] = None,
+    credential_type: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    credential_types: Optional[list] = None,
+) -> dict:
+    """轻量排序行：当前筛选下每条的排序键 + 行标识（不含凭据值 / 掩码）。
+
+    名称 / 分组 / 状态依赖中文 Collator 与「插件禁用」派生状态，仍需前端本地
+    排序；但前端只拉这份轻量数据，排序后按当前页 id 再调
+    ``list_credentials_by_ids`` 取已装饰行，避免把全量完整行拉回浏览器。
+    """
+    items = db.list_credential_sort_keys(
+        group_id=group_id, credential_type=credential_type, status=status,
+        search=search, credential_types=credential_types or None,
+    )
+    total = db.count_credentials(
+        group_id=group_id, credential_type=credential_type, status=status,
+        search=search, credential_types=credential_types or None,
+    )
+    return {"items": items, "total": total}
+
+
+def list_credentials_by_ids(credential_ids: list) -> list:
+    """按 id 批量取已装饰行（保持请求顺序、缺失 id 跳过）。
+
+    只用于「轻量排序 → 当前页」；db 层按 500 一段分块查询，支持用户手输的更大页。
+    """
+    if not isinstance(credential_ids, (list, tuple)) or not credential_ids:
+        return []
+    creds = db.get_credentials_by_ids(list(credential_ids))
+    return _decorate_credentials(creds)
 
 
 def count_credentials(

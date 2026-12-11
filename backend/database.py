@@ -494,6 +494,94 @@ def list_credentials(
     return results
 
 
+def list_credential_sort_keys(
+    group_id: Optional[int] = None,
+    credential_type: Optional[str] = None,
+    status: Optional[str] = None,
+    search: Optional[str] = None,
+    credential_types: Optional[list] = None,
+) -> list[dict]:
+    """轻量排序键：只取前端「名称 / 分组 / 状态」本地排序所需的列。
+
+    不含 ``data_plain`` / ``data_encrypted`` 与掩码，2000 条列表的响应体积从
+    数 MB 降到几百 KB。``status_manual`` 是 ``status_detail.manual`` 的布尔化，
+    用于前端判断「手动标记」是否压过插件禁用派生状态；插件 enabled 由前端
+    已有的插件表判断，不必在这里重复下发。
+    """
+    where, params = _credential_where(group_id, credential_type, status, search,
+                                      credential_types)
+    sql = f"""
+        SELECT c.id, c.name, c.credential_type, c.group_id, c.status,
+               c.status_detail, g.name as group_name
+        FROM credentials c
+        LEFT JOIN groups g ON g.id = c.group_id
+        WHERE {where}
+        ORDER BY c.id
+    """
+    with _lock:
+        rows = get_conn().execute(sql, params).fetchall()
+    results = []
+    for r in rows:
+        d = dict(r)
+        raw_detail = d.pop("status_detail", None)
+        try:
+            detail = json.loads(raw_detail or "{}")
+        except (TypeError, ValueError):
+            detail = {}
+        # 只下发「手动标记」这一位；绝大多数行为 false，省略键以缩小响应体积。
+        if isinstance(detail, dict) and detail.get("manual"):
+            d["status_manual"] = True
+        # 未分组时省略 group_name（前端按空串比较），进一步压缩轻量列。
+        if d.get("group_name") is None:
+            d.pop("group_name", None)
+        results.append(d)
+    return results
+
+
+def get_credentials_by_ids(cred_ids: list) -> list[dict]:
+    """按给定 id 批量取完整行，保持请求顺序、缺失 id 跳过。
+
+    供「轻量排序 + 只取当前页」的第二段使用：一次 IN 查询代替逐条查询，
+    返回顺序与前端传入的页面 id 顺序一致，表格不会因 IN 的无序结果而错位。
+    """
+    ids = []
+    seen = set()
+    for raw in cred_ids or []:
+        try:
+            cid = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if cid in seen:
+            continue
+        seen.add(cid)
+        ids.append(cid)
+    if not ids:
+        return []
+    by_id = {}
+    # 分块查询：SQLite 默认只有 ~999 个绑定参数，而「每页条数」允许用户手输更大的值。
+    chunk_size = 500
+    with _lock:
+        conn = get_conn()
+        for start in range(0, len(ids), chunk_size):
+            chunk = ids[start:start + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"""
+                SELECT c.*, g.name as group_name
+                FROM credentials c
+                LEFT JOIN groups g ON g.id = c.group_id
+                WHERE c.id IN ({placeholders})
+                """,
+                chunk,
+            ).fetchall()
+            for r in rows:
+                d = dict(r)
+                d["data_plain"] = json.loads(d.get("data_plain") or "{}")
+                d["status_detail"] = json.loads(d.get("status_detail") or "{}")
+                by_id[d["id"]] = d
+    return [by_id[cid] for cid in ids if cid in by_id]
+
+
 def count_credentials(
     group_id: Optional[int] = None,
     credential_type: Optional[str] = None,

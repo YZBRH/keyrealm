@@ -223,6 +223,14 @@ class VaultApi:
                                          credential_types, offset, limit,
                                          sort_field, sort_dir)
 
+    def list_credential_sort_keys(self, group_id=None, credential_type=None, status=None,
+                                  search=None, credential_types=None):
+        return api.list_credential_sort_keys(group_id, credential_type, status, search,
+                                             credential_types)
+
+    def list_credentials_by_ids(self, credential_ids):
+        return api.list_credentials_by_ids(credential_ids)
+
     def count_credentials(self, group_id=None, credential_type=None, status=None,
                           search=None, credential_types=None, ungrouped=False):
         return api.count_credentials(group_id, credential_type, status, search,

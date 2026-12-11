@@ -475,6 +475,40 @@ export function createMockApi() {
       }
     },
 
+    // 轻量排序行（与真实后端同语义）：当前筛选下每条的排序键 + 行标识，
+    // 不含 data_plain / secret / 掩码。
+    async list_credential_sort_keys(groupId = null, credentialType = null, status = null,
+      search = null, credentialTypes = null) {
+      const all = await listAllCredentials(groupId, credentialType, status, search, credentialTypes)
+      const items = all.map((item) => {
+        const row = {
+          id: item.id,
+          name: item.name,
+          credential_type: item.credential_type,
+          group_id: item.group_id,
+          status: item.status,
+        }
+        // 与真实后端一致：未分组不下发 group_name，仅手动标记才下发 status_manual。
+        if (item.group_name != null) row.group_name = item.group_name
+        if (item.status_detail && item.status_detail.manual) row.status_manual = true
+        return row
+      })
+      return { items, total: items.length }
+    },
+
+    // 按 id 批量取已装饰行（保持请求顺序、缺失 id 跳过）。
+    async list_credentials_by_ids(credentialIds = []) {
+      await delay()
+      requireUnlocked()
+      const byId = new Map(state.credentials.map((item) => [Number(item.id), item]))
+      const ordered = []
+      for (const raw of credentialIds || []) {
+        const item = byId.get(Number(raw))
+        if (item) ordered.push(decorate(item))
+      }
+      return clone(ordered)
+    },
+
     async count_credentials(groupId = null, credentialType = null, status = null,
       search = null, credentialTypes = null, ungrouped = false) {
       const all = await listAllCredentials(groupId, credentialType, status, search, credentialTypes)

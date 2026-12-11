@@ -153,7 +153,7 @@ export const api = {
       filters.search ? filters.search.trim() : null,
       filters.credential_types ?? null,
     ),
-  // 服务端分页（只支持时间类排序；名称/分组/状态排序仍由前端全量加载后处理）
+  // 服务端分页（只支持时间类排序；名称/分组/状态走轻量排序键 + 按 id 取当前页）
   listCredentialsPage: (filters = {}, offset = 0, limit = 50,
     sortField = 'created_at', sortDir = 'desc') =>
     call(
@@ -168,6 +168,19 @@ export const api = {
       sortField,
       sortDir,
     ),
+  // 轻量排序行：名称 / 分组 / 状态排序时先拉这份（无凭据值 / 掩码），
+  // 前端本地排序后按当前页 id 再取已装饰行。
+  listCredentialSortKeys: (filters = {}) =>
+    call(
+      'list_credential_sort_keys',
+      filters.group_id ?? null,
+      filters.credential_type ?? null,
+      filters.status ?? null,
+      filters.search ? filters.search.trim() : null,
+      filters.credential_types ?? null,
+    ),
+  // 按 id 批量取已装饰行（保持顺序、缺失 id 跳过），只用于当前页。
+  listCredentialsByIds: (ids) => call('list_credentials_by_ids', ids),
   countCredentials: (filters = {}, ungrouped = false) =>
     call(
       'count_credentials',

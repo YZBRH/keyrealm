@@ -4,6 +4,7 @@
 """
 import base64
 import io
+import json
 import shutil
 import sys
 import tempfile
@@ -23,6 +24,17 @@ db.init_db()
 
 from backend import api, plugin_manager  # noqa: E402
 from backend.crypto import encrypt_dict  # noqa: E402
+
+
+def _ensure_unlocked_key():
+    """独立测试可能先于 setup 测试运行：按需初始化主密码并返回内存密钥。"""
+    key = api._get_key()
+    if key is None:
+        result = api.setup_master_password("perf-pass")
+        assert result.get("ok"), result
+        key = api._get_key()
+    assert key
+    return key
 
 
 def test_wal_normal_synchronous_and_busy_timeout():
@@ -155,6 +167,92 @@ def test_credentials_sort_indexes_present():
             f"EXPLAIN QUERY PLAN SELECT id FROM credentials {clause}").fetchall()
         detail = " ".join(str(r[3]) for r in rows).upper()
         assert "TEMP B-TREE" not in detail, (name, detail)
+
+
+def test_lightweight_sort_keys_are_minimal():
+    """名称/分组/状态排序只取轻量排序键：无凭据值、密文与掩码。"""
+    key = _ensure_unlocked_key()
+    group = db.create_group("perf-sort-group")
+    cred = db.create_credential(
+        name="sort-key-1", credential_type="llm_deepseek",
+        data_encrypted=encrypt_dict(key, {"api_key": "sk-secret-value"}),
+        data_plain={"notes": "visible", "base_url": "https://example.com"},
+        group_id=group["id"],
+    )
+    db.update_credential(cred["id"], status="invalid",
+                         status_detail={"manual": True, "message": "手动标记"})
+    res = api.list_credential_sort_keys(search="sort-key-1")
+    assert res["total"] == 1
+    row = res["items"][0]
+    assert row["id"] == cred["id"]
+    assert row["name"] == "sort-key-1"
+    assert row["credential_type"] == "llm_deepseek"
+    assert row["group_id"] == group["id"]
+    assert row["group_name"] == "perf-sort-group"
+    assert row["status"] == "invalid"
+    assert row["status_manual"] is True
+    for forbidden in ("data_plain", "data_encrypted", "data_masked"):
+        assert forbidden not in row
+
+
+def test_page_by_ids_preserves_order_and_skips_missing():
+    """第二段按 id 取当前页：顺序与请求一致、缺失 id 跳过、仍是已装饰行。"""
+    plugin_manager.sync_plugins(load_modules=False)
+    key = _ensure_unlocked_key()
+    created = []
+    for i in range(3):
+        created.append(db.create_credential(
+            name=f"by-id-{i}", credential_type="llm_deepseek",
+            data_encrypted=encrypt_dict(key, {"api_key": f"sk-by-id-{i}"}),
+            data_plain={"notes": ""},
+        )["id"])
+    wanted = [created[2], 999999, created[0]]
+    rows = api.list_credentials_by_ids(wanted)
+    assert [row["id"] for row in rows] == [created[2], created[0]]
+    assert all("data_encrypted" not in row for row in rows)
+    assert all("data_masked" in row for row in rows)
+    # 空 / 非列表参数安全返回空列表
+    assert api.list_credentials_by_ids([]) == []
+    assert api.list_credentials_by_ids(None) == []
+
+
+def test_light_sort_payload_reduced_against_full_rows():
+    """2000 条量级下，轻量排序行 JSON 体积应远小于全量已装饰行（≥70% 降幅）。"""
+    key = _ensure_unlocked_key()
+    # 复用同一份密文 / 明文，避免逐条加密拖慢测试；体积特征与真实行一致
+    blob = encrypt_dict(key, {"api_key": "sk-" + "x" * 64})
+    plain = {
+        "notes": "生产环境主密钥，用于对接内部网关，请勿删除或外传。" * 3,
+        "base_url": "https://api.internal.example.com/v1",
+        "model": "deepseek-chat",
+    }
+    existing = api.count_credentials()["total"]
+    target = 1200
+    for i in range(max(0, target - existing)):
+        db.create_credential(
+            name=f"bulk-{i:04d}", credential_type="llm_deepseek",
+            data_encrypted=blob, data_plain=plain,
+        )
+    full = api.list_credentials()
+    light = api.list_credential_sort_keys()
+    assert light["total"] == len(full) == api.count_credentials()["total"]
+    full_bytes = len(json.dumps(full, ensure_ascii=False))
+    light_bytes = len(json.dumps(light, ensure_ascii=False))
+    ratio = light_bytes / max(1, full_bytes)
+    assert ratio <= 0.30, (ratio, full_bytes, light_bytes)
+    # 当前页（10 条）只取已装饰行，体积在轻量排序行的一小部分
+    page_ids = [row["id"] for row in light["items"][:10]]
+    page = api.list_credentials_by_ids(page_ids)
+    page_bytes = len(json.dumps(page, ensure_ascii=False))
+    assert page_bytes < light_bytes
+    assert all("data_encrypted" not in row for row in page)
+    # 超过 SQLite 绑定参数上限的分块路径：1200 个 id 仍按请求顺序完整返回
+    all_ids = [row["id"] for row in light["items"]]
+    bulk = api.list_credentials_by_ids(all_ids)
+    assert len(bulk) == len(all_ids)
+    assert [row["id"] for row in bulk] == all_ids
+    print(f"    payload: full={full_bytes}B light={light_bytes}B "
+          f"ratio={ratio:.1%} page10={page_bytes}B")
 
 
 def main():

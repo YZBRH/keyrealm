@@ -398,6 +398,18 @@ watch(
     routesPrefetched = true
     // 稍等开屏揭示动画结束，再在空闲时按页预取
     setTimeout(() => prefetchAllRoutes(), 1200)
+    // 插件目录是「凭据管理 / 插件管理」的首屏依赖。真实后端首次返回 72 个插件的完整
+    // 字段表 + 图标 data URL（约 365KB；首次还要现编码图标并 gzip，实测该次调用约 77ms，
+    // 其中图标编码约 46ms）——dev/mock 是内存直出，这笔成本完全测不出来。它落在首次
+    // 打开凭据页的导航上，等仪表盘首屏稳定后放到空闲时预热进 store，首次打开直接命中，
+    // 不再把这段往返压在用户操作上。失败（锁库 / 竞态）静默忽略，页面自身仍会再拉一次。
+    setTimeout(() => {
+      if (!appStore.unlocked) return
+      const conn = typeof navigator !== 'undefined' ? navigator.connection : null
+      // 省流 / 极慢网络下不拿 365KB 去换一次可能用不到的预热
+      if (conn && (conn.saveData || conn.effectiveType === 'slow-2g' || conn.effectiveType === '2g')) return
+      guard(vaultStore.ensurePlugins())
+    }, 2500)
   },
   { immediate: true },
 )

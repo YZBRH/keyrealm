@@ -57,13 +57,32 @@ function applyTreeOrder(items, order, keyOf) {
 // 列表请求序号：快速翻页 / 连续改筛选时，只让最后一次请求的结果落到 state，
 // 避免慢的旧响应把界面覆盖回上一页。
 let credentialsFetchSeq = 0
+// 当前页请求（按 id 批量取已装饰行）单独编号：它不应作废还在路上的轻量排序行请求，
+// 否则「筛选刷新途中翻页」会把新的筛选结果丢掉。
+let credentialsPageSeq = 0
+// 并发请求的 loading 计数：排序行与当前页可能同时在途，单个 finally 不能提前关掉转圈。
+let credentialsLoadingDepth = 0
+
+function beginCredentialsLoading(store) {
+  credentialsLoadingDepth += 1
+  store.loadingCredentials = true
+}
+
+function endCredentialsLoading(store) {
+  credentialsLoadingDepth = Math.max(0, credentialsLoadingDepth - 1)
+  if (credentialsLoadingDepth === 0) store.loadingCredentials = false
+}
 // 插件列表的并发请求合并（多个页面同时挂载时只发一次）
 let pluginsInflight = null
 
 export const useVaultStore = defineStore('vault', {
   state: () => ({
     credentials: [],
-    // 当前筛选条件下的总条数（服务端分页时来自后端 COUNT；全量模式 = credentials.length）
+    // 名称 / 分组 / 状态排序用的轻量行（只有排序键 + 行标识，无凭据值 / 掩码）。
+    // 表格里的 credentials 只保留当前页的已装饰行，二者分两段取数。
+    credentialSortRows: [],
+    sortRowsLoaded: false,
+    // 当前筛选条件下的总条数（服务端分页 / 轻量排序行都来自后端；全量模式 = credentials.length）
     credentialTotal: 0,
     // 最近一次列表请求，用于「凭据变化」事件后按当前模式刷新（避免每次都拉全量）
     lastCredentialsRequest: null,
@@ -166,7 +185,13 @@ export const useVaultStore = defineStore('vault', {
     clear() {
       // 作废在途的列表请求：锁库后旧响应不能再把凭据塞回内存
       credentialsFetchSeq += 1
+      credentialsPageSeq += 1
+      credentialsLoadingDepth = 0
+      this.loadingCredentials = false
       this.credentials = []
+      // 先清标志再清数组：sync watcher 看到空数组时不会再触发取页
+      this.sortRowsLoaded = false
+      this.credentialSortRows = []
       this.credentialTotal = 0
       this.lastCredentialsRequest = null
       this.groups = []
@@ -181,15 +206,18 @@ export const useVaultStore = defineStore('vault', {
     // ── 凭据 ──────────────────────────────────────────────
     async fetchCredentials() {
       const seq = ++credentialsFetchSeq
-      this.loadingCredentials = true
+      credentialsPageSeq += 1
+      beginCredentialsLoading(this)
       try {
         const items = await api.listCredentials(this.filters)
         if (seq !== credentialsFetchSeq) return this.credentials
         this.credentials = Array.isArray(items) ? items : []
         this.credentialTotal = this.credentials.length
         this.lastCredentialsRequest = { kind: 'full' }
+        // 新的全量列表落地后，旧的「按 id 取页」响应不能再覆盖表格
+        credentialsPageSeq += 1
       } finally {
-        if (seq === credentialsFetchSeq) this.loadingCredentials = false
+        endCredentialsLoading(this)
       }
       return this.credentials
     },
@@ -198,7 +226,8 @@ export const useVaultStore = defineStore('vault', {
     async fetchCredentialsPage({ offset = 0, limit = 50, sortField = 'created_at',
       sortDir = 'desc' } = {}) {
       const seq = ++credentialsFetchSeq
-      this.loadingCredentials = true
+      credentialsPageSeq += 1
+      beginCredentialsLoading(this)
       try {
         const res = await api.listCredentialsPage(this.filters, offset, limit,
           sortField, sortDir)
@@ -206,8 +235,47 @@ export const useVaultStore = defineStore('vault', {
         this.credentials = Array.isArray(res && res.items) ? res.items : []
         this.credentialTotal = Number(res && res.total) || 0
         this.lastCredentialsRequest = { kind: 'page', offset, limit, sortField, sortDir }
+        credentialsPageSeq += 1
       } finally {
-        if (seq === credentialsFetchSeq) this.loadingCredentials = false
+        endCredentialsLoading(this)
+      }
+      return this.credentials
+    },
+
+    /** 轻量排序行：当前筛选下只取排序键 + 行标识（无凭据值 / 掩码）。
+     *  名称 / 分组 / 状态的排序仍在前端用 Collator 做，但不必再把全量完整行拉回来。 */
+    async fetchCredentialSortRows() {
+      const seq = ++credentialsFetchSeq
+      credentialsPageSeq += 1
+      beginCredentialsLoading(this)
+      try {
+        const res = await api.listCredentialSortKeys(this.filters)
+        if (seq !== credentialsFetchSeq) return this.credentialSortRows
+        // 先更新计数 / 标志 / 刷新入口，最后再换数组：视图对 credentialSortRows
+        // 有 sync watcher，它触发时必须看到一致的 store 状态。
+        this.credentialTotal = Number(res && res.total) || 0
+        this.sortRowsLoaded = true
+        this.lastCredentialsRequest = { kind: 'sort' }
+        // 排序键变了：还在路上的「按 id 取页」（旧顺序）作废
+        credentialsPageSeq += 1
+        this.credentialSortRows = Array.isArray(res && res.items) ? res.items : []
+      } finally {
+        endCredentialsLoading(this)
+      }
+      return this.credentialSortRows
+    },
+
+    /** 按 id 批量取已装饰行（保持顺序、缺失 id 跳过），只替换当前页。
+     *  不改变 lastCredentialsRequest：刷新入口仍是「重新取轻量排序行」。 */
+    async fetchCredentialsByIds(ids) {
+      const seq = ++credentialsPageSeq
+      beginCredentialsLoading(this)
+      try {
+        const items = await api.listCredentialsByIds(Array.isArray(ids) ? ids : [])
+        if (seq !== credentialsPageSeq) return this.credentials
+        this.credentials = Array.isArray(items) ? items : []
+      } finally {
+        endCredentialsLoading(this)
       }
       return this.credentials
     },
@@ -217,6 +285,7 @@ export const useVaultStore = defineStore('vault', {
       const last = this.lastCredentialsRequest
       if (!last) return this.credentials
       if (last.kind === 'page') return this.fetchCredentialsPage(last)
+      if (last.kind === 'sort') return this.fetchCredentialSortRows()
       return this.fetchCredentials()
     },
 
@@ -251,6 +320,13 @@ export const useVaultStore = defineStore('vault', {
     async deleteCredential(id) {
       const result = await api.deleteCredential(id)
       this.credentials = this.credentials.filter((item) => item.id !== id)
+      if (this.sortRowsLoaded) {
+        const before = this.credentialSortRows.length
+        this.credentialSortRows = this.credentialSortRows.filter((item) => item.id !== id)
+        this.credentialTotal = Math.max(
+          0, this.credentialTotal - (before - this.credentialSortRows.length),
+        )
+      }
       await Promise.all([this.fetchGroups(), this.fetchPlugins()])
       return result
     },
@@ -260,6 +336,13 @@ export const useVaultStore = defineStore('vault', {
       const result = await api.deleteCredentials(list)
       const remove = new Set(list)
       this.credentials = this.credentials.filter((item) => !remove.has(item.id))
+      if (this.sortRowsLoaded) {
+        const before = this.credentialSortRows.length
+        this.credentialSortRows = this.credentialSortRows.filter((item) => !remove.has(item.id))
+        this.credentialTotal = Math.max(
+          0, this.credentialTotal - (before - this.credentialSortRows.length),
+        )
+      }
       await Promise.all([this.fetchGroups(), this.fetchPlugins()])
       return result
     },
@@ -321,7 +404,7 @@ export const useVaultStore = defineStore('vault', {
 
     async deleteGroup(id) {
       const result = await api.deleteGroup(id)
-      await Promise.all([this.fetchGroups(), this.fetchCredentials()])
+      await Promise.all([this.fetchGroups(), this.refreshCredentials()])
       return result
     },
 
@@ -400,8 +483,16 @@ export const useVaultStore = defineStore('vault', {
     // ── 后端事件 ──────────────────────────────────────────
     upsertCredential(credential) {
       const index = this.credentials.findIndex((item) => item.id === credential.id)
-      if (index === -1) this.credentials.unshift(credential)
-      else this.credentials.splice(index, 1, { ...this.credentials[index], ...credential })
+      if (index === -1) {
+        // 只有「全量列表」模式下才把新 id 插进数组。服务端分页（kind=page）与轻量排序
+        // （kind=sort）里 credentials 只是当前页：非本页凭据的 credential_updated 事件
+        // 若也 unshift，就会在表格里冒出「幽灵行」（实测行数 10→11、顺序错乱）。
+        // 这类情况交给页面自己的刷新/翻页去拿正确数据。
+        const kind = this.lastCredentialsRequest && this.lastCredentialsRequest.kind
+        if (!kind || kind === 'full') this.credentials.unshift(credential)
+        return
+      }
+      this.credentials.splice(index, 1, { ...this.credentials[index], ...credential })
     },
 
     applyCredentialUpdated(credential) {
@@ -439,7 +530,7 @@ export const useVaultStore = defineStore('vault', {
       this.batch.trigger = ''
       this.batch.taskId = ''
       this.batch.result = detail || null
-      await this.fetchCredentials()
+      await this.refreshCredentials()
       return this.batch.result
     },
 
