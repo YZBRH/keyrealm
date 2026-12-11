@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import errno
 import os
 import sys
 from typing import Optional
@@ -59,14 +60,32 @@ def _acquire_posix() -> bool:
     lock_dir = app_dir() / "data"
     try:
         lock_dir.mkdir(parents=True, exist_ok=True)
-        handle = open(lock_dir / ".instance.lock", "w", encoding="utf-8")
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
-        return False
+        return True  # 目录不可写（只读安装位置等）：按「拿不到锁」放行，不能拦启动
+    try:
+        # "a+" 不清空已有内容：万一另一个实例正持有这把锁，先把它记录的 pid 留着。
+        handle = open(lock_dir / ".instance.lock", "a+", encoding="utf-8")
+    except OSError:
+        return True  # 同上：锁文件建不出来不是「已有实例」
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        # 只有「锁被占用」才算已有实例；权限 / 文件系统不支持等其它错误一律放行。
+        if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK):
+            return False
+        return True
     except Exception:
-        return True  # 目录不可写之类的意外：不拦
-    handle.write(str(os.getpid()))
-    handle.flush()
+        handle.close()
+        return True
+    try:
+        handle.seek(0)
+        handle.truncate()
+        handle.write(str(os.getpid()))
+        handle.flush()
+    except OSError:
+        # 写 pid 只是诊断信息；写不进去不影响这把锁本身。
+        pass
     _lock_file = handle
     return True
 
