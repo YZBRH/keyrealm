@@ -106,7 +106,9 @@ async function runAutoRefresh() {
   if (autoInFlight) return
   autoInFlight = true
   try {
-    await Promise.all([loadLogs({ silent: true }), loadMcpLogs({ silent: true })])
+    const jobs = [loadLogs({ silent: true })]
+    if (mcpCardMounted.value) jobs.push(loadMcpLogs({ silent: true }))
+    await Promise.all(jobs)
   } finally {
     autoInFlight = false
   }
@@ -254,13 +256,22 @@ async function copyLogs() {
 
 /* ── MCP 操作日志 ─────────────────────────────────────── */
 
-const MCP_LOG_LIMITS = LOG_LIMITS
+const MCP_LOG_LIMITS = [{ label: '最近 50 条', value: 50 }, ...LOG_LIMITS]
 const mcpLogs = ref([])
 const mcpLogsLoading = ref(false)
 const mcpLogSearch = ref('')
-const mcpLogLimit = ref(200)
+const mcpLogLimit = ref(50)
 // 展开行按 id 懒取完整参数/结果；列表接口只返回 200 字符预览
 const mcpDetails = new Map()
+// 上次成功拉取 MCP 审计的时间：这张表行数多、重渲染很贵，切页回来不必每次都重拉
+let lastMcpLoadedAt = 0
+// 切页后的延迟刷新句柄：先让路由完成一帧，再做数据/重渲染，避免切页瞬间卡住
+let activateRaf = 0
+// MCP 审计卡片在首屏下方：滚动到附近才挂载（el-table 首次挂载与 50 行渲染都很贵），
+// 避免每次切到日志页都为一个看不见的表格付布局成本。
+const mcpCardMounted = ref(false)
+const mcpSentinel = ref(null)
+let mcpObserver = null
 
 async function loadMcpLogs({ silent = false } = {}) {
   const seq = ++mcpLoadSeq
@@ -273,6 +284,7 @@ async function loadMcpLogs({ silent = false } = {}) {
       if (mcpDetails.has(row.id)) row.detail = mcpDetails.get(row.id)
     })
     mcpLogs.value = items
+    lastMcpLoadedAt = Date.now()
   } catch (err) {
     if (!silent && seq === mcpLoadSeq) ElMessage.error(err.message || '加载 MCP 操作日志失败')
   } finally {
@@ -364,6 +376,20 @@ onMounted(() => {
   // 先注册监听再发首批请求：若用户在这些 IPC 返回前离开本页，
   // 卸载时也能把已注册的资源全部清掉（async onMounted 会造成注册晚于卸载的竞态）。
   document.addEventListener('visibilitychange', handleVisibilityChange)
+  if (typeof IntersectionObserver !== 'undefined' && mcpSentinel.value) {
+    mcpObserver = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return
+      mcpCardMounted.value = true
+      mcpObserver?.disconnect()
+      mcpObserver = null
+      if (!mcpLogs.value.length || Date.now() - lastMcpLoadedAt > 30000) loadMcpLogs()
+    }, { rootMargin: '240px 0px' })
+    mcpObserver.observe(mcpSentinel.value)
+  } else {
+    // 不支持 IntersectionObserver 的环境：退回立即挂载
+    mcpCardMounted.value = true
+    loadMcpLogs()
+  }
 })
 
 // keep-alive：每次进入页面恢复自动刷新并拉一次最新日志；离开时暂停计时器。
@@ -371,18 +397,30 @@ onActivated(() => {
   pageActive = true
   startAutoRefresh()
   loadLogConfig()
-  loadLogs()
-  loadMcpLogs()
+  // 先让路由切换画完一帧，再做日志取数与表格重渲染：切页本身不再被表格布局阻塞。
+  cancelAnimationFrame(activateRaf)
+  activateRaf = requestAnimationFrame(() => {
+    if (!pageActive) return
+    loadLogs()
+    // MCP 审计表只在卡片已挂载且数据超过 30 秒时重拉；「刷新」按钮随时可用。
+    if (mcpCardMounted.value && (!mcpLogs.value.length || Date.now() - lastMcpLoadedAt > 30000)) {
+      loadMcpLogs()
+    }
+  })
 })
 
 onDeactivated(() => {
   pageActive = false
+  cancelAnimationFrame(activateRaf)
   stopAutoRefresh()
 })
 
 onBeforeUnmount(() => {
   pageActive = false
   stopAutoRefresh()
+  cancelAnimationFrame(activateRaf)
+  mcpObserver?.disconnect()
+  mcpObserver = null
   document.removeEventListener('visibilitychange', handleVisibilityChange)
 })
 </script>
@@ -516,7 +554,8 @@ onBeforeUnmount(() => {
       </div>
     </el-card>
 
-    <el-card shadow="never">
+    <div ref="mcpSentinel" class="mcp-sentinel"></div>
+    <el-card v-if="mcpCardMounted" shadow="never">
       <template #header>
         <div class="card-header">
           <span>MCP 操作日志</span>
@@ -706,6 +745,10 @@ onBeforeUnmount(() => {
 
 .log-line {
   display: block;
+}
+
+.mcp-sentinel {
+  height: 1px;
 }
 
 .log-more-row {

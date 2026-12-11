@@ -1150,7 +1150,9 @@ id 混入同一个 `proxyStore.items`，因此全局默认、凭据的「使用�
 工具条右侧的**「复制」**把所有当前显示的日志按行拼接写进剪贴板（走 `utils/clipboard` 的
 降级实现，pywebview 下 `navigator.clipboard` 不可用时回退 `execCommand`），方便整段贴出去反馈。
 
-**MCP 操作日志**：页面底部独立卡片，读取 `api.getMcpOperationLogs(limit, search)` →
+**MCP 操作日志**：页面底部独立卡片，**滚动到附近才挂载**（`IntersectionObserver`），避免为一个
+首屏看不到的表格付出 `el-table` 首次挂载与行渲染成本；默认取最近 50 条，切回本页 30 秒内不重复
+拉取（卡片内「刷新」随时可用）。读取 `api.getMcpOperationLogs(limit, search)` →
 `{ entries, count }`，标题栏「刷新」只重拉本卡片，「清空」清空审计表。列表接口只返回
 200 字符的 `params_preview` / `result_preview`（默认 200 行响应约 124 KB，而非完整内容约 2.3 MB）；
 展开行时按 id 调 `api.getMcpOperationLog(id)` 懒取完整参数与结果，并在会话内按 id 缓存。
