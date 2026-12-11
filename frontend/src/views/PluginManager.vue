@@ -1,10 +1,15 @@
 <script setup>
-import { computed, onMounted, ref } from 'vue'
+import { computed, defineAsyncComponent, onMounted, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { ArrowDown, ArrowRight, Check, CircleClose, Refresh, Search, SetUp } from '@element-plus/icons-vue'
 
-import ScopeDefaultsDialog from '@/components/ScopeDefaultsDialog.vue'
 import { useVaultStore } from '@/stores/vault'
+
+// 默认设置对话框按需加载：它内部是整套表单 + 下拉/自动完成/代理与 TLS 选择器，
+// 插件页首访并不需要。等到第一次点「默认设置」再拉取，避免把这些组件和样式
+// 算进首访主线程开销（与 Credentials.vue 的异步用法一致；这里再加 v-if 让加载
+// 真正推迟到首次打开，而不是挂载即加载）。
+const ScopeDefaultsDialog = defineAsyncComponent(() => import('@/components/ScopeDefaultsDialog.vue'))
 
 const vaultStore = useVaultStore()
 const loading = ref(false)
@@ -86,7 +91,11 @@ const noInstalledMatch = computed(
 async function load(sync = false) {
   loading.value = true
   try {
-    await vaultStore.fetchPlugins(sync)
+    // 首访/切页复用 store 里已有的插件列表（其它页面已通过 ensurePlugins 拉过），
+    // 避免重复拉 72 个插件的完整字段表 + 图标 data URL 并整表重渲染；
+    // 插件增改删由 App.vue 监听 vault:plugins_changed 统一刷新，只有「刷新」按钮走强制同步。
+    if (sync) await vaultStore.fetchPlugins(true)
+    else await vaultStore.ensurePlugins()
   } catch (err) {
     ElMessage.error(err.message || '加载插件失败')
   } finally {
@@ -117,9 +126,12 @@ onMounted(load)
 
 // ── 类别 / 插件默认设置（与「凭据目录」右键共用同一个对话框）──
 const scopeDialog = ref({ visible: false, scope: 'plugin', scopeKey: '', credentialType: '', title: '' })
+// 首次打开前不挂载对话框组件（异步组件只有渲染时才真正加载）
+const dialogLoaded = ref(false)
 
 function openDefaults(scope, scopeKey, credentialType, name) {
   if (!scopeKey) return
+  dialogLoaded.value = true
   scopeDialog.value = {
     visible: true,
     scope,
@@ -160,6 +172,8 @@ function openDefaults(scope, scopeKey, credentialType, name) {
               v-if="!group.category_icon && group.items[0].icon_image"
               :class="{ 'icon-lift': group.items[0].icon_lift }"
               :src="group.items[0].icon_image"
+              loading="lazy"
+              decoding="async"
               alt=""
             />
             <template v-else>{{ group.category_icon || group.items[0].icon || '📁' }}</template>
@@ -191,6 +205,8 @@ function openDefaults(scope, scopeKey, credentialType, name) {
               class="pm-icon"
               :class="{ 'icon-lift': plugin.icon_lift }"
               :src="plugin.icon_image"
+              loading="lazy"
+              decoding="async"
               alt=""
             />
             <span v-else class="pm-icon-emoji">{{ plugin.icon }}</span>
@@ -232,6 +248,7 @@ function openDefaults(scope, scopeKey, credentialType, name) {
     </el-card>
 
     <ScopeDefaultsDialog
+      v-if="dialogLoaded"
       v-model="scopeDialog.visible"
       :scope="scopeDialog.scope"
       :scope-key="scopeDialog.scopeKey"
@@ -292,6 +309,12 @@ function openDefaults(scope, scopeKey, credentialType, name) {
   gap: 10px;
   padding: 8px 4px;
   border-bottom: 1px solid var(--el-border-color-lighter);
+  /* 首屏只对可见行做样式/布局/绘制，离屏行先按占位高度跳过；auto 会记住行渲染后的真实
+     高度，滚到附近再渲染时不会让滚动条/滚动位置跳动。38px 是**内容盒**高度：行实际
+     高约 55px（状态标签/按钮撑起，实测均值 54.9），减去上下内边距 16 与下边框 1。
+     占位与实际一致，滚动条长度在滚动过程中才稳定。 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 38px;
 }
 
 .pm-row:last-child {

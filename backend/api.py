@@ -8,7 +8,6 @@ import hashlib
 import ipaddress
 import json
 import os
-import subprocess
 import sys
 import threading
 import time
@@ -16,26 +15,19 @@ import uuid
 from datetime import datetime, timezone
 from typing import Any, Optional, Union
 
-from . import autostart
-from . import anonymous
-from . import backup
 from . import data_upgrades
 from . import database as db
 from . import idle_lock
 from . import logger
-from . import plugin_manager
 from . import preset_store
 from . import proxy as proxy_config
 from . import proxy_chain
 from . import proxy_store
 from . import redact
-from . import scheduler
-from . import session_key
 from . import ssh_session
 from . import tasks
 from . import tls_store
 from . import version
-from . import updater
 from . import verify_options
 from .crypto import (
     check_verify_token,
@@ -128,6 +120,7 @@ def _set_key(key: Optional[bytes]):
 
 def _persist_session_key() -> bool:
     """「不锁定」开启时，把当前密钥交给系统凭据保护；未开启/未解锁则不写。"""
+    from . import session_key
     if not idle_lock.read_never_lock():
         return False
     key = _get_key()
@@ -141,6 +134,7 @@ def _persist_session_key() -> bool:
 
 def _clear_session_key() -> None:
     """删除持久化密钥（手动锁定 / 关闭「不锁定」时调用）。"""
+    from . import session_key
     try:
         session_key.clear()
     except Exception as exc:  # noqa: BLE001 - 清理失败不影响加锁
@@ -203,6 +197,7 @@ def _mcp():
 
 
 def init_callbacks():
+    from . import scheduler
     scheduler.set_callbacks(push_event, _get_key)
         # 空闲自动锁定：看门狗线程命中超时后回调 lock_vault；未解锁时不动它
     idle_lock.set_callbacks(lock_vault, lambda: _get_key() is not None)
@@ -299,6 +294,7 @@ def ensure_schema_current() -> dict:
     换代码不会自动改它）。逐级迁移由运行器负责，**每跳成功后**才推进 ``settings.schema_version``，
     所以版本号永远不会领先于实际结构。结构迁移**不需要主密码**，故在解锁时跑即可。
     """
+    from . import updater
     disk = (db.get_setting("schema_version", "") or "").strip()
     if disk == version.SCHEMA_VERSION:
         return {"ok": True, "migrated": False, "version": disk}
@@ -367,6 +363,7 @@ def lock_vault() -> dict:
     先广播再刷托盘：刷新托盘要碰 GUI 后端（pystray），万一它抛异常，界面也不该还停在
     「已解锁」的样子——密钥已经没了，前端必须知道。
     """
+    from . import updater
     _set_key(None)
     # 手动锁定是「不锁定」的唯一例外：同时删掉持久化密钥，重启后保持锁定。
     _clear_session_key()
@@ -384,6 +381,7 @@ def restore_persisted_session() -> dict:
     """
     if not idle_lock.read_never_lock():
         return {"ok": False, "restored": False, "reason": "disabled"}
+    from . import session_key
     key = session_key.load()
     if key is None:
         if session_key.exists():
@@ -478,10 +476,12 @@ def set_secret_preview(enabled) -> dict:
 # 开启后，所有凭据验证 / 操作都必须经过代理；最终出口为直连时在发起请求前拒绝。
 
 def get_anonymous_mode() -> dict:
+    from . import anonymous
     return anonymous.get_status()
 
 
 def set_anonymous_mode(enabled) -> dict:
+    from . import anonymous
     result = anonymous.set_enabled(bool(enabled))
     _log.info("匿名模式已%s", "开启" if result["enabled"] else "关闭")
     return result
@@ -658,6 +658,7 @@ def create_credential(
     group_id: Optional[int] = None,
     auto_verify: bool = True,
 ) -> dict:
+    from . import plugin_manager, scheduler
     key = _get_key()
     if key is None:
         return {"error": "vault_locked", "message": "保险库已锁定"}
@@ -707,6 +708,7 @@ def update_credential(
     data: Optional[dict] = None,
     auto_verify: bool = False,
 ) -> dict:
+    from . import plugin_manager, scheduler
     key = _get_key()
     if key is None:
         return {"error": "vault_locked"}
@@ -822,6 +824,7 @@ def delete_credentials(credential_ids: list) -> dict:
 
 
 def verify_credential(credential_id: int) -> dict:
+    from . import scheduler
     key = _get_key()
     if key is None:
         return {"error": "vault_locked"}
@@ -845,6 +848,7 @@ def batch_verify(
     （已排除禁用插件与 batch_verify=false 的插件）。不要在这里另查一遍凭据来数 —— 那会
     造出第二份筛选口径，与本函数返回给前端的数字、与进度条走的数字互相对不上。
     """
+    from . import scheduler
     key = _get_key()
     if key is None:
         return {"error": "vault_locked"}
@@ -874,6 +878,7 @@ def check_duplicate_credential(credential_type: str, data: dict) -> list:
     端点或项目上不算重复；目标字段由 manifest 语义决定（见 ``plugin_manager.target_fields``）。
     返回匹配项摘要列表。
     """
+    from . import plugin_manager
     key = _get_key()
     if key is None:
         return []
@@ -938,6 +943,7 @@ def find_duplicate_credentials(
     Key ID、不同 Secret」这类条目误删。同时要求目标字段（主机 / 端点 / 项目等）一致——
     同一个密码用在不同主机上不是重复。只在同一 ``credential_type`` 内比对。
     """
+    from . import plugin_manager
     key = _get_key()
     if key is None:
         return {"ok": False, "message": "保险库已锁定"}
@@ -1141,6 +1147,7 @@ def list_plugins(sync: bool = False) -> list:
 
     ``sync=True`` 仅供插件管理页的「刷新」显式重新扫描插件目录。
     """
+    from . import plugin_manager
     plugins = plugin_manager.list_installed_plugins(sync=bool(sync))
     for record in plugins:
         record["icon_image"] = plugin_manager.get_icon_image(record)
@@ -1160,6 +1167,7 @@ def credential_capabilities(credential_id: int) -> dict:
     而权限探测要联网、可能失败。分开了才能把三种状态说清楚：
     `actions 为空`（没有操作）/ `available 为空`（有操作但没权限）/ `探测失败`（全都展示）。
     """
+    from . import plugin_manager
     key = _get_key()
     if key is None:
         return {"available": None, "note": "", "error": True}
@@ -1222,6 +1230,7 @@ def _safe_filename(name: str) -> str:
 
 def list_credential_actions(credential_id: int) -> list:
     """某凭据对应插件声明的「简易操作」列表（可选能力）。"""
+    from . import plugin_manager
     key = _get_key()
     if key is None:
         return []
@@ -1254,6 +1263,7 @@ def _ssh_credential(credential_id: int) -> tuple[Optional[dict], str]:
 
 
 def ssh_open(credential_id: int, interactive: bool = False) -> dict:
+    from . import anonymous
     data, error = _ssh_credential(credential_id)
     if error:
         return {"ok": False, "error": error}
@@ -1271,6 +1281,7 @@ def ssh_exec(session_id: str, command: str) -> dict:
 
 def ssh_files_open(credential_id: int) -> dict:
     """打开只认证、不启动 shell 的 SFTP 文件会话。"""
+    from . import anonymous
     data, error = _ssh_credential(credential_id)
     if error:
         return {"ok": False, "error": error}
@@ -1379,6 +1390,7 @@ def run_credential_action(credential_id: int, action_id: str, params: Optional[d
       - ``updated_data`` 本身**绝不回给前端**（里面是新明文令牌），只回一个 ``data_updated``
         字段名列表，让界面刷新即可。
     """
+    from . import plugin_manager
     key = _get_key()
     if key is None:
         return {"error": "vault_locked"}
@@ -1482,6 +1494,7 @@ def dashboard_overview() -> dict:
     （前端 ``call()`` 会把顶层 ``error`` 当失败抛出）。
     """
     now = datetime.now(timezone.utc)
+    from . import anonymous
     # 仪表盘只做聚合：不取凭据密文 / 明文，省掉整列传输与解析。
     credentials = db.list_credentials(include_data=False)
     plugins = db.list_plugins()
@@ -1650,6 +1663,7 @@ def list_credential_models(credential_id: int, force: bool = False) -> list:
 
     ``force=True`` 是用户点「刷新模型列表」：穿透插件的模型清单缓存（24h）重新拉取。
     """
+    from . import anonymous, plugin_manager
     key = _get_key()
     if key is None:
         return []
@@ -1675,6 +1689,7 @@ def list_draft_models(credential_type: str, data: Optional[dict] = None, force: 
     """
     if not credential_type:
         return []
+    from . import anonymous, plugin_manager
     reason = anonymous.blocked_reason(data or {}, credential_type)
     if reason:
         raise RuntimeError(reason)
@@ -1693,6 +1708,7 @@ def stream_credential_action(credential_id: int, action_id: str, params: Optiona
     同时登记成一条**后台任务**（``backend/tasks.py``）：弹窗关掉后任务照跑，可以在「任务」页
     看进度、随时取消。``title`` 由前端传（操作的显示名 + 凭据名），缺省时退化成 action_id。
     """
+    from . import plugin_manager
     key = _get_key()
     if key is None:
         return {"error": "vault_locked"}
@@ -1795,6 +1811,7 @@ def set_plugin_enabled(credential_type: str, enabled: bool) -> dict:
     只推 plugins_changed：禁用不动任何凭据，前端凭据行的置灰由插件状态派生，
     多推一次 credentials_changed 只会白白触发一次全量重拉。
     """
+    from . import plugin_manager
     result = plugin_manager.set_plugin_enabled(credential_type, bool(enabled))
     if result.get("ok"):
         push_event("vault:plugins_changed")
@@ -2012,6 +2029,7 @@ def create_schedule(
 ) -> dict:
     """新建定时计划。`target_scope="credentials"` 时由 `credential_ids` 指定**具体凭据**
     （前端用目录树勾选，与备份页「仅选中的凭据」同一个组件），此时 `target_id` 为空。"""
+    from . import scheduler
     sched = db.create_schedule(name, trigger_type, trigger_args, target_scope, target_id,
                                credential_ids)
     scheduler.reload_schedules()
@@ -2021,12 +2039,14 @@ def create_schedule(
 def update_schedule(schedule_id: int, payload: dict = None) -> dict:
     # pywebview 桥接仅支持位置参数，前端以 (id, payload_dict) 形式调用，
     # 因此这里接收字典再解包，而非使用 **kwargs（JS 无法触达）。
+    from . import scheduler
     db.update_schedule(schedule_id, **(payload or {}))
     scheduler.reload_schedules()
     return db.list_schedules()
 
 
 def delete_schedule(schedule_id: int) -> dict:
+    from . import scheduler
     db.delete_schedule(schedule_id)
     scheduler.reload_schedules()
     return {"ok": True}
@@ -2253,6 +2273,7 @@ def touch_activity() -> dict:
 
 def get_never_lock() -> dict:
     """返回「不锁定」开关与当前持久化状态（供系统设置展示）。"""
+    from . import session_key
     return {
         "enabled": idle_lock.read_never_lock(),
         "persisted": session_key.exists(),
@@ -2290,11 +2311,13 @@ def set_never_lock(enabled) -> dict:
 
 def get_autostart() -> dict:
     """返回自启开关现状与落点（供"系统设置"展示）。"""
+    from . import autostart
     return autostart.status()
 
 
 def set_autostart(enabled) -> dict:
     """开启 / 关闭开机自启动，直接增删系统条目。"""
+    from . import autostart
     try:
         autostart.set_enabled(bool(enabled))
     except autostart.AutostartError as exc:
@@ -2661,6 +2684,7 @@ def set_tls_version(value="") -> dict:
 
 def get_credential_defaults(credential_type: str) -> dict:
     """该插件新建凭据时应带的默认值（插件级覆盖类别级）。新增表单打开时调它。"""
+    from . import plugin_manager
     return {
         "ok": True,
         "values": preset_store.defaults_for(credential_type),
@@ -2675,6 +2699,7 @@ def get_credential_defaults(credential_type: str) -> dict:
 
 def get_scope_options(scope: str, scope_key: str, credential_type: str = "") -> dict:
     """某个作用域的默认设置界面所需数据（当前值 + 可预设字段列表）。"""
+    from . import plugin_manager
     data = preset_store.scope_options(scope, scope_key, credential_type)
     # 该作用域下有没有「走代理」的插件——没有就不给用户显示代理项，免得白设
     if scope == preset_store.SCOPE_PLUGIN:
@@ -2745,6 +2770,7 @@ def build_backup_doc(scope: str = "all", encrypted: bool = True,
     返回 ``{"ok": True, "document": {...}}``，或 ``{"error": "vault_locked"}`` /
     ``{"ok": False, "message": ...}``。
     """
+    from . import backup
     key = _get_key()
     if key is None:
         return {"error": "vault_locked"}
@@ -2795,6 +2821,7 @@ def apply_backup_doc(doc: dict, dedupe: bool = True, source: str = "",
     ``_proxy_id``；空 dict = 清空、回到跟随默认；``None`` = 保留条目自带设置）。
     值不合法（模式错误 / 指定代理不存在）时整体拒绝，不会导一半。
     """
+    from . import backup
     key = _get_key()
     if key is None:
         return {"error": "vault_locked"}
@@ -2836,6 +2863,7 @@ def export_backup(scope: str = "all", encrypted: bool = True,
     - ``encrypted=True``：敏感值沿用密文（需同一主密码导入）
     - ``credential_ids``：只导出这些凭据（省略或 None = 全部）
     """
+    from . import backup
     built = build_backup_doc(scope, encrypted, credential_ids)
     if built.get("error") or built.get("ok") is False:
         return built
@@ -2870,6 +2898,7 @@ def import_backup(orig_password: Optional[str] = None, path: Optional[str] = Non
     ``path`` 传了就不弹文件框——界面在「这份备份来自别的保险库、请补主密码」后会带着
     **同一个文件**再调一次，免得让用户重选一遍。
     """
+    from . import backup
     key = _get_key()
     if key is None:
         return {"error": "vault_locked"}
@@ -2898,6 +2927,7 @@ def import_backup(orig_password: Optional[str] = None, path: Optional[str] = Non
 
 def update_check(kind: str = "formal") -> dict:
     """检查更新（只读，不改工作区）。正式版看版本号，测试版看版本号 + commit。"""
+    from . import updater
     try:
         _sync_update_token()
         return updater.check_update(kind)
@@ -2908,6 +2938,7 @@ def update_check(kind: str = "formal") -> dict:
 
 def update_status() -> dict:
     """上一次更新的结果（读 data/.update-status.json；无则返回 {}）。"""
+    from . import updater
     try:
         return updater.read_status()
     except Exception:  # noqa: BLE001
@@ -2916,6 +2947,7 @@ def update_status() -> dict:
 
 def db_migration_status() -> dict:
     """磁盘数据库结构版本与源码版本的差异（是否需要逐级迁移）。"""
+    from . import updater
     try:
         return updater.db_status()
     except Exception as e:  # noqa: BLE001
@@ -2923,10 +2955,12 @@ def db_migration_status() -> dict:
 
 
 def get_update_channel() -> dict:
+    from . import updater
     return {"channel": updater.get_channel()}
 
 
 def set_update_channel(channel: str) -> dict:
+    from . import updater
     return updater.set_channel(channel)
 
 
@@ -2935,6 +2969,7 @@ def get_update_proxy() -> dict:
 
     与应用内每凭据的「使用代理」同一套语义，但这里是**全局**的（更新对所有凭据一视同仁）。
     """
+    from . import updater
     try:
         return {"ok": True, **updater.get_update_proxy()}
     except Exception as e:  # noqa: BLE001
@@ -2942,6 +2977,7 @@ def get_update_proxy() -> dict:
 
 
 def set_update_proxy(mode: str, proxy_id: str = "") -> dict:
+    from . import updater
     return updater.set_update_proxy(mode, proxy_id)
 
 
@@ -2956,6 +2992,7 @@ def _sync_update_token(force: bool = False) -> str:
     ``force=True`` 时忽略 env 里的现值，重新按 settings 解析（保存/清除令牌后调用）。
     未解锁 / 未配置 / 解密失败都不抛错——更新退化为「匿名访问」，对公开仓库照常可用（只受匿名限流）。
     """
+    from . import updater
     if not force:
         cur = os.environ.get(updater.ENV_TOKEN, "")
         if cur:
@@ -2987,6 +3024,7 @@ def get_update_token() -> dict:
 
 def set_update_token(token: str) -> dict:
     """保存 / 清除更新访问令牌（主密码加密后落库，并即时注入 env）。空串 = 清除。"""
+    from . import updater
     token = (token or "").strip()
     if not token:
         db.set_setting(updater.SETTING_TOKEN, "")
@@ -3024,10 +3062,12 @@ _check_state: dict = {"running": False, "task_id": None, "auto_done": False, "no
 
 
 def get_update_auto_check() -> dict:
+    from . import updater
     return {"enabled": updater.get_auto_check()}
 
 
 def set_update_auto_check(enabled) -> dict:
+    from . import updater
     result = updater.set_auto_check(enabled)
     if result.get("enabled"):
         # 重新开启 → 清掉「本会话已自动查过」的标记并立刻再查一次（给用户即时反馈）
@@ -3040,6 +3080,7 @@ def set_update_auto_check(enabled) -> dict:
 
 def get_update_check_result() -> dict:
     """最近一次「检查更新」的结果（**持久化**）；从未查过返回 ``{}``。"""
+    from . import updater
     return updater.read_last_check()
 
 
@@ -3054,6 +3095,7 @@ def start_auto_update_check() -> dict:
 
 
 def _start_check(source: str) -> dict:
+    from . import updater
     if source == "auto" and not updater.get_auto_check():
         return {"ok": False, "skipped": True, "reason": "disabled"}
     with _check_lock:
@@ -3070,6 +3112,7 @@ def _start_check(source: str) -> dict:
 
 
 def _run_check(source: str) -> None:
+    from . import updater
     with _check_lock:
         tid = _check_state["task_id"]
     try:
@@ -3156,6 +3199,7 @@ def start_update(kind: str = "formal") -> dict:
     准备失败 / 取消 / 无更新一律**不退出应用**。
     """
     global _update_task_id
+    from . import updater
     kind = kind if kind in updater.CHANNELS else "formal"
     if kind == "test" and not updater.git_available():
         return {"ok": False, "message": "测试版需要从源码构建：本机未安装 git，无法拉取源码。"}
@@ -3221,6 +3265,7 @@ def apply_prepared_update(restart: bool = True) -> dict:
     产物过期或渠道不符会返回失败，界面会提示重新检查更新。
     """
     global _handoff_started
+    from . import updater
     with _handoff_lock:
         if _handoff_started:
             return {"ok": False, "message": "更新交棒已开始，请稍候"}
@@ -3317,6 +3362,7 @@ _EXTERNAL_URLS = frozenset({
 
 def open_external_url(url: str) -> dict:
     """用系统默认浏览器打开一个**白名单内**的外部链接（「关于」页的项目主页）。"""
+    import subprocess
     url = (url or "").strip()
     if url not in _EXTERNAL_URLS:
         return {"ok": False, "message": "不允许打开该链接"}
@@ -3340,6 +3386,7 @@ def open_log_file(name: str) -> dict:
     只接受**单个文件名**：这些文件的名字由后端生成、前端只是原样回传，没有任何理由
     允许路径分隔符——挡住了拼接穿越，也就不必再谈白名单。
     """
+    import subprocess
     name = (name or "").strip()
     if not name or os.path.basename(name) != name or name in (".", ".."):
         return {"ok": False, "message": "非法的日志文件名"}

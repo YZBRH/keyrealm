@@ -27,6 +27,7 @@ import hashlib
 import json
 import re
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Optional
 
@@ -100,6 +101,21 @@ _icon_lift_cache: dict[str, bool] = {}
 
 # 类别目录 category.json 的 icon 缓存（category_folder -> icon）
 _category_icon_cache: dict[str, Optional[str]] = {}
+
+# 插件列表的静态部分缓存（db 行 + category_icon + rel_path）。
+# sync=False 的调用方（MCP vault_list_plugins、UI 的 list_plugins）每次都要解析 72 个插件的
+# fields_schema 并逐个 resolve 插件路径（实测约 5~7ms）。这些内容只在插件安装/删除/启停/
+# 类别元数据变化时变，而**所有**这类入口都汇到 sync_plugins()（set_plugin_enabled /
+# set_disabled 也会先调它），所以在 sync_plugins() 里整块失效即可，无需版本号细粒度失效。
+_plugin_list_cache: Optional[list[dict]] = None
+# 构建与失效共用一把锁：sync_plugins 在另一个线程清缓存时，不能把过期列表重新填回去。
+_plugin_list_lock = threading.Lock()
+
+
+def _invalidate_plugin_list_cache() -> None:
+    global _plugin_list_cache
+    with _plugin_list_lock:
+        _plugin_list_cache = None
 
 
 def _read_disabled() -> set[str]:
@@ -428,6 +444,7 @@ def sync_plugins(*, load_modules: bool = True):
     启用/禁用的唯一事实来源是 plugins/.state.json；DB 的 plugins.enabled 列只是它的
     **只读镜像**，不参与任何功能判定（真正的闸门是 get_module）。
     """
+    _invalidate_plugin_list_cache()
     _icon_image_cache.clear()
     _icon_lift_cache.clear()
     _category_icon_cache.clear()
@@ -1089,17 +1106,38 @@ def stream_plugin_action(credential_type: str, action_id: str, params: dict, dat
                                   on_progress, should_cancel)
 
 
-def list_installed_plugins(*, sync: bool = True) -> list[dict]:
-    """列出所有插件（含凭据数量）；默认先做一次目录扫描同步，使新放入的插件即时可见。
-
-    ``sync=False`` 供已经同步过的调用方（如 CLI ``status``）避免重复扫描与重复写库。
-    """
-    if sync:
-        sync_plugins()
+def _build_plugin_list() -> list[dict]:
+    """构造插件列表的静态部分（不含 credential_count，见 list_installed_plugins）。"""
     plugins = db.list_plugins()
-    counts = db.count_credentials_by_type()
     for p in plugins:
-        p["credential_count"] = counts.get(p["credential_type"], 0)
         p["category_icon"] = get_category_icon(p.get("category") or "")
         p["rel_path"] = _plugin_rel_path(p.get("plugin_path") or "")
     return plugins
+
+
+def list_installed_plugins(*, sync: bool = True) -> list[dict]:
+    """列出所有插件（含凭据数量）；默认先做一次目录扫描同步，使新放入的插件即时可见。
+
+    ``sync=False`` 供已经同步过的调用方（如 CLI ``status``、MCP ``vault_list_plugins``）避免
+    重复扫描与重复写库：复用 ``sync_plugins()`` 之后建立的列表缓存，每次返回逐条浅拷贝，
+    调用方可以安全地就地补字段（``api.list_plugins`` 会加 icon_image / 把标记转 bool）。
+
+    ``credential_count`` **不进缓存**：新增/删除凭据不经过 sync_plugins，缓存住会长期显示旧
+    数字；它只是一条 GROUP BY（实测 ~0.01ms），每次现算。
+    """
+    global _plugin_list_cache
+    if sync:
+        sync_plugins()          # 内部已让列表缓存失效
+    cache = _plugin_list_cache
+    if cache is None:
+        with _plugin_list_lock:
+            if _plugin_list_cache is None:
+                _plugin_list_cache = _build_plugin_list()
+            cache = _plugin_list_cache
+    counts = db.count_credentials_by_type()
+    result = []
+    for p in cache:
+        record = dict(p)        # 浅拷贝：别把调用方补的字段写回缓存
+        record["credential_count"] = counts.get(p["credential_type"], 0)
+        result.append(record)
+    return result

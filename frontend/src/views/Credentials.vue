@@ -1,19 +1,24 @@
 <script setup>
-import { computed, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, ArrowRight, Back, Check, CircleClose, CopyDocument, Delete, Edit, Expand, Fold, Operation, Plus, Refresh, Search, SetUp, Sort } from '@element-plus/icons-vue'
 
-import BatchVerifyDialog from '@/components/BatchVerifyDialog.vue'
-import CredentialForm from '@/components/CredentialForm.vue'
-import ScopeDefaultsDialog from '@/components/ScopeDefaultsDialog.vue'
-import SshConsole from '@/components/SshConsole.vue'
-import SshFiles from '@/components/SshFiles.vue'
 import StatusBadge from '@/components/StatusBadge.vue'
 import { useVaultStore } from '@/stores/vault'
 import { STATUS_OPTIONS, formatDateTimeFull, normalizeOptions, visibleFields } from '@/utils/format'
 import api, { EVENTS } from '@/api'
 import { inlineIcon } from '@/utils/pluginIcon'
+
+// 只在用户真正打开对应对话框时才需要的重组件，改成异步组件 + 首次打开才挂载：
+// 首访「凭据管理」不再为它们付出模块下载 / 解析 / 求值的首屏成本
+// （这几个组件各自带着一批 el-form / el-input-number / el-autocomplete 等按需依赖）。
+// 挂载后保持常驻，关闭动画与再次打开都不受影响，只是首次打开会等模块加载。
+const CredentialForm = defineAsyncComponent(() => import('@/components/CredentialForm.vue'))
+const ScopeDefaultsDialog = defineAsyncComponent(() => import('@/components/ScopeDefaultsDialog.vue'))
+const SshConsole = defineAsyncComponent(() => import('@/components/SshConsole.vue'))
+const SshFiles = defineAsyncComponent(() => import('@/components/SshFiles.vue'))
+const BatchVerifyDialog = defineAsyncComponent(() => import('@/components/BatchVerifyDialog.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -2214,6 +2219,15 @@ watch(
 
 let firstActivation = true
 
+// 对话框「首次打开才挂载」：配合上面的 defineAsyncComponent，首访时这些组件既不进渲染树
+// 也不触发动态 import，模块与依赖的成本推迟到用户真正点开。挂载后常驻（保留关闭动画）。
+const formMounted = ref(false)
+const scopeMounted = ref(false)
+const batchPickMounted = ref(false)
+watch(formVisible, (v) => { if (v) formMounted.value = true })
+watch(() => scopeDialog.value.visible, (v) => { if (v) scopeMounted.value = true })
+watch(batchPickVisible, (v) => { if (v) batchPickMounted.value = true })
+
 // keep-alive：再次进入本页时按当前模式刷新一次（锁定/解锁或别处改动后 store 可能已清空），
 // 并重新测量列宽；离开时停止测量。
 onActivated(() => {
@@ -2434,25 +2448,23 @@ onMounted(async () => {
           @node-contextmenu="onTreeContextMenu"
         >
           <template #default="{ data }">
-            <el-tooltip
-              :content="`plugins/${data.rel_path}`"
-              placement="right"
-              :disabled="!data.rel_path"
-              :show-after="300"
-            >
-              <span class="tree-node">
-                <img
-                  v-if="data.icon_image"
-                  class="tree-icon-img"
-                  :class="{ 'icon-lift': data.icon_lift }"
-                  :src="data.icon_image"
-                  alt=""
-                />
-                <span v-else class="tree-icon">{{ data.icon }}</span>
-                <span class="tree-label">{{ data.label }}</span>
-                <span v-if="data.count !== undefined" class="tree-count">{{ data.count }}</span>
-              </span>
-            </el-tooltip>
+            <!-- 用原生 title 代替每个节点一个 el-tooltip：目录树首次展开可能上百个节点，
+                 上百个 tooltip 实例（每个都建 popper / 监听）是首屏的一大块开销；原生 title
+                 悬停同样能给出 plugins/<rel_path>，信息不丢。 -->
+            <span class="tree-node" :title="data.rel_path ? `plugins/${data.rel_path}` : undefined">
+              <img
+                v-if="data.icon_image"
+                class="tree-icon-img"
+                :class="{ 'icon-lift': data.icon_lift }"
+                :src="data.icon_image"
+                loading="lazy"
+                decoding="async"
+                alt=""
+              />
+              <span v-else class="tree-icon">{{ data.icon }}</span>
+              <span class="tree-label">{{ data.label }}</span>
+              <span v-if="data.count !== undefined" class="tree-count">{{ data.count }}</span>
+            </span>
           </template>
         </el-tree>
         <div v-if="!treeCollapsed" class="tree-resizer" @mousedown="startTreeResize" />
@@ -2591,7 +2603,7 @@ onMounted(async () => {
       </el-card>
     </div>
 
-    <BatchVerifyDialog v-model="batchPickVisible" :candidates="dialogRows" />
+    <BatchVerifyDialog v-if="batchPickMounted" v-model="batchPickVisible" :candidates="dialogRows" />
 
     <el-dialog
       v-model="deletePickVisible"
@@ -2798,6 +2810,7 @@ onMounted(async () => {
 
     <!-- 类别 / 插件默认设置（与「插件管理」页共用同一个对话框） -->
     <ScopeDefaultsDialog
+      v-if="scopeMounted"
       v-model="scopeDialog.visible"
       :scope="scopeDialog.scope"
       :scope-key="scopeDialog.scopeKey"
@@ -3105,7 +3118,7 @@ onMounted(async () => {
       </div>
     </teleport>
 
-    <CredentialForm v-model="formVisible" :credential="editing" :default-type="createDefaultType" @saved="load" />
+    <CredentialForm v-if="formMounted" v-model="formVisible" :credential="editing" :default-type="createDefaultType" @saved="load" />
   </div>
 </template>
 

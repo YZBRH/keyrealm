@@ -190,6 +190,8 @@ onMounted(load)
             class="pick-node-icon"
             :class="{ 'icon-lift': data.icon_lift }"
             :src="data.icon_image"
+            loading="lazy"
+            decoding="async"
             alt=""
           />
           <span v-else class="pick-node-icon">{{ data.icon }}</span>

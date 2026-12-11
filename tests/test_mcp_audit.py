@@ -152,6 +152,18 @@ def test_list_tools_skip_duplicated_structured_output():
     assert len(result.content) > 0
 
 
+def test_large_list_result_capped_before_redaction():
+    """列表结果先裁到预览容量再脱敏/序列化：2000 条列表不该整份深拷贝一遍。"""
+    db.clear_mcp_operation_logs()
+    rows = [{"id": i, "name": f"row-{i}"} for i in range(500)]
+    mcp_audit.record("vault_list_credentials", {}, result=rows, duration_ms=1)
+    row = db.list_mcp_operation_logs()[0]
+    full = db.get_mcp_operation_log(row["id"])
+    assert len(full["result"]) <= mcp_audit._RESULT_LIMIT
+    assert "共 500 条" in full["result"]
+    assert "row-49" in full["result"] and "row-400" not in full["result"]
+
+
 def test_client_ip_extraction():
     from starlette.datastructures import Headers
 

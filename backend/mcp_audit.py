@@ -56,6 +56,9 @@ _SENSITIVE_TOKENS = (
 _PARAMS_LIMIT = 6000
 _RESULT_LIMIT = 8000
 _MESSAGE_LIMIT = 500
+# 结果预览上限 8000 字符，约等于几十行；先裁再脱敏 / 序列化，避免为不会展示的行
+# 做整份深拷贝与 JSON 编码（2000 条凭据的列表曾因此多花 ~45ms）。
+_RESULT_ROWS_LIMIT = 50
 
 # URL 里的 userinfo（socks5://user:pass@host）也可能是凭据，统一打码
 _URL_USERINFO = re.compile(r"(?<=://)[^/@\s]+@")
@@ -165,11 +168,17 @@ def record(tool: str, params: dict, result: Any = None,
            client_ip: str | None = None) -> None:
     """写一条审计记录；任何失败都只记日志，绝不影响工具本身。"""
     try:
+        # 列表结果先按预览容量裁剪：脱敏与 json.dumps 都只处理会落库的那部分
+        total_rows = 0
+        result_for_audit = result
+        if isinstance(result, list) and len(result) > _RESULT_ROWS_LIMIT:
+            total_rows = len(result)
+            result_for_audit = result[:_RESULT_ROWS_LIMIT]
         secrets: list[str] = []
         _collect_secrets(params, secrets)
-        _collect_result_secrets(tool, result, secrets)
+        _collect_result_secrets(tool, result_for_audit, secrets)
         safe_params = _redact(params, secrets)
-        safe_result = _redact(result, secrets)
+        safe_result = _redact(result_for_audit, secrets)
         if tool == "vault_get_secret":
             safe_result = _mask_get_secret_result(safe_result)
         status, message = _result_status(result, error)
@@ -183,7 +192,10 @@ def record(tool: str, params: dict, result: Any = None,
         if safe_result is not None:
             result_text = json.dumps(safe_result, ensure_ascii=False, default=str,
                                     sort_keys=True)
-            if len(result_text) > _RESULT_LIMIT:
+            if total_rows:
+                note = f"…（共 {total_rows} 条，仅记录前 {_RESULT_ROWS_LIMIT} 条）"
+                result_text = result_text[:max(0, _RESULT_LIMIT - len(note))] + note
+            elif len(result_text) > _RESULT_LIMIT:
                 result_text = result_text[:_RESULT_LIMIT - 1] + "…"
         db.add_mcp_operation_log(
             tool=tool,

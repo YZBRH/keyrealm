@@ -176,7 +176,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
 # 而 Web/CLI 模式也必须能在没有图形环境的服务器上启动（无 DISPLAY 时 import pystray 会直接抛异常）。
 #   · `webview` 在 main()（桌面模式）里按需导入；
 #   · `tray` 见下方模块级 `tray = None`，同样由 main() 注入。
-from backend import api, autostart, database as db, idle_lock, logger, plugin_manager, scheduler, single_instance, webview_cache
+from backend import api, database as db, idle_lock, logger, single_instance, webview_cache
 from backend import vault_proxy_ctx, vault_tls_ctx
 from backend.paths import app_dir, is_frozen, resource_dir
 
@@ -706,6 +706,7 @@ def _shutdown_services():
     global _quitting
     logger.get_logger("main").info("用户请求退出应用")
     _quitting = True
+    from backend import scheduler
     scheduler.stop_scheduler()
     idle_lock.stop()
     from backend import mcp_server
@@ -1100,6 +1101,8 @@ def _start_services(mode: str = "desktop"):
         # 迁移改名（Credential Vault → Keyrealm）留在系统里的旧自启条目：不清掉的话，
         # 开关会显示「已关闭」而系统里仍有一条指向旧 exe 的条目，开机弹「找不到文件」。
         # 幂等：没有旧条目时什么都不做（见 backend/autostart.py 的 migrate_legacy）。
+        # 延迟导入：只在桌面 / Web 启动时用得到，CLI 一次性命令不付这份导入成本。
+        from backend import autostart
         if autostart.migrate_legacy():
             log.info("已把开机自启条目迁移到新名字（Keyrealm）")
     return log
@@ -1208,6 +1211,7 @@ def main():
         log.debug("清理 WebView 缓存失败：%s", exc)
 
     # 旧版本写入的自启条目没有 --autostart；启动时刷新一次，升级后首个开机即可生效。
+    from backend import autostart
     try:
         autostart.ensure_current()
     except Exception as exc:  # noqa: BLE001 - 刷新失败不影响本次启动
@@ -1322,6 +1326,7 @@ if __name__ == "__main__":
         print(f"config_file      : {_paths.config_file()}")
         print(f"frontend_index   : {_get_frontend_path()}")
         print(f"db_path          : {db.DB_PATH}")
+        from backend import plugin_manager
         print(f"plugins_dir      : {plugin_manager.PLUGINS_DIR}")
         sys.exit(0)
 

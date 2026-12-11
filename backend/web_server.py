@@ -15,6 +15,8 @@ import asyncio
 import gzip
 import json
 import secrets
+import threading
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -32,6 +34,52 @@ _log = logger.get_logger(__name__)
 
 # 大于该字节数的 JSON 响应才 gzip（小响应压缩反而不划算）。浏览器 fetch 会自动解压。
 _GZIP_MIN = 1024
+
+# 静态资源中值得 gzip 的文本类型；图片/字体/压缩包等二进制类型不处理。
+_GZIP_STATIC_SUFFIXES = {".html", ".js", ".mjs", ".css", ".svg", ".json", ".txt", ".map"}
+_GZIP_STATIC_MEDIA_TYPES = {
+    ".html": "text/html",
+    ".js": "text/javascript",
+    ".mjs": "text/javascript",
+    ".css": "text/css",
+    ".svg": "image/svg+xml",
+    ".json": "application/json",
+    ".txt": "text/plain",
+    ".map": "application/json",
+}
+# 以 (路径, mtime_ns, size) 为键的进程内缓存，文件改动或替换后自然失效。
+# 上限避免 dev 环境频繁换文件名时无限增长；assets 文件名带 hash，正常情况下长期命中。
+_GZIP_STATIC_CACHE_MAX = 64
+_gzip_static_cache: "OrderedDict[tuple[str, int, int], bytes]" = OrderedDict()
+_gzip_static_lock = threading.Lock()
+
+
+def _gzip_static_bytes(target: Path, size: int, mtime_ns: int) -> bytes:
+    """返回 target 的 gzip 字节；命中缓存时跳过读盘与压缩。"""
+    key = (str(target), mtime_ns, size)
+    with _gzip_static_lock:
+        packed = _gzip_static_cache.get(key)
+        if packed is not None:
+            _gzip_static_cache.move_to_end(key)
+            return packed
+    packed = gzip.compress(target.read_bytes(), 6)
+    with _gzip_static_lock:
+        _gzip_static_cache[key] = packed
+        while len(_gzip_static_cache) > _GZIP_STATIC_CACHE_MAX:
+            _gzip_static_cache.popitem(last=False)
+    return packed
+
+
+def _static_gzip_eligible(request, target: Path, size: int) -> bool:
+    """仅对文本静态资源压缩；Range 请求必须跳过（会破坏分片语义）。"""
+    if target.suffix.lower() not in _GZIP_STATIC_SUFFIXES:
+        return False
+    if size < _GZIP_MIN:
+        return False
+    if request.headers.get("range"):
+        return False
+    return "gzip" in (request.headers.get("accept-encoding") or "").lower()
+
 
 # 这些接口依赖本机窗口 / 原生文件对话框，Web 模式下由前端桥接层单独处理或拒绝。
 _BLOCKED_METHODS = {
@@ -257,6 +305,26 @@ def create_app(vault_api, token: str, dist_dir: Path) -> Starlette:
                 headers["Cache-Control"] = "no-store"
             elif "/assets/" in str(target):
                 headers["Cache-Control"] = "public, max-age=31536000, immutable"
+            try:
+                stat = target.stat()
+            except OSError:
+                return Response("not found", status_code=404)
+            if _static_gzip_eligible(request, target, stat.st_size):
+                try:
+                    packed = await run_in_threadpool(
+                        _gzip_static_bytes, target, stat.st_size, stat.st_mtime_ns
+                    )
+                except OSError:
+                    return Response("not found", status_code=404)
+                headers["Content-Encoding"] = "gzip"
+                headers["Vary"] = "Accept-Encoding"
+                return Response(
+                    packed,
+                    media_type=_GZIP_STATIC_MEDIA_TYPES.get(
+                        target.suffix.lower(), "application/octet-stream"
+                    ),
+                    headers=headers,
+                )
             return FileResponse(target, headers=headers)
         # SPA 回退：非文件路径回到 index（路由由前端 hash 处理，通常用不到）
         if not rel or "." not in Path(rel).name:

@@ -58,6 +58,26 @@
   分配预算，替代 `socket.create_connection`「每个地址各等一份超时」的行为——双栈目标不可达时
   SSH 15 秒档实际会等 30 秒（真实库一次批量验证因此多耗数分钟）。Telnet / FTP 共用的
   `open_socket` 同步受益。
+- **启动导入进一步懒加载**：`backend/api.py` 把开机自启、备份、匿名模式、会话密钥、更新检查、
+  调度器、插件管理器的导入移到真正使用它们的函数里；`import main` 中位由约 92ms 降到约 67ms
+  （本机波动 ±10ms），CLI 一次性命令不再为更新/备份/自启付导入成本。
+- **插件列表整块缓存**：`list_installed_plugins(sync=False)` 的静态部分（72 条字段表、类别图标、
+  相对路径）改为建一次缓存、逐条浅拷贝返回；连续调用由 ~6.8ms 降到 ~0.02ms。所有增删/启停
+  入口都经 `sync_plugins()` 失效，凭据数量仍每次现算以保证即时正确。
+- **Web 模式静态资源 gzip**：dist 下的 html/js/css/svg/json 等在 Accept-Encoding 支持且非 Range
+  请求时按 gzip 返回，按 (路径, mtime, 大小) 做进程内缓存；530KB 的入口 JS 压到 ~183KB、
+  170KB 的 CSS 压到 ~27KB，no-store / immutable 缓存策略不变。
+- **插件页首访减负**：挂载时复用 store 的 `ensurePlugins()`（不再重复拉 72 个插件），行列表加
+  `content-visibility: auto`，默认设置对话框改为首次打开才加载；首访主线程长任务由 ~369ms
+  降到 ~232–244ms（-34%）。
+- **凭据页首访减负**：新增/默认设置/SSH 控制台/SSH 文件/批量验证对话框改为异步组件且首次打开
+  才挂载（凭据页 chunk 108KB → 63KB）；目录树每个节点的 el-tooltip 改为原生 title。首访
+  异步组件与依赖的求值开销减少约一半（CPU profile 的 native/program 段 266ms → 126ms）。
+
+### 变更
+
+- 凭据目录树悬停提示由 Element Plus tooltip 改为原生 `title`（内容仍是 `plugins/<路径>`，
+  上百个节点不再各建一个 popper 实例）。
 
 ### 修复
 
