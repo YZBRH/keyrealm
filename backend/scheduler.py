@@ -123,10 +123,13 @@ def _verify_single_credential(cred_id: int, trigger_type: str = "schedule") -> d
     # 仅当验证结果为有效（含「有效但受限」）时刷新「最后有效时间」
     if result.status in ("valid", "restricted"):
         updates["last_valid_at"] = now
-    db.update_credential(cred_id, **updates)
-
-    updated = db.get_credential(cred_id)
+    # update_credential 返回的就是更新后的整行（内部已回读一次），不必再 get 一遍。
+    updated = db.update_credential(cred_id, **updates)
     if updated:
+        # 事件只给前端用，前端从不读取 data_encrypted（全仓库 grep 无命中）；把它从载荷里
+        # 摘掉，省掉一次对整列密文的 JSON 序列化（Web/SSE 出口还会再序列化一次）。
+        # 注意只改事件副本——updated 是本函数独占的局部对象，数据库读取本身不动。
+        updated.pop("data_encrypted", None)
         _push_event("vault:credential_updated", updated)
 
     return status_detail

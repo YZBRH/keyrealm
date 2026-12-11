@@ -233,7 +233,8 @@ async function load(silent = false) {
 }
 
 function scheduleReload() {
-  if (!pageActive.value) return
+  // 后台标签页里的事件不做去抖排队：等恢复可见时统一刷新一次即可。
+  if (!pageActive.value || document.hidden) return
   clearTimeout(reloadTimer)
   reloadTimer = setTimeout(() => load(true), 700)
 }
@@ -314,14 +315,28 @@ function stopClock() {
   }
 }
 
-/** 窗口隐藏（最小化到托盘 / 切后台）时停表，避免每秒一次的无效重渲染。 */
-function onClockVisibility() {
-  if (document.hidden || !pageActive.value) stopClock()
-  else startClock()
+function refreshNow() {
+  if (loading.value || refreshing.value) return
+  load(true)
+}
+
+/**
+ * 窗口隐藏（最小化到托盘 / 切后台）时停表并清掉待执行的刷新；
+ * 恢复可见时立刻取一次最新快照，再恢复时钟。这样后台不空转、回前台数据又是新的。
+ */
+function onVisibilityChange() {
+  clearTimeout(reloadTimer)
+  reloadTimer = null
+  if (document.hidden || !pageActive.value) {
+    stopClock()
+    return
+  }
+  startClock()
+  refreshNow()
 }
 
 onMounted(() => {
-  document.addEventListener('visibilitychange', onClockVisibility)
+  document.addEventListener('visibilitychange', onVisibilityChange)
   unsubs = [
     EVENTS.credentialsChanged,
     EVENTS.credentialUpdated,
@@ -344,13 +359,15 @@ onDeactivated(() => {
   pageActive.value = false
   stopClock()
   clearTimeout(reloadTimer)
+  reloadTimer = null
 })
 
 onBeforeUnmount(() => {
   pageActive.value = false
   stopClock()
-  document.removeEventListener('visibilitychange', onClockVisibility)
+  document.removeEventListener('visibilitychange', onVisibilityChange)
   clearTimeout(reloadTimer)
+  reloadTimer = null
   unsubs.forEach((off) => { if (typeof off === 'function') off() })
   unsubs = []
 })

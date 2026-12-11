@@ -6,7 +6,6 @@ Keyrealm — 入口
 from __future__ import annotations
 
 import os
-import secrets
 import sys
 import threading
 from pathlib import Path
@@ -176,7 +175,7 @@ if __name__ == "__main__" and sys.argv[1:] == ["--version"]:
 # 而 Web/CLI 模式也必须能在没有图形环境的服务器上启动（无 DISPLAY 时 import pystray 会直接抛异常）。
 #   · `webview` 在 main()（桌面模式）里按需导入；
 #   · `tray` 见下方模块级 `tray = None`，同样由 main() 注入。
-from backend import api, database as db, idle_lock, logger, single_instance, webview_cache
+from backend import api, database as db, idle_lock, logger, single_instance
 from backend import vault_proxy_ctx, vault_tls_ctx
 from backend.paths import app_dir, is_frozen, resource_dir
 
@@ -1128,6 +1127,8 @@ def run_web_mode(host: str = "127.0.0.1", port: int = 8766,
 
     log = _start_services("web")
     if not token:
+        # secrets 会连带载入 random/hmac（~10ms），只有 Web 模式才用得到，故延迟到这里。
+        import secrets
         token = secrets.token_urlsafe(24)
     # 更新重启会复用本次命令行（见 updater._relaunch_spec）：把实际生效的 host/port/token
     # 补进 argv，重启后地址与令牌不变，已打开的浏览器标签仍可继续用。
@@ -1205,6 +1206,8 @@ def main():
 
     # 构建版本变化（升级 / 测试版更新）时清掉 WebView 的页面/脚本缓存，
     # 否则可能后端已是新 commit、界面还停在旧版本。保留 Local Storage 等界面偏好。
+    # 该模块只为这一步服务，且会连带载入 shutil（~5ms）；CLI / Web 模式用不到，延迟到此处。
+    from backend import webview_cache
     try:
         webview_cache.clear_if_build_changed(db.DATA_DIR / "webview")
     except Exception as exc:  # noqa: BLE001 - 缓存清理失败不能影响启动

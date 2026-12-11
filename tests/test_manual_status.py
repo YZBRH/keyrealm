@@ -48,6 +48,8 @@ def test_set_status_writes_manual_detail():
     assert detail["manual_at"]
     assert "fofa-test-key" not in str(detail)
     assert any(name == "vault:credential_updated" for name, _ in events)
+    # 事件载荷不含前端从不读取的密文列（数据库读取/返回值不变）
+    assert "data_encrypted" not in dict(events)["vault:credential_updated"]
     assert db.get_credential(cred["id"])["status"] == "invalid"
 
 

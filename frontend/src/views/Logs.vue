@@ -41,6 +41,16 @@ const logs = ref([])
 const logsLoading = ref(false)
 const logFilterLevel = ref('')
 const logLimit = ref(200)
+// 一次最多先渲染 200 行：1000/2000 行同时进 DOM 会产生 200–300ms 的长任务。
+// 数据仍按 logLimit 取回（搜索/过滤/复制/计数语义不变），点「显示更多」再追加。
+const LOG_RENDER_INITIAL = 200
+const LOG_RENDER_STEP = 200
+const logRenderCount = ref(LOG_RENDER_INITIAL)
+const visibleLogs = computed(() => logs.value.slice(0, logRenderCount.value))
+const hiddenLogCount = computed(() => Math.max(0, logs.value.length - logRenderCount.value))
+function showMoreLogs() {
+  logRenderCount.value += LOG_RENDER_STEP
+}
 // 搜索关键词：由用户手动触发（回车/按钮）才请求，避免边打字边打后端。
 const logSearch = ref('')
 
@@ -194,6 +204,9 @@ async function loadLogs({ silent = false } = {}) {
     const result = await api.getLogs(logLimit.value, logFilterLevel.value, logSearch.value.trim())
     if (seq !== loadSeq) return // 已有更新的请求，丢弃本次结果
     logs.value = (Array.isArray(result.entries) ? result.entries : []).slice().reverse()
+    // 每次换一批数据都回到首屏渲染窗口：避免用户手动展开到上千行后，
+    // 自动刷新/筛选仍按旧窗口全量重渲染（1000 行约 70ms 长任务）。
+    logRenderCount.value = LOG_RENDER_INITIAL
     if (result.log_file) logConfig.value.log_file = result.log_file
   } catch (err) {
     // 自动刷新失败不弹提示，避免后台定时器刷屏
@@ -488,13 +501,18 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-loading="logsLoading" class="log-viewer">
-        <pre v-if="logs.length" class="log-content"><span
-          v-for="(entry, index) in logs"
+        <pre v-if="visibleLogs.length" class="log-content"><span
+          v-for="(entry, index) in visibleLogs"
           :key="index"
           class="log-line"
           :class="logLineClass(entry)"
         >{{ entry }}</span></pre>
         <el-empty v-else :description="hasQuery ? '没有匹配的日志' : '暂无日志'" :image-size="60" />
+        <div v-if="hiddenLogCount" class="log-more-row">
+          <el-button size="small" @click="showMoreLogs">
+            显示更多（剩余 {{ hiddenLogCount }} 条）
+          </el-button>
+        </div>
       </div>
     </el-card>
 
@@ -688,6 +706,12 @@ onBeforeUnmount(() => {
 
 .log-line {
   display: block;
+}
+
+.log-more-row {
+  display: flex;
+  justify-content: center;
+  padding: 10px 0 2px;
 }
 
 .log-line.lvl-debug {

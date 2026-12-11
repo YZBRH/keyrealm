@@ -77,7 +77,20 @@ _loaded_modules: dict[str, Any] = {}
 
 # 每个凭据类型最近一次加载失败的原因（成功则清除），用于把笼统的
 # 「插件未安装或加载失败」补成带真实缘由的提示（见 verify_credential / run_credential_action）。
+#
+# 键是**外部可传入的 credential_type**（例如未保存表单的 ``list_draft_models`` 会把前端
+# 传来的任意类型带到这里），没有天然上限，故限定条目数：超过上限时丢弃最早写入的一半。
+# 丢掉的只是「失败详情」，提示会回退成通用文案，不影响功能闸门与验证结果。
 _load_errors: dict[str, str] = {}
+_LOAD_ERRORS_LIMIT = 256
+
+
+def _record_load_error(credential_type: str, message: str) -> None:
+    if credential_type not in _load_errors and len(_load_errors) >= _LOAD_ERRORS_LIMIT:
+        for stale in list(_load_errors)[: _LOAD_ERRORS_LIMIT // 2]:
+            _load_errors.pop(stale, None)
+    _load_errors[credential_type] = message
+
 
 # manifest icon 字段支持图片文件名（相对于插件目录），解析为 data URL 后的缓存
 _ICON_IMAGE_MIME = {
@@ -619,7 +632,7 @@ def load_plugin(credential_type: str) -> Optional[Any]:
         return None
     record = db.get_plugin_by_type(credential_type)
     if not record:
-        _load_errors[credential_type] = "数据库中没有该插件的记录"
+        _record_load_error(credential_type, "数据库中没有该插件的记录")
         return None
     plugin_path = _resolve_plugin_path(record)
     try:
@@ -630,7 +643,7 @@ def load_plugin(credential_type: str) -> Optional[Any]:
     except Exception as e:
         # 记下具体原因，好让「插件未安装或加载失败」这条前端提示能带上真实缘由，
         # 否则用户只看到一句无从下手的笼统报错。
-        _load_errors[credential_type] = f"{type(e).__name__}: {e}"
+        _record_load_error(credential_type, f"{type(e).__name__}: {e}")
         _log.error("加载插件失败 %s (%s): %s", credential_type, plugin_path, e)
         return None
 

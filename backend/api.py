@@ -807,7 +807,10 @@ def set_credential_status(credential_id: int, status: str, note: str = "") -> di
     updated = db.update_credential(cid, status=value, status_detail=detail)
     if not updated:
         return {"ok": False, "message": "保存失败"}
-    push_event("vault:credential_updated", updated)
+    # 事件载荷剔除前端从不读取的密文列；返回给调用方的那份保持完整（编辑/解密等要用）。
+    event_cred = dict(updated)
+    event_cred.pop("data_encrypted", None)
+    push_event("vault:credential_updated", event_cred)
     _log.info("凭据状态已手动设置：id=%s status=%s", cid, value)
     return {"ok": True, "credential": updated}
 
