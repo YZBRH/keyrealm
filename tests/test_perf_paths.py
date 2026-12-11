@@ -8,6 +8,7 @@ import json
 import shutil
 import sys
 import tempfile
+import uuid
 from pathlib import Path
 from unittest.mock import patch
 
@@ -256,6 +257,150 @@ def test_light_sort_payload_reduced_against_full_rows():
     assert [row["id"] for row in bulk] == all_ids
     print(f"    payload: full={full_bytes}B light={light_bytes}B "
           f"ratio={ratio:.1%} page10={page_bytes}B")
+
+
+_CANDIDATE_FIXTURE = None
+
+
+def _candidate_fixture():
+    """造 30 条候选测试数据：两个分组 + 未分组，覆盖四种状态。
+
+    名称统一带随机 token 前缀（可被 search 命中），类型也带 token 以免和其它
+    用例的数据互相污染。进程内只建一次，各候选测试共用。
+    """
+    global _CANDIDATE_FIXTURE
+    if _CANDIDATE_FIXTURE is not None:
+        return _CANDIDATE_FIXTURE
+    key = _ensure_unlocked_key()
+    tag = uuid.uuid4().hex[:8]
+    group_a = db.create_group(f"cand-group-a-{tag}")
+    group_b = db.create_group(f"cand-group-b-{tag}")
+    token = f"candcred-{tag}"
+    types = (f"cand_type_a_{tag}", f"cand_type_b_{tag}")
+    statuses = ("valid", "invalid", "error", "unknown")
+    ids_by_status = {status: [] for status in statuses}
+    grouped, ungrouped = [], []
+    for i in range(30):
+        # 每 3 条轮流落 group_a / group_b / 未分组；每 4 条轮流四种状态
+        gid = (group_a["id"], group_b["id"], None)[i % 3]
+        cred = db.create_credential(
+            name=f"{token}-{i:02d}",
+            credential_type=types[i % 2],
+            data_encrypted=encrypt_dict(key, {"api_key": f"sk-{tag}-{i}"}),
+            data_plain={"notes": f"fixture row {i}"},
+            group_id=gid,
+        )
+        status = statuses[i % 4]
+        update = {"status": status}
+        if i == 1:
+            # 候选人清单不应下发 status_detail，这里先写入一个用于验证
+            update["status_detail"] = {"manual": True, "message": "手动标记"}
+        db.update_credential(cred["id"], **update)
+        ids_by_status[status].append(cred["id"])
+        if gid is None:
+            ungrouped.append(cred["id"])
+        else:
+            grouped.append((cred["id"], gid))
+    _CANDIDATE_FIXTURE = {
+        "token": token,
+        "types": types,
+        "group_a": group_a,
+        "group_b": group_b,
+        "ids_by_status": ids_by_status,
+        "grouped": grouped,
+        "ungrouped": ungrouped,
+    }
+    return _CANDIDATE_FIXTURE
+
+
+def test_list_credential_candidates_shape_and_filters():
+    """候选行只含最小字段；各筛选下 id 集合 / total 与 list_credentials 一致。"""
+    fixture = _candidate_fixture()
+    required = {"id", "name", "credential_type", "group_id", "status"}
+    allowed = required | {"group_name"}
+
+    res = api.list_credential_candidates()
+    assert set(res) == {"items", "total"}
+    assert res["total"] == api.count_credentials()["total"] == len(res["items"])
+    for row in res["items"]:
+        keys = set(row)
+        assert required <= keys <= allowed, keys
+        for forbidden in ("data_plain", "data_encrypted", "status_detail", "data_masked"):
+            assert forbidden not in row, (row["id"], forbidden)
+        assert not any(k.endswith("_masked") for k in row), row["id"]
+
+    token = fixture["token"]
+    # token 前缀只匹配本 fixture 的 30 条
+    scoped = api.list_credential_candidates(search=token)
+    assert scoped["total"] == 30 == len(scoped["items"])
+    for status, ids in fixture["ids_by_status"].items():
+        got = api.list_credential_candidates(status=status, search=token)
+        assert {row["id"] for row in got["items"]} == set(ids), status
+
+    # status / group_id / search / credential_type 逐个与 full 列表对比
+    cases = [
+        {"status": "valid"},
+        {"status": "invalid", "search": token},
+        {"group_id": fixture["group_a"]["id"]},
+        {"group_id": fixture["group_b"]["id"], "status": "error"},
+        {"search": token},
+        {"credential_type": fixture["types"][0]},
+        {"credential_type": fixture["types"][1], "status": "unknown"},
+    ]
+    for kwargs in cases:
+        cand = api.list_credential_candidates(**kwargs)
+        full = api.list_credentials(**kwargs)
+        total = api.count_credentials(**kwargs)["total"]
+        assert cand["total"] == total == len(cand["items"]), kwargs
+        assert cand["total"] == len(full), kwargs
+        assert {row["id"] for row in cand["items"]} == {row["id"] for row in full}, kwargs
+
+
+def test_list_credential_candidates_group_name_presence():
+    """有分组返回正确 group_name；未分组不下发（或为空）。"""
+    fixture = _candidate_fixture()
+    res = api.list_credential_candidates(search=fixture["token"])
+    by_id = {row["id"]: row for row in res["items"]}
+    assert fixture["grouped"] and fixture["ungrouped"]
+
+    group_names = {
+        fixture["group_a"]["id"]: fixture["group_a"]["name"],
+        fixture["group_b"]["id"]: fixture["group_b"]["name"],
+    }
+    for cred_id, group_id in fixture["grouped"]:
+        row = by_id[cred_id]
+        assert row["group_id"] == group_id
+        assert row["group_name"] == group_names[group_id]
+    for cred_id in fixture["ungrouped"]:
+        row = by_id[cred_id]
+        assert row["group_id"] is None
+        assert row.get("group_name") in (None, ""), row
+
+
+def test_list_credential_candidates_orders_by_updated_at_then_id():
+    """db 层排序 updated_at DESC, id DESC：同 updated_at 时按 id 倒序稳定。"""
+    key = _ensure_unlocked_key()
+    tag = uuid.uuid4().hex[:8]
+    token = f"candorder-{tag}"
+    ids = []
+    for i in range(4):
+        ids.append(db.create_credential(
+            name=f"{token}-{i}",
+            credential_type=f"cand_order_{tag}",
+            data_encrypted=encrypt_dict(key, {"api_key": f"sk-order-{i}"}),
+            data_plain={"notes": ""},
+        )["id"])
+    older = "2026-01-01T00:00:00+00:00"
+    newer = "2026-01-02T00:00:00+00:00"
+    conn = db.get_conn()
+    conn.execute("UPDATE credentials SET updated_at=? WHERE id IN (?,?)",
+                 (older, ids[0], ids[1]))
+    conn.execute("UPDATE credentials SET updated_at=? WHERE id IN (?,?)",
+                 (newer, ids[2], ids[3]))
+    conn.commit()
+
+    rows = db.list_credential_candidates(search=token)
+    assert [row["id"] for row in rows] == [ids[3], ids[2], ids[1], ids[0]]
 
 
 def main():

@@ -93,7 +93,7 @@ let unsubs = []
 
 const STATUS_META = {
   valid: { label: '有效', color: 'var(--v-success)' },
-  restricted: { label: '受限', color: 'var(--v-warning)' },
+  restricted: { label: '受限', color: 'var(--v-primary)' },
   invalid: { label: '失效', color: 'var(--v-danger)' },
   error: { label: '异常', color: 'var(--v-warning)' },
   unknown: { label: '未知', color: 'var(--v-info)' },
@@ -240,18 +240,19 @@ function scheduleReload() {
 }
 
 /**
- * 与凭据管理同一套批量验证：打开前取全量凭据与插件，作用范围是全部凭据（不受凭据页
- * 当前筛选影响）；对话框本身与凭据管理共用 BatchVerifyDialog。
+ * 与凭据页内联的批量验证同一套语义：打开前取候选清单（只含 id / 名称 / 类型 / 分组 / 状态）
+ * 与插件，作用范围是全部凭据（不受凭据页当前筛选影响）；对话框按页渲染候选。
  */
 async function openBatchVerify() {
   if (vaultStore.batch.running || batchLoading.value) return
   batchLoading.value = true
   try {
-    const [rows] = await Promise.all([
-      api.listCredentials({}),
+    const [res] = await Promise.all([
+      api.listCredentialCandidates({}),
       vaultStore.ensurePlugins(),
     ])
-    batchCandidates.value = Array.isArray(rows) ? rows : []
+    // 2 万条全量已装饰行约 8.5MB；候选清单只下发展示所需字段（约 2.7MB）。
+    batchCandidates.value = Array.isArray(res && res.items) ? res.items : []
     batchVisible.value = true
   } catch (err) {
     ElMessage.error(err.message || '加载凭据列表失败')

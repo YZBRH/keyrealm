@@ -1,12 +1,13 @@
 <script setup>
 /**
- * 批量验证对话框（凭据管理 / 仪表盘共用）。
+ * 批量验证对话框（仪表盘使用；与凭据页内联的批量验证同一套选择 / 参数语义）。
  *
- * 行为与凭据管理原来的「批量验证」完全一致：列出候选凭据、默认全选可批量验证的条目、
- * 回填并发数 / 超时（随时可改，点「验证」时随后端保存），点按钮后走同一个
- * `vaultStore.batchVerify('all', …, ids, concurrency, timeout)`，进度横幅由 AppLayout 统一展示。
+ * 列出候选凭据、默认全选可批量验证的条目、回填并发数 / 超时（随时可改，点「验证」时
+ * 随后端保存），点按钮后走同一个 `vaultStore.batchVerify('all', …, ids, concurrency,
+ * timeout)`，进度横幅由 AppLayout 统一展示。
  *
- * `candidates` 由父组件决定范围：凭据管理传当前筛选后的列表；仪表盘传全量凭据。
+ * `candidates` 由父组件决定范围：仪表盘传全量候选清单。
+ * 候选行只含 id / 名称 / 类型 / 分组 / 状态，按每页 100 行渲染，勾选状态跨页保留。
  */
 import { computed, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
@@ -29,10 +30,15 @@ const visible = computed({
 })
 
 const pickedIds = ref([])
+const page = ref(1)
 const concurrency = ref(8)
 const timeout = ref(20)
 const limits = ref({ concurrency_range: [1, 32], timeout_range: [5, 300] })
 const starting = ref(false)
+
+// 候选清单可能有 2 万条：一次建 2 万个复选框会让主线程停 6~10 秒。
+// 固定每页 100 行渲染，勾选状态仍按 id 跨页保留（Set 判定，不做 O(n²) 的 includes）。
+const PAGE_SIZE = 100
 
 const batchRunning = computed(() => vaultStore.batch.running)
 
@@ -58,13 +64,38 @@ function typeLabel(type) {
 const pickable = computed(() =>
   props.candidates.filter((row) => canBatchVerify(row.credential_type)))
 
+// 分页渲染：页大小固定；页数至少 1（空列表也显示第 1 页）。
+const pageCount = computed(
+  () => Math.max(1, Math.ceil(props.candidates.length / PAGE_SIZE)))
+const pageRows = computed(() => {
+  const start = (Math.max(1, page.value) - 1) * PAGE_SIZE
+  return props.candidates.slice(start, start + PAGE_SIZE)
+})
+
+// 逐行用 Set 判定是否勾选：ElCheckboxGroup 的 isChecked 会对整个 modelValue 做
+// map+includes，2 万个 id × 每页 100 行就是数亿次操作。
+const pickedSet = computed(() => new Set(pickedIds.value))
+
 const allChecked = computed(
   () => pickable.value.length > 0 && pickedIds.value.length === pickable.value.length)
 const indeterminate = computed(
   () => pickedIds.value.length > 0 && pickedIds.value.length < pickable.value.length)
 
+/** 全选 / 取消全选作用于**全部候选**（跨页），只选可批量验证的条目。 */
 function selectAll(checked) {
   pickedIds.value = checked ? pickable.value.map((row) => row.id) : []
+}
+
+/** 勾选 / 取消一条；逐条改数组而不是整体替换。 */
+function toggleRow(id, checked) {
+  const current = pickedIds.value
+  const has = pickedSet.value.has(id)
+  if (checked && !has) pickedIds.value = [...current, id]
+  else if (!checked && has) pickedIds.value = current.filter((item) => item !== id)
+}
+
+function setPage(next) {
+  page.value = Math.min(Math.max(1, next), pageCount.value)
 }
 
 function loadOptions() {
@@ -83,10 +114,16 @@ watch(
   () => props.modelValue,
   (open) => {
     if (!open) return
+    page.value = 1
     pickedIds.value = pickable.value.map((row) => row.id)
     loadOptions()
   },
 )
+
+// 候选范围变化（重新打开 / 父组件替换清单）时把页码收回到有效区间。
+watch(pageCount, (count) => {
+  if (page.value > count) page.value = count
+})
 
 async function start() {
   const ids = [...pickedIds.value]
@@ -147,16 +184,17 @@ async function start() {
     </div>
 
     <div class="pick-list">
-      <el-checkbox-group v-model="pickedIds">
+      <div>
         <div
-          v-for="row in candidates"
+          v-for="row in pageRows"
           :key="row.id"
           class="pick-row"
           :class="{ 'is-disabled': !canBatchVerify(row.credential_type) }"
         >
           <el-checkbox
-            :value="row.id"
+            :model-value="pickedSet.has(row.id)"
             :disabled="batchRunning || !canBatchVerify(row.credential_type)"
+            @change="(checked) => toggleRow(row.id, checked)"
           >
             <span class="pick-name">{{ row.name }}</span>
             <span class="pick-type text-muted">{{ typeLabel(row.credential_type) }}</span>
@@ -165,12 +203,17 @@ async function start() {
             {{ isPluginEnabled(row.credential_type) ? '需手动验证' : '插件已禁用' }}
           </el-tag>
         </div>
-      </el-checkbox-group>
+      </div>
       <el-empty
         v-if="!candidates.length"
         description="暂无可验证的凭据"
         :image-size="60"
       />
+      <div v-if="candidates.length > PAGE_SIZE" class="pick-pager">
+        <el-button size="small" :disabled="page <= 1" @click="setPage(page - 1)">上一页</el-button>
+        <span class="text-muted">第 {{ page }} / {{ pageCount }} 页</span>
+        <el-button size="small" :disabled="page >= pageCount" @click="setPage(page + 1)">下一页</el-button>
+      </div>
     </div>
 
     <template #footer>
@@ -228,6 +271,18 @@ async function start() {
   padding: 4px 10px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px;
+}
+
+.pick-pager {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  padding: 8px 0 4px;
+  background: var(--el-bg-color);
+  border-top: 1px solid var(--el-border-color-lighter);
 }
 
 .pick-row {

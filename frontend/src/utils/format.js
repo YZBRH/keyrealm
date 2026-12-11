@@ -74,7 +74,8 @@ export function statusTagType(status) {
     case 'valid':
       return 'success'
     case 'restricted':
-      return 'warning'
+      // 受限 ≠ 异常：用蓝色（primary）与「异常」的黄色 warning 区分开
+      return 'primary'
     case 'invalid':
       return 'danger'
     case 'error':

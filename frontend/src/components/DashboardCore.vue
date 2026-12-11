@@ -407,7 +407,7 @@ onBeforeUnmount(() => {
 }
 
 .core-ring-seg.is-valid { stroke: var(--v-success); }
-.core-ring-seg.is-restricted { stroke: var(--v-warning); opacity: 0.8; }
+.core-ring-seg.is-restricted { stroke: var(--v-primary); opacity: 0.9; }
 .core-ring-seg.is-invalid { stroke: var(--v-danger); }
 .core-ring-seg.is-error { stroke: var(--v-warning); }
 .core-ring-seg.is-unknown { stroke: var(--v-info); opacity: 0.65; }
