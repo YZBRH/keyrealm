@@ -11,6 +11,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import sys
@@ -28,9 +29,14 @@ DEFAULT_LEVEL = "INFO"
 _MAX_BYTES = 1_000_000   # 单个日志文件上限 ~1MB
 _BACKUP_COUNT = 5        # 保留 5 个轮转备份（.log.1 ~ .log.5）
 
-# read_logs 的解析缓存：key=(mtime_ns, size)，value=[(原始行列表, 小写整条文本)]
+# read_logs 的解析缓存：key=(文件路径, mtime_ns, size)，value=[(原始行列表, 小写整条文本)]
 _records_cache_key = None
 _records_cache: list[tuple[list[str], str]] = []
+# 增量解析状态：已消费到的字节偏移、末尾未完整行（无换行结尾）的偏移与文本、
+# 以及文件头前 N 字节的摘要（用于确认旧前缀未被替换）。
+_records_state: dict | None = None
+
+_HEAD_PROBE = 4096  # 前缀校验读取的字节数
 
 _FMT = "%(asctime)s [%(levelname)s] %(name)s: %(message)s"
 _DATEFMT = "%Y-%m-%d %H:%M:%S"
@@ -102,38 +108,161 @@ def log_file_path() -> str:
     return str(LOG_FILE)
 
 
+def _head_digest(data: bytes) -> bytes:
+    """文件头摘要，用于增量解析前确认旧前缀（最多 4KB）未被替换。"""
+    return hashlib.blake2b(data, digest_size=16).digest()
+
+
+def _parse_lines_into(lines, records: list[tuple[list[str], str]]) -> None:
+    """把若干行按「时间戳起始行」归并进已有记录列表。
+
+    续行（traceback 等）追加到上一条记录；每条记录的搜索用小写文本只在记录
+    结束时重算一次，避免逐行重复 join。
+    """
+    dirty = False
+    for ln in lines:
+        if _LINE_RE.match(ln) or not records:
+            if dirty:
+                rec = records[-1][0]
+                records[-1] = (rec, "\n".join(rec).lower())
+                dirty = False
+            records.append(([ln], ln.lower()))
+        else:
+            records[-1][0].append(ln)
+            dirty = True
+    if dirty:
+        rec = records[-1][0]
+        records[-1] = (rec, "\n".join(rec).lower())
+
+
+def _drop_incomplete_tail(records: list[tuple[list[str], str]],
+                          state: dict) -> None:
+    """增量解析前，先撤掉上次把「末尾无换行行」当成完整行解析出的结果。
+
+    该行接下来会与新写入的字节拼成一行重新解析，避免重复或截断。
+    """
+    tail_text = state.get("tail_text")
+    if not tail_text or not records:
+        return
+    rec = records[-1][0]
+    if rec and rec[-1] == tail_text:
+        rec.pop()
+    if rec:
+        records[-1] = (rec, "\n".join(rec).lower())
+    else:
+        records.pop()
+
+
+def _make_state(raw: bytes, offset: int, head_len: int,
+                head_hash: bytes) -> dict:
+    """根据已消费的原始字节计算增量状态（偏移、末尾未完整行、头部摘要）。"""
+    if raw.endswith(b"\n"):
+        tail_offset = offset
+        tail_bytes = b""
+    else:
+        nl = raw.rfind(b"\n")
+        tail_offset = offset - (len(raw) - (nl + 1))
+        tail_bytes = raw[nl + 1:]
+    return {
+        "offset": offset,
+        "tail_offset": tail_offset,
+        "tail_text": tail_bytes.decode("utf-8", errors="replace") if tail_bytes else "",
+        "head_len": head_len,
+        "head_hash": head_hash,
+    }
+
+
+def _full_parse() -> list[tuple[list[str], str]]:
+    """全量读取并解析当前日志文件，同时重建增量状态。"""
+    global _records_state
+    raw = LOG_FILE.read_bytes()
+    text = raw.decode("utf-8", errors="replace")
+    records: list[tuple[list[str], str]] = []
+    _parse_lines_into(text.splitlines(), records)
+    head_len = min(_HEAD_PROBE, len(raw))
+    _records_state = _make_state(
+        raw, len(raw), head_len, _head_digest(raw[:head_len])
+    )
+    return records
+
+
+def _incremental_parse(prev_key, stat) -> list[tuple[list[str], str]] | None:
+    """文件仅增长且旧前缀未变时，只解析新增字节；不满足条件返回 None。"""
+    global _records_state
+    state = _records_state
+    if state is None or prev_key is None:
+        return None
+    if prev_key[0] != str(LOG_FILE):
+        return None
+    # 只增长（size 严格变大）且 mtime 未回退；否则可能是截断/轮转替换。
+    if stat.st_size <= prev_key[2] or stat.st_mtime_ns < prev_key[1]:
+        return None
+    if state["offset"] > stat.st_size:
+        return None
+
+    try:
+        with LOG_FILE.open("rb") as fh:
+            head_len = state["head_len"]
+            head = fh.read(head_len)
+            if len(head) != head_len or _head_digest(head) != state["head_hash"]:
+                return None  # 前缀被改，疑似同大小替换，回退全量
+            fh.seek(state["tail_offset"])
+            raw = fh.read()
+    except OSError:
+        return None
+    if not raw:
+        return None
+
+    # 先浅拷贝记录列表，并复制最后一条的行列表：解析中途出错也不污染旧缓存。
+    records = list(_records_cache)
+    if records:
+        rec = list(records[-1][0])
+        records[-1] = (rec, records[-1][1])
+    _drop_incomplete_tail(records, state)
+    _parse_lines_into(raw.decode("utf-8", errors="replace").splitlines(), records)
+
+    _records_state = _make_state(
+        raw, state["tail_offset"] + len(raw), state["head_len"], state["head_hash"]
+    )
+    return records
+
+
 def _load_records() -> list[tuple[list[str], str]]:
-    """读取并缓存日志记录：文件未变化（mtime/size 相同）时直接复用解析结果。
+    """读取并缓存日志记录；文件只增长时做增量解析。
+
+    - 文件未变化（路径/mtime/size 相同）：直接复用解析结果；
+    - 文件变大且 mtime 未回退、前 4KB 摘要一致：从上次偏移继续解析新增行，
+      跨块的行（续行/traceback、末尾未写完的行）会正确拼接到上一条；
+    - 文件缩小、mtime 回退、前缀不符或轮转替换：回退全量解析。
 
     自动刷新每 5–60 秒就会读一次；日志文件通常几秒才变一次，缓存能省掉重复的
-    整文件读取、splitlines 与逐条正则解析。轮转后文件路径/大小变化会自然失效。
+    整文件读取、splitlines 与逐条正则解析，增量路径则把「追加几行」的成本从
+    整文件重解析降到只解析新增部分。
     """
-    global _records_cache_key, _records_cache
+    global _records_cache_key, _records_cache, _records_state
     try:
         stat = LOG_FILE.stat()
         key = (str(LOG_FILE), stat.st_mtime_ns, stat.st_size)
     except OSError:
         _records_cache_key = None
         _records_cache = []
+        _records_state = None
         return []
     if key == _records_cache_key:
         return _records_cache
+
+    incremental = _incremental_parse(_records_cache_key, stat)
+    if incremental is not None:
+        _records_cache = incremental
+        _records_cache_key = key
+        return _records_cache
+
     try:
-        text = LOG_FILE.read_text(encoding="utf-8", errors="replace")
+        _records_cache = _full_parse()
     except OSError:
         return _records_cache if _records_cache else []
-
-    records: list[list[str]] = []
-    for ln in text.splitlines():
-        if _LINE_RE.match(ln) or not records:
-            records.append([ln])
-        else:
-            records[-1].append(ln)
-    # 预先把整条记录拼成小写文本，搜索时不必每次重新 join
-    cached = [(rec, "\n".join(rec).lower()) for rec in records]
     _records_cache_key = key
-    _records_cache = cached
-    return cached
+    return _records_cache
 
 
 def read_logs(limit: int = 200, level: str | None = None,
@@ -166,7 +295,7 @@ def read_logs(limit: int = 200, level: str | None = None,
 
 def clear_logs() -> None:
     """清空当前日志文件与全部轮转备份（显式枚举，不用通配符）。"""
-    global _records_cache_key, _records_cache
+    global _records_cache_key, _records_cache, _records_state
     root = logging.getLogger()
     # 先摘掉并关闭文件 handler，避免 Windows 下句柄占用导致清空后写入错位
     file_handlers = [
@@ -188,6 +317,7 @@ def clear_logs() -> None:
         # 无论清空是否完全成功，都让解析缓存失效，避免继续展示旧内容
         _records_cache_key = None
         _records_cache = []
+        _records_state = None
         # 重新挂回文件 handler，保持后续日志继续写入
         if file_handlers or _configured:
             fmt = logging.Formatter(_FMT, _DATEFMT)

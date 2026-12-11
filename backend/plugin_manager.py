@@ -28,6 +28,7 @@ import json
 import re
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -111,11 +112,37 @@ _plugin_list_cache: Optional[list[dict]] = None
 # 构建与失效共用一把锁：sync_plugins 在另一个线程清缓存时，不能把过期列表重新填回去。
 _plugin_list_lock = threading.Lock()
 
+# ── 验证热路径的解析缓存 ───────────────────────────────────
+# 批量验证对每条凭据都会走一遍「按凭据解析代理 + 解析 TLS 版本 + 结果净化」。同一
+# credential_type、且凭据自身没有覆盖代理/TLS 时，这几步解析的是同一份全局/预设设置，
+# 每条要额外查十几次 DB、解析多份 JSON；而一次批量里成百上千条凭据的解析结果完全相同。
+#
+# 因此在这里按「解析输入」缓存结果：
+#   - **全局代理 id 与环境变量参与缓存键**：改了立即失效，不必等 TTL；
+#   - 预设默认值的写入口在 ``preset_store``，本模块无法精准失效 → 用短 TTL 兜底；
+#   - ``sync_plugins``（插件装卸 / 启停 / 类别变化）整块清空。
+#
+# 只复用「解析结果」，不碰解析优先级本身，也不缓存解锁密钥。
+_SCOPE_CACHE_TTL = 1.0
+_scope_cache: dict[tuple, tuple] = {}
+_scope_cache_lock = threading.Lock()
+
+# 结果净化用的插件记录（只为拿 fields_schema）。记录只在 sync_plugins 里写入，所以按代际
+# 失效即可（sync_plugins 整块清空，语义精确）。value 允许是 {}（插件不存在）。
+_redact_record_cache: dict[str, dict] = {}
+
 
 def _invalidate_plugin_list_cache() -> None:
     global _plugin_list_cache
     with _plugin_list_lock:
         _plugin_list_cache = None
+
+
+def _invalidate_resolution_caches() -> None:
+    """清空验证热路径缓存（插件装卸 / 启停 / 类别变化时调用）。"""
+    with _scope_cache_lock:
+        _scope_cache.clear()
+    _redact_record_cache.clear()
 
 
 def _read_disabled() -> set[str]:
@@ -445,6 +472,7 @@ def sync_plugins(*, load_modules: bool = True):
     **只读镜像**，不参与任何功能判定（真正的闸门是 get_module）。
     """
     _invalidate_plugin_list_cache()
+    _invalidate_resolution_caches()
     _icon_image_cache.clear()
     _icon_lift_cache.clear()
     _category_icon_cache.clear()
@@ -623,7 +651,8 @@ def get_module(credential_type: str) -> Optional[Any]:
     return _loaded_modules[credential_type]
 
 
-def _log_proxy_outlet(what: str, credential_type: str, resolved, data: dict = None) -> None:
+def _log_proxy_outlet(what: str, credential_type: str, resolved, data: dict = None,
+                      precomputed: Optional[tuple] = None) -> None:
     """记下本次调用**实际生效的出口**（直连 / 哪个代理）。
 
     为什么值得专门记一行：凭据里写着「用代理 #1」、实际却直连，这种错配在界面上
@@ -631,18 +660,39 @@ def _log_proxy_outlet(what: str, credential_type: str, resolved, data: dict = No
     这行日志是唯一的抓手。``resolved`` 就是 ``credential_proxy_scope`` yield 出来的解析结果。
 
     引用的代理**已不存在**时升级成 WARNING——那是静默降级成直连的最常见原因。
+
+    ``precomputed`` 是 ``(missing, outlet_text)``：作用域缓存已经算过时直接复用，
+    避免每条凭据再查一遍继承链（见 ``_scope_bundle``）。
     """
     try:
-        missing = proxy_store.missing_proxy_ref(data or {}, credential_type)
+        if precomputed is not None:
+            missing, outlet_text = precomputed
+        else:
+            missing = proxy_store.missing_proxy_ref(data or {}, credential_type)
+            outlet_text = None
         if missing is not None:
             _log.warning("%s %s：引用的代理 #%s **已不存在**，已回落直连"
                          "（请到「系统设置 → 网络与代理」重新选择，或改预设）",
                          what, credential_type, missing)
             return
-        _log.info("%s %s：代理出口 = %s", what, credential_type,
-                  proxy_store.describe_outlet(resolved))
+        if outlet_text is None:
+            outlet_text = proxy_store.describe_outlet(resolved)
+        _log.info("%s %s：代理出口 = %s", what, credential_type, outlet_text)
     except Exception:  # noqa: BLE001 - 记日志绝不能影响调用本身
         pass
+
+
+def _plugin_record_for_redact(credential_type: str) -> dict:
+    """取净化要用的插件记录（只为 ``fields_schema``），按代际缓存。
+
+    记录只在 ``sync_plugins`` 里写入/删除，缓存由 ``_invalidate_resolution_caches`` 清空，
+    所以不会读到过期字段表；批量验证里省掉每条一次 ``get_plugin_by_type``（SQL + JSON）。
+    """
+    record = _redact_record_cache.get(credential_type)
+    if record is None:
+        record = db.get_plugin_by_type(credential_type) or {}
+        _redact_record_cache[credential_type] = record
+    return record
 
 
 def _redact_result(credential_type: str, data: dict, result: VerifyResult) -> VerifyResult:
@@ -653,7 +703,7 @@ def _redact_result(credential_type: str, data: dict, result: VerifyResult) -> Ve
     ``status_detail``**——不在这里净化，插件经 ``body_snippet`` / ``str(exc)`` 原样带出的
     上游响应（部分服务的密钥就在 URL query 里）就会持久化到磁盘。
     """
-    record = db.get_plugin_by_type(credential_type) or {}
+    record = _plugin_record_for_redact(credential_type)
     secrets = redact.secrets_of(record.get("fields_schema"), data, credential_type=credential_type)
     if not secrets:
         return result
@@ -672,14 +722,67 @@ def _log_tls_policy(what: str, credential_type: str, resolved) -> None:
         pass
 
 
+def _scope_bundle(credential_type: str, data: dict) -> tuple:
+    """解析「本次调用该用的代理 + TLS 版本」，并顺带拿到出口日志所需的两个派生值。
+
+    返回 ``(proxy_resolved, tls_resolved, missing_ref, outlet_text)``。结果按解析输入做进程内
+    短 TTL 缓存（见模块顶部 ``_scope_cache`` 的说明）——批量验证里同一插件、同样代理/TLS
+    选择的凭据只真正解析一次。解析优先级仍完全由 ``proxy_store`` / ``tls_store`` 决定。
+
+    ``missing_ref`` / ``outlet_text`` 只是给日志用的派生值：这里一并算好并随缓存复用，
+    避免 ``_log_proxy_outlet`` 每条又跑一遍继承链。它们解析失败绝不能影响验证本身，故
+    两者的异常在此吞掉（与原先 ``_log_proxy_outlet`` 的 try/except 一致）。
+    """
+    data = data or {}
+    mode = str(data.get(proxy_store.KEY_MODE) or "").strip().lower()
+    own_id = str(data.get(proxy_store.KEY_ID) or "")
+    own_tls = str(data.get(tls_store.KEY) or "")
+
+    # 全局代理 id 与环境变量参与缓存键：改全局代理 / 换环境变量后立即失效。读一次
+    # ``get_setting`` 是这里唯一保留的每条 DB 查询（远少于缓存前那十几次）。
+    global_id = db.get_setting(proxy_store.SETTING_GLOBAL_ID, "") or ""
+    env_proxy = proxy_store.env_url() or ""
+
+    key = (credential_type, mode, own_id, own_tls, global_id, env_proxy)
+    now = time.monotonic()
+    hit = _scope_cache.get(key)
+    if hit is not None and now - hit[0] < _SCOPE_CACHE_TTL:
+        return hit[1], hit[2], hit[3], hit[4]
+
+    proxy_resolved = proxy_store.resolve_credential_proxy(data, credential_type)
+    tls_resolved = tls_store.resolve(data, credential_type)
+    try:
+        missing_ref = proxy_store.missing_proxy_ref(data, credential_type)
+        outlet_text = proxy_store.describe_outlet(proxy_resolved)
+    except Exception:  # noqa: BLE001 - 日志派生值不能影响验证本身
+        missing_ref, outlet_text = None, None
+
+    with _scope_cache_lock:
+        if len(_scope_cache) >= 2048:     # 容量护栏：异常场景下别无限增长
+            _scope_cache.clear()
+        _scope_cache[key] = (now, proxy_resolved, tls_resolved, missing_ref, outlet_text)
+    return proxy_resolved, tls_resolved, missing_ref, outlet_text
+
+
 @contextlib.contextmanager
 def _credential_scopes(credential_type: str, data: dict, what: str):
-    """代理 + TLS 版本两个作用域收在一处并统一记日志。会联网的插件调用都应包在这里。"""
-    with proxy_store.credential_proxy_scope(data, credential_type) as outlet:
-        with tls_store.credential_tls_scope(data, credential_type) as tls_ver:
-            _log_proxy_outlet(what, credential_type, outlet, data)
-            _log_tls_policy(what, credential_type, tls_ver)
-            yield
+    """代理 + TLS 版本两个作用域收在一处并统一记日志。会联网的插件调用都应包在这里。
+
+    作用域的实际进入仍是 ``vault_proxy_ctx.begin/end`` 与 ``vault_tls_ctx.begin/end``
+    （与 ``proxy_store.credential_proxy_scope`` 内部做法一致），只是解析结果可能命中
+    进程内缓存。
+    """
+    proxy_resolved, tls_resolved, missing_ref, outlet_text = _scope_bundle(credential_type, data)
+    proxy_token = proxy_store.ctx.begin(proxy_resolved)
+    tls_token = tls_store.ctx.begin(tls_resolved)
+    try:
+        _log_proxy_outlet(what, credential_type, proxy_resolved, data,
+                          precomputed=(missing_ref, outlet_text))
+        _log_tls_policy(what, credential_type, tls_resolved)
+        yield
+    finally:
+        tls_store.ctx.end(tls_token)
+        proxy_store.ctx.end(proxy_token)
 
 
 def verify_credential(credential_type: str, data: dict) -> VerifyResult:

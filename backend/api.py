@@ -1485,18 +1485,85 @@ def _dashboard_ts(value) -> Optional[datetime]:
     return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
+# 仪表盘认作「已知」的状态；其余一律归入 unknown（与前端 badge 一一对应）
+_DASH_STATUSES = ("valid", "restricted", "invalid", "error", "unknown")
+_DASH_NORM_STATUS_SQL = (
+    "CASE WHEN status IN ('valid','restricted','invalid','error','unknown') "
+    "THEN status ELSE 'unknown' END")
+
+
+def _dashboard_snapshot(now_iso: str) -> dict:
+    """在同一把锁内取齐仪表盘的全部聚合结果。
+
+    仪表盘与 ``database`` 共用同一连接：``PRAGMA journal_mode=WAL`` 下读取不阻塞写入，
+    但仍须串行化对同一 ``sqlite3.Connection`` 的访问，故复用其锁；一次持有锁执行完
+    全部查询，保证各指标（状态 / 新鲜度 / 类别 / 分组 / 风险 / 最近）来自同一快照，
+    不在中途被写入线程撕成互相矛盾的计数。
+    """
+    with db._lock:
+        conn = db.get_conn()
+        # 时间窗基准只算一次，SQL 里用浮点儒略日差比较（等价于 total_seconds()/86400）
+        now_jd = conn.execute("SELECT julianday(?) AS jd", (now_iso,)).fetchone()["jd"]
+        return {
+            "now_jd": now_jd,
+            "status": conn.execute(
+                f"SELECT {_DASH_NORM_STATUS_SQL} AS norm_status, COUNT(*) AS n "
+                "FROM credentials GROUP BY norm_status").fetchall(),
+            "freshness": conn.execute(
+                """SELECT CASE
+                       WHEN julianday(last_verified_at) IS NULL THEN 'never'
+                       WHEN ? - julianday(last_verified_at) <= 1.0 THEN 'day'
+                       WHEN ? - julianday(last_verified_at) <= 7.0 THEN 'week'
+                       WHEN ? - julianday(last_verified_at) <= 30.0 THEN 'month'
+                       ELSE 'older' END AS bucket, COUNT(*) AS n
+                   FROM credentials GROUP BY bucket""",
+                (now_jd, now_jd, now_jd)).fetchall(),
+            "aggregates": conn.execute(
+                f"""SELECT credential_type, group_id, {_DASH_NORM_STATUS_SQL} AS norm_status,
+                           COUNT(*) AS n, MAX(updated_at) AS latest
+                    FROM credentials GROUP BY credential_type, group_id, norm_status""").fetchall(),
+            "risks": conn.execute(
+                f"""WITH scored AS (
+                        SELECT id, name, credential_type, status_detail, last_verified_at,
+                               updated_at, julianday(last_verified_at) AS jd,
+                               {_DASH_NORM_STATUS_SQL} AS norm_status
+                        FROM credentials)
+                    SELECT id, name, credential_type, norm_status, status_detail,
+                           last_verified_at, updated_at, jd,
+                           CASE WHEN norm_status='invalid' THEN 0
+                                WHEN norm_status='error' THEN 1
+                                WHEN jd IS NULL THEN 2
+                                WHEN ? - jd > 7.0 THEN 3
+                                ELSE 9 END AS severity
+                    FROM scored
+                    WHERE norm_status IN ('invalid','error') OR jd IS NULL OR ? - jd > 7.0
+                    ORDER BY severity ASC, jd ASC, updated_at DESC
+                    LIMIT 12""",
+                (now_jd, now_jd)).fetchall(),
+            "recent": conn.execute(
+                f"""WITH scored AS (
+                        SELECT id, name, credential_type, last_verified_at, updated_at,
+                               {_DASH_NORM_STATUS_SQL} AS norm_status,
+                               julianday(last_verified_at) AS jd
+                        FROM credentials)
+                    SELECT id, name, credential_type, norm_status, last_verified_at
+                    FROM scored WHERE jd IS NOT NULL
+                    ORDER BY jd DESC, updated_at DESC
+                    LIMIT 8""").fetchall(),
+        }
+
+
 def dashboard_overview() -> dict:
     """仪表盘聚合数据：只读、无需解锁、不触发插件同步或网络请求。
 
-    取数原则：**只做一次 ``db.list_credentials()``** 再在内存里分组，避免按类别 / 分组
-    反复查询；插件、计划、任务、MCP / 代理 / TLS 都走现成的只读接口。
+    计数类指标（状态 / 新鲜度 / 类别 / 分组）交给 SQLite 分组聚合，风险队列与最近验证
+    用 ``LIMIT`` 只取前 N 行，避免把整表元数据读进 Python 再遍历排序；插件、计划、任务、
+    MCP / 代理 / TLS 都走现成的只读接口。
     返回体里不含 `data_plain` / 密文 / 敏感字段，顶层也没有字符串 ``error``
     （前端 ``call()`` 会把顶层 ``error`` 当失败抛出）。
     """
     now = datetime.now(timezone.utc)
     from . import anonymous
-    # 仪表盘只做聚合：不取凭据密文 / 明文，省掉整列传输与解析。
-    credentials = db.list_credentials(include_data=False)
     plugins = db.list_plugins()
     groups = db.list_groups()
     schedules = db.list_schedules()
@@ -1507,96 +1574,119 @@ def dashboard_overview() -> dict:
     for plugin in plugins:
         category_types.setdefault(plugin.get("category") or "", set()).add(
             plugin.get("credential_type") or "")
-    status_counts = {"valid": 0, "restricted": 0, "invalid": 0, "error": 0, "unknown": 0}
-    plugin_disabled = 0
+
+    # 时间窗基准只算一次，SQL 里用浮点儒略日差比较（与 Python 的 total_seconds()/86400 等价）
+    snapshot = _dashboard_snapshot(now.isoformat())
+    now_jd = snapshot["now_jd"]
+
+    status_counts = {name: 0 for name in _DASH_STATUSES}
+    for row in snapshot["status"]:
+        status_counts[row["norm_status"]] += int(row["n"])
+    total = sum(status_counts.values())
+
     freshness = {"never": 0, "day": 0, "week": 0, "month": 0, "older": 0}
+    for row in snapshot["freshness"]:
+        freshness[row["bucket"]] += int(row["n"])
+
     categories: dict[str, dict] = {}
+    cat_last: dict[str, str] = {}
     group_counts: dict[Any, dict] = {}
-    recent: list[dict] = []
-    risks: list[dict] = []
+    group_last: dict[Any, str] = {}
+    plugin_disabled = 0
+    # 一次分组同时产出「类别 / 分组」两条维度；MAX(updated_at) 用于在计数相同时
+    # 还原「首个出现项」的原始顺序（原实现按 updated_at DESC 遍历整表）。
+    for row in snapshot["aggregates"]:
+        status = row["norm_status"]
+        count = int(row["n"])
+        latest = row["latest"] or ""
+        plugin = plugin_map.get(row["credential_type"]) or {}
+        if not bool(plugin.get("enabled", 1)):
+            plugin_disabled += count
 
-    for cred in credentials:
-        status = str(cred.get("status") or "unknown")
-        if status not in status_counts:
-            status = "unknown"
-        status_counts[status] += 1
-
-        plugin = plugin_map.get(cred.get("credential_type")) or {}
-        enabled = bool(plugin.get("enabled", 1))
-        if not enabled:
-            plugin_disabled += 1
         category_key = plugin.get("category") or ""
-        bucket = categories.setdefault(category_key or "_", {
-            "category": category_key,
-            "name": plugin.get("category_name") or "未分类",
-            "types": sorted(t for t in category_types.get(category_key or "", set()) if t),
-            "count": 0, "valid": 0, "restricted": 0, "invalid": 0, "error": 0, "unknown": 0,
-        })
-        bucket["count"] += 1
-        bucket[status] += 1
-
-        group_id = cred.get("group_id")
-        group_bucket = group_counts.setdefault(group_id, {
-            "id": group_id, "name": cred.get("group_name") or "未分组",
-            "color": "", "count": 0, "valid": 0, "restricted": 0, "invalid": 0, "error": 0, "unknown": 0,
-        })
-        group_bucket["count"] += 1
-        group_bucket[status] += 1
-
-        verified_at = _dashboard_ts(cred.get("last_verified_at"))
-        age_days = None if verified_at is None else (now - verified_at).total_seconds() / 86400
-        if verified_at is None:
-            freshness["never"] += 1
-        elif age_days <= 1:
-            freshness["day"] += 1
-        elif age_days <= 7:
-            freshness["week"] += 1
-        elif age_days <= 30:
-            freshness["month"] += 1
-        else:
-            freshness["older"] += 1
-
-        if verified_at is not None:
-            recent.append({
-                "id": cred.get("id"), "name": cred.get("name") or "",
-                "credential_type": cred.get("credential_type") or "",
-                "status": status, "at": cred.get("last_verified_at"),
-            })
-
-        detail = cred.get("status_detail") or {}
-        message = str(detail.get("message") or "").strip() if isinstance(detail, dict) else ""
-        if status == "invalid":
-            reason, severity = message or "校验失败", 0
-        elif status == "error":
-            reason, severity = message or "验证异常", 1
-        elif verified_at is None:
-            reason, severity = "从未验证", 2
-        elif age_days > 7:
-            reason, severity = f"已 {int(age_days)} 天未验证", 3
-        else:
-            reason, severity = "", 9
-        if severity < 9:
-            risks.append({
-                "id": cred.get("id"), "name": cred.get("name") or "",
-                "credential_type": cred.get("credential_type") or "",
+        cat_id = category_key or "_"
+        bucket = categories.get(cat_id)
+        if bucket is None:
+            bucket = categories[cat_id] = {
                 "category": category_key,
-                "category_name": plugin.get("category_name") or "未分类",
-                "status": status,
-                "last_verified_at": cred.get("last_verified_at"),
-                "reason": reason,
-                "severity": severity,
-                "plugin_enabled": enabled,
-            })
+                "name": plugin.get("category_name") or "未分类",
+                "types": sorted(t for t in category_types.get(category_key or "", set()) if t),
+                "count": 0, "valid": 0, "restricted": 0, "invalid": 0, "error": 0, "unknown": 0,
+            }
+        bucket["count"] += count
+        bucket[status] += count
+        if latest > cat_last.get(cat_id, ""):
+            cat_last[cat_id] = latest
+
+        group_id = row["group_id"]
+        group_bucket = group_counts.get(group_id)
+        if group_bucket is None:
+            group_bucket = group_counts[group_id] = {
+                "id": group_id, "name": "未分组",
+                "color": "", "count": 0, "valid": 0, "restricted": 0, "invalid": 0, "error": 0, "unknown": 0,
+            }
+        group_bucket["count"] += count
+        group_bucket[status] += count
+        if latest > group_last.get(group_id, ""):
+            group_last[group_id] = latest
 
     for group in groups:
-        if group.get("id") in group_counts:
-            group_counts[group["id"]]["color"] = group.get("color") or ""
-            group_counts[group["id"]]["name"] = group.get("name") or "未分组"
+        bucket = group_counts.get(group.get("id"))
+        if bucket is not None:
+            bucket["color"] = group.get("color") or ""
+            bucket["name"] = group.get("name") or "未分组"
 
-    risks.sort(key=lambda item: (item["severity"], _dashboard_ts(item.get("last_verified_at"))
-                                 or datetime.min.replace(tzinfo=timezone.utc)))
-    recent.sort(key=lambda item: _dashboard_ts(item.get("at"))
-                or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
+    # 风险队列：只取 severity<9 的前 12 行。severity 与 SQL 排序保持与原 Python 版一致：
+    # invalid(0) → error(1) → 从未验证(2) → 超过 7 天(3)，同级按时间升序、同时间按原表顺序。
+    risks: list[dict] = []
+    for row in snapshot["risks"]:
+        severity = int(row["severity"])
+        plugin = plugin_map.get(row["credential_type"]) or {}
+        detail = row["status_detail"]
+        try:
+            detail = json.loads(detail or "{}")
+        except (TypeError, ValueError):
+            detail = {}
+        message = str(detail.get("message") or "").strip() if isinstance(detail, dict) else ""
+        if severity == 0:
+            reason = message or "校验失败"
+        elif severity == 1:
+            reason = message or "验证异常"
+        elif severity == 2:
+            reason = "从未验证"
+        else:
+            verified_at = _dashboard_ts(row["last_verified_at"])
+            age_days = ((now - verified_at).total_seconds() / 86400
+                        if verified_at is not None else (now_jd - row["jd"]))
+            reason = f"已 {int(age_days)} 天未验证"
+        risks.append({
+            "id": row["id"], "name": row["name"] or "",
+            "credential_type": row["credential_type"] or "",
+            "category": plugin.get("category") or "",
+            "category_name": plugin.get("category_name") or "未分类",
+            "status": row["norm_status"],
+            "last_verified_at": row["last_verified_at"],
+            "reason": reason,
+            "severity": severity,
+            "plugin_enabled": bool(plugin.get("enabled", 1)),
+        })
+
+    # 最近验证：验证时间倒序取前 8 行（解析不了的时间归「从未验证」，不进本列表）
+    recent: list[dict] = []
+    for row in snapshot["recent"]:
+        recent.append({
+            "id": row["id"], "name": row["name"] or "",
+            "credential_type": row["credential_type"] or "",
+            "status": row["norm_status"], "at": row["last_verified_at"],
+        })
+
+    # 计数相同时用「首个出现项」的 updated_at 还原原插入顺序（Python 排序是稳定的）
+    category_items = list(categories.values())
+    category_items.sort(key=lambda item: cat_last.get(item["category"] or "_", ""), reverse=True)
+    category_items.sort(key=lambda item: item["count"], reverse=True)
+    group_items = list(group_counts.values())
+    group_items.sort(key=lambda item: group_last.get(item["id"], ""), reverse=True)
+    group_items.sort(key=lambda item: item["count"], reverse=True)
 
     running_tasks = [t for t in task_items if t.get("status") == "running"]
     next_runs = [
@@ -1612,7 +1702,6 @@ def dashboard_overview() -> dict:
     except Exception:  # noqa: BLE001 - 仪表盘不能因代理链异常整页失败
         proxy_count, proxy_display = 0, ""
 
-    total = len(credentials)
     valid = status_counts["valid"]
     return {
         "ok": True,
@@ -1628,8 +1717,8 @@ def dashboard_overview() -> dict:
         "health": {"rate": (valid / total) if total else 0.0, "valid": valid, "total": total},
         "status": {**status_counts, "plugin_disabled": plugin_disabled},
         "freshness": freshness,
-        "categories": sorted(categories.values(), key=lambda item: item["count"], reverse=True),
-        "groups": sorted(group_counts.values(), key=lambda item: item["count"], reverse=True),
+        "categories": category_items,
+        "groups": group_items,
         "risks": risks[:12],
         "recent": recent[:8],
         "tasks": {

@@ -2270,16 +2270,21 @@ onMounted(async () => {
       <h2 class="section-title">凭据管理</h2>
       <span class="text-muted">共 {{ totalCount }} 条</span>
       <div class="spacer" />
-      <el-select v-model="sortField" class="sort-field" :prefix-icon="Sort">
+      <el-select v-model="sortField" class="sort-field" :prefix-icon="Sort" :persistent="false">
         <el-option v-for="opt in SORT_FIELDS" :key="opt.value" :label="opt.label" :value="opt.value" />
       </el-select>
-      <el-select v-model="sortDir" class="sort-dir">
+      <el-select v-model="sortDir" class="sort-dir" :persistent="false">
         <el-option v-for="opt in SORT_DIRS" :key="opt.value" :label="opt.label" :value="opt.value" />
       </el-select>
-      <el-select v-model="rowLines" class="row-lines" title="行高">
+      <el-select v-model="rowLines" class="row-lines" title="行高" :persistent="false">
         <el-option v-for="opt in ROW_LINES_OPTIONS" :key="opt.value" :label="opt.label" :value="opt.value" />
       </el-select>
-      <el-popover placement="bottom-end" :width="200" trigger="click">
+      <el-popover
+        placement="bottom-end"
+        :width="200"
+        trigger="click"
+        :persistent="false"
+      >
         <template #reference>
           <el-button :icon="SetUp">列设置</el-button>
         </template>
@@ -2323,6 +2328,7 @@ onMounted(async () => {
           class="filter-search"
         />
         <el-select
+          :persistent="false"
           v-model="filters.group_id"
           placeholder="全部分组"
           clearable
@@ -2334,7 +2340,7 @@ onMounted(async () => {
         >
           <el-option v-for="option in groupOptions" :key="option.value" :label="option.label" :value="option.value" />
         </el-select>
-        <el-select v-model="filters.status" placeholder="全部状态" clearable class="filter-item" @change="applyFilters">
+        <el-select v-model="filters.status" placeholder="全部状态" clearable class="filter-item" :persistent="false" @change="applyFilters">
           <el-option v-for="option in statusOptions" :key="option.value" :label="option.label" :value="option.value" />
         </el-select>
         <el-button text @click="resetFilters">重置</el-button>
@@ -2348,6 +2354,7 @@ onMounted(async () => {
                两种形态混在一处很难看。单位放外面，两种来源的显示就一致了。 -->
           <span class="pager-unit">每页</span>
           <el-select
+            :persistent="false"
             v-model="pageSize"
             class="pager-size"
             title="可选择预设值，也可直接输入自定义条数"
@@ -2553,47 +2560,40 @@ onMounted(async () => {
               <div class="action-cell">
                 <!-- 「操作」「验证」这两个依赖插件的能力置灰时给出原因；编辑 / 删除是纯本地数据
                      操作，插件禁用也照常可用。
-                     ⚠️ el-tooltip 不能直接包 disabled 的 el-button：disabled 控件收不到鼠标事件，
-                     提示不会弹。所以各用一层非 disabled 的 span 做锚点。 -->
-                <el-tooltip
-                  :content="actionHint(row)"
-                  placement="top"
-                  :disabled="!actionHint(row)"
+                     用原生 title 代替每行两个 el-tooltip：一页 10 行就是 20 个 tooltip 实例
+                     （每个都要建 popper / 监听），首访渲染与后续 GC 都吃这份开销；原生 title
+                     悬停同样能给出原因。锚点仍是 span（disabled 的 el-button 收不到鼠标事件，
+                     提示挂在外层 span 上才弹得出来）。 -->
+                <span class="action-anchor" :title="actionHint(row) || undefined">
+                  <!-- 「操作」常驻：插件没声明任何操作时也保留按钮（灰掉 + 悬停说明），
+                       免得同一列里按钮忽有忽无、每行的按钮位置都对不齐 -->
+                  <el-button
+                    size="small"
+                    :icon="Operation"
+                    :disabled="!canOpenActions(row)"
+                    @click="openActions(row, $event)"
+                  >
+                    操作
+                  </el-button>
+                </span>
+                <span
+                  class="action-anchor"
+                  :title="isPluginEnabled(row.credential_type) ? undefined : '插件已禁用'"
                 >
-                  <span class="action-anchor">
-                    <!-- 「操作」常驻：插件没声明任何操作时也保留按钮（灰掉 + 悬停说明），
-                         免得同一列里按钮忽有忽无、每行的按钮位置都对不齐 -->
-                    <el-button
-                      size="small"
-                      :icon="Operation"
-                      :disabled="!canOpenActions(row)"
-                      @click="openActions(row, $event)"
-                    >
-                      操作
-                    </el-button>
-                  </span>
-                </el-tooltip>
-                <el-tooltip
-                  content="插件已禁用"
-                  placement="top"
-                  :disabled="isPluginEnabled(row.credential_type)"
-                >
-                  <span class="action-anchor">
-                    <!-- 「验证」只按**本条是否在本次批量里**禁用：批量勾了 A/B/C，D 的按钮照常可用，
-                         用户想单条补验就补验。整页互斥（batchLocked）交给新增/编辑/删除那些会改数据的地方。 -->
-                    <el-button
-                      size="small"
-                      type="primary"
-                      plain
-                      :icon="Check"
-                      :loading="verifyingIds.includes(row.id) || isBatchVerifying(row.id)"
-                      :disabled="isBatchVerifying(row.id) || !isPluginEnabled(row.credential_type)"
-                      @click="verifyRow(row)"
-                    >
-                      验证
-                    </el-button>
-                  </span>
-                </el-tooltip>
+                  <!-- 「验证」只按**本条是否在本次批量里**禁用：批量勾了 A/B/C，D 的按钮照常可用，
+                       用户想单条补验就补验。整页互斥（batchLocked）交给新增/编辑/删除那些会改数据的地方。 -->
+                  <el-button
+                    size="small"
+                    type="primary"
+                    plain
+                    :icon="Check"
+                    :loading="verifyingIds.includes(row.id) || isBatchVerifying(row.id)"
+                    :disabled="isBatchVerifying(row.id) || !isPluginEnabled(row.credential_type)"
+                    @click="verifyRow(row)"
+                  >
+                    验证
+                  </el-button>
+                </span>
                 <el-button size="small" :icon="Edit" :disabled="batchLocked" @click="openEdit(row)">编辑</el-button>
                 <el-button size="small" type="danger" plain :icon="Delete" :disabled="batchLocked" @click="removeRow(row)">删除</el-button>
               </div>
@@ -3276,6 +3276,8 @@ onMounted(async () => {
   flex: 1;
   min-width: 0;
 }
+
+
 
 .credential-cell {
   display: flex;
