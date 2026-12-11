@@ -140,6 +140,12 @@ claude mcp add keyrealm \
 
 ## 工具列表
 
+> **传输形态**：列表类工具（`vault_list_credentials` / `vault_list_groups` /
+> `vault_list_plugins`）在协议层把**每个条目**放成一个 text 内容块（内容是该条目的 JSON），
+> `vault_list_proxies` 则是单个 text 块（内含代理数组与全局默认）；均不返回
+> `structuredContent`，客户端逐块 `json.loads` 即可。SSE 通道支持标准 HTTP gzip：
+> 客户端带 `Accept-Encoding: gzip` 时自动压缩、不带则收原文，对调用方式无影响。
+
 ### 凭据管理
 
 #### `vault_list_credentials`

@@ -93,7 +93,10 @@ Chromium 只要 `backdrop-filter` 的计算值不是 `none`，就会给元素建
 连带的另一条：静态元素不写 `will-change`（不动的元素没必要常驻提升合成层）。
 
 **唯一例外是仪表盘的 Vault Core HUD**：中央扫描环与 Canvas 轨道粒子需要缓慢运动来表达「系统在运行」。
-粒子**固定透明度、不闪烁**；页面不可见时停止 RAF，`prefers-reduced-motion` 下只画静态帧；离开仪表盘即卸载。
+外圈旋转用 `stroke-dashoffset` 关键帧驱动（SVG 上的 `transform: rotate` 会让浏览器每帧重排整棵
+SVG，实测 5 秒内 layout 约 0.4–0.5 秒），Canvas 绘制限到 30fps；粒子**固定透明度、不闪烁**；
+页面不可见、切到其它路由（keep-alive 的 `onDeactivated`）时停止 RAF，`prefers-reduced-motion`
+下只画静态帧。
 
 **时长与曲线统一走令牌**（`base.css`）：
 
@@ -390,8 +393,9 @@ App.vue
 - **视觉**：中央 `DashboardCore.vue` 用 SVG 状态环 + Canvas 轨道粒子（零图表依赖），
   颜色直接取 `--v-*` 令牌，6 套主题自动适配；粒子只做缓慢公转、透明度恒定不闪烁；
   `prefers-reduced-motion` 下只画静态帧。
-- **批量验证**：工具栏按钮打开 `components/BatchVerifyDialog.vue`（与凭据管理共用）——
-  候选范围为**全部凭据**，默认全选可批量验证的条目，并发 / 超时与凭据页同一套回填与保存逻辑。
+- **批量验证**：工具栏按钮打开 `components/BatchVerifyDialog.vue`——候选范围为**全部凭据**，
+  通过轻量候选接口（只含 id / 名称 / 类型 / 分组 / 状态）加载，列表**每页 100 行**渲染、
+  勾选跨页保留，默认全选可批量验证的条目；并发 / 超时与凭据页同一套回填与保存逻辑。
 - **模块自定义**：工具栏「自定义」可勾选要显示的模块（状态矩阵 / 核心 / 系统 / 类别 / 风险 /
   最近活动 / 分组），至少保留一个；隐藏列表存 `localStorage['vault.dashboard.hiddenModules']`，
   属于纯前端偏好。布局用 flex，隐藏后剩余面板自动铺满。
@@ -493,9 +497,11 @@ App.vue
 
 > el-tag 的文字在 `.el-tag__content` 里，需单独压一层，否则分组名长了照样撑开。
 
-**「状态」列与派生状态「插件禁用」**：入库的状态有四个——`valid` 有效 / `invalid` 失效 /
-`error` 错误 / `unknown` 未验证（文案与配色见 `utils/format.js` 的 `STATUS_TEXT` /
-`statusTagType()`，由 `StatusBadge.vue` 渲染）。此外还有一个**不入库的派生状态**
+**「状态」列与派生状态「插件禁用」**：入库的状态有五个——`valid` 有效 / `restricted`
+受限（已认证但受配额 / IP 白名单 / 权限限制）/ `invalid` 失效 / `error` 异常 /
+`unknown` 未验证（文案与配色见 `utils/format.js` 的 `STATUS_TEXT` / `statusTagType()`，由
+`StatusBadge.vue` 渲染）。配色上**受限用蓝色（primary）、异常用黄色（warning）**，两者不共用
+颜色；仪表盘状态分布与状态环同步使用同一套色值。此外还有一个**不入库的派生状态**
 `plugin_disabled`「插件禁用」：该条凭据**所属插件被禁用**时，显示状态盖过库里的值改成
 「插件禁用」，悬停提示「插件『X』已被禁用，该凭据暂时无法验证；可在『插件管理』中重新启用」
 （不再回显库里那条已经过期的验证结论）。
@@ -1080,9 +1086,10 @@ id 混入同一个 `proxyStore.items`，因此全局默认、凭据的「使用�
 `socks5://127.0.0.1:<port>`。成员被链引用时禁止删除；链定义存 `settings.proxy_chains`。
 代理链暂只接受 `http / socks4 / socks5` 成员（HTTPS 代理嵌套不支持）。
 
-> **测试状态放在 store 而不是页面里**：`<router-view>` 没有 keep-alive，切到别的功能栏
-> 组件就卸载了——后端其实已经跑完，结果却写进已销毁的实例，用户看到的现象是「测试被中断」。
-> 放进 `proxyStore.testing` / `proxyStore.result` 后切页不丢（与批量验证同一套路）。
+> **测试状态放在 store 而不是页面里**：路由视图已启用 keep-alive（最多缓存 10 个页面），
+> 但组件仍可能因缓存淘汰、刷新或重建而重置——后端其实已经跑完，结果却写进已销毁的实例时，
+> 用户看到的现象是「测试被中断」。放进 `proxyStore.testing` / `proxyStore.result` 后切页不丢
+> （与批量验证同一套路）。
 
 > **缺 SOCKS 依赖时**（env 无 `socksio` 却配了 `socks5://`）：后端不发代理探测，直接返回
 > `fail` 结论，`el-alert` 显示「代理不可用：当前环境缺少 SOCKS 支持（socksio）」并附
@@ -1135,8 +1142,8 @@ id 混入同一个 `proxyStore.items`，因此全局默认、凭据的「使用�
 （与「清空」同位置），只刷新本卡片。自动刷新是**页面级**设置，位于「日志配置」卡片内，
 同时刷新两个面板；间隔可选 5 / 10 / 30 / 60 秒（默认 10 秒）。开关与间隔作为纯界面偏好存
 `localStorage`（`vault.logs.autoRefresh`、`vault.logs.refreshInterval`）。自动刷新**只在日志页
-挂载且窗口可见时运行**：路由切走组件卸载即清除计时器，切到后台也会暂停、回到前台再恢复，
-避免无意义请求。自动刷新失败不弹错误提示；请求带序号，筛选条件变化后旧响应会被丢弃，
+激活且窗口可见时运行**：路由切走（keep-alive 下为 `onDeactivated`）即清除计时器，切到后台也会
+暂停、回到前台再恢复，避免无意义请求。自动刷新失败不弹错误提示；请求带序号，筛选条件变化后旧响应会被丢弃，
 不会覆盖新结果。
 
 工具条右侧的**「复制」**把所有当前显示的日志按行拼接写进剪贴板（走 `utils/clipboard` 的
@@ -1570,8 +1577,9 @@ await window.pywebview.api.set_autostart(true)  // → { ok, enabled }；失败�
 }
 ```
 
-> 测试的进行态与结果放在 store 而不是页面局部 ref：`<router-view>` 没有 keep-alive，
-> 切页会卸载组件，后端跑完却写进已销毁的实例 → 用户看到「测试被中断」。
+> 测试的进行态与结果放在 store 而不是页面局部 ref：路由视图虽然启用了 keep-alive，
+> 组件仍可能因缓存淘汰 / 刷新 / 重建而重置，后端跑完却写进已销毁的实例 → 用户看到
+> 「测试被中断」。
 
 ---
 

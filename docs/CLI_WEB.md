@@ -125,6 +125,9 @@ Keyrealm-CLI --web --no-browser
 - 默认只监听 `127.0.0.1`；启动时打印带 `?token=…` 的地址。
 - Token 也可用 `--token` 固定；随机令牌只打印一次。
 - 页面通过 `/web-bridge.js` 把 `window.pywebview.api` 映射到 HTTP RPC，SSE 推送同名事件。
+- 静态资源（html/js/css/svg/json 等）与 `/api/call` 的大 JSON 按 `Accept-Encoding: gzip`
+  压缩返回（二进制、`Range` 请求与小于 1KB 的响应跳过）；压缩结果按文件 mtime/大小
+  缓存在进程内，`/assets` 仍带 immutable 缓存头。
 - 备份导入走浏览器文件选择，导出走浏览器下载；下载类插件操作先写服务器临时目录，再取回浏览器。
 - 系统托盘 / 开机自启 / 轻量模式在 Web 模式隐藏。
 - 监听 `0.0.0.0` 时请自行做网络隔离；Token 就是唯一访问凭据。
@@ -146,6 +149,8 @@ Keyrealm-CLI mcp permission vault_list_credentials on
 - 启动成功写入 `mcp_enabled=1`；Ctrl+C / SIGTERM 停止时写回 `0`。
 - 已有 Token 只显示前缀；新 Token 仅在 `--new-token` / `token --rotate` 时显示一次。
 - 普通 CLI 命令不会自动启动 MCP，也不会监听任何端口。
+- SSE 通道支持标准 HTTP gzip：客户端带 `Accept-Encoding: gzip` 时事件流自动压缩；列表工具的
+  每个条目一个 text 块，客户端逐块解析即可（详见 [MCP 接口规范](MCP_API.md)）。
 
 ---
 
