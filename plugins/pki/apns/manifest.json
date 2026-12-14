@@ -1,0 +1,68 @@
+{
+  "name": "Apple APNs",
+  "version": "1.0.0",
+  "credential_type": "pki_apns",
+  "author": "Keyrealm",
+  "description": "本地校验 Apple APNs 令牌鉴权 AuthKey（.p8 私钥）：解析 EC P-256 曲线并试签 ES256，不联网、不发送推送",
+  "icon": "🔔",
+  "batch_verify": true,
+  "fields": [
+    {
+      "key": "key_id",
+      "label": "Key ID",
+      "type": "text",
+      "required": true,
+      "placeholder": "F45HWHCVJV",
+      "hint": "Apple 开发者后台生成的 AuthKey 文件名里的 Key ID（AuthKey_<KEYID>.p8），也是 JWT 头的 kid。"
+    },
+    {
+      "key": "team_id",
+      "label": "Team ID",
+      "type": "text",
+      "required": false,
+      "placeholder": "ABCDE12345",
+      "hint": "Apple 开发者账号的 Team ID，作为 JWT 的 iss。留空仍可校验密钥，但无法本地组完整 JWT。"
+    },
+    {
+      "key": "bundle_id",
+      "label": "Bundle ID",
+      "type": "text",
+      "required": false,
+      "placeholder": "com.example.app",
+      "hint": "可选，仅展示与备注用途；本插件不联网，也不按 Bundle ID 做任何校验。"
+    },
+    {
+      "key": "auth_key_p8",
+      "label": "AuthKey 私钥（.p8）",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "placeholder": "-----BEGIN PRIVATE KEY-----…",
+      "hint": "粘贴 AuthKey_<KEYID>.p8 的 PEM 全文（BEGIN PRIVATE KEY 或 BEGIN EC PRIVATE KEY）；单行框会压掉换行，插件会自动还原。"
+    },
+    {
+      "key": "environment",
+      "label": "推送环境",
+      "type": "select",
+      "required": false,
+      "default": "production",
+      "options": [
+        {
+          "value": "production",
+          "label": "生产（production）"
+        },
+        {
+          "value": "development",
+          "label": "开发（development）"
+        }
+      ],
+      "hint": "仅用于展示与备注；本插件完全本地校验，不会连接 APNs 或发送任何推送。"
+    },
+    {
+      "key": "notes",
+      "label": "备注",
+      "type": "textarea",
+      "required": false
+    }
+  ]
+}

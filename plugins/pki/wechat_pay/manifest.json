@@ -1,0 +1,77 @@
+{
+  "name": "微信支付商户",
+  "version": "1.0.0",
+  "credential_type": "pki_wechat_pay",
+  "author": "Keyrealm",
+  "description": "本地校验证书与密钥（私钥、证书、PKCS#12 是否配套、是否过期），并可按 APIv3 签名只读获取平台证书",
+  "icon": "💳",
+  "batch_verify": true,
+  "fields": [
+    {
+      "key": "mch_id",
+      "label": "商户号",
+      "type": "text",
+      "required": true,
+      "placeholder": "1900000001",
+      "hint": "微信支付商户号，通常为纯数字。PKCS#12 未填密码时默认用它解密。"
+    },
+    {
+      "key": "serial_no",
+      "label": "商户 API 证书序列号",
+      "type": "text",
+      "required": false,
+      "placeholder": "408B07E79B8269FEC3D5D3E6AB8ED163A6A380DB",
+      "hint": "证书详情里的序列号，十六进制或十进制都行；填了会与证书比对。获取平台证书时会归一为大写十六进制（有商户证书时直接取证书序列号）。"
+    },
+    {
+      "key": "apiclient_key_pem",
+      "label": "商户私钥（PEM）",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "placeholder": "-----BEGIN PRIVATE KEY-----MIIE…-----END PRIVATE KEY-----",
+      "hint": "apiclient_key.pem 的内容。单行框粘贴会自动还原换行并按 64 列重折。"
+    },
+    {
+      "key": "apiclient_cert_pem",
+      "label": "商户证书（PEM）",
+      "type": "password",
+      "required": false,
+      "sensitive": true,
+      "placeholder": "-----BEGIN CERTIFICATE-----MIID…-----END CERTIFICATE-----",
+      "hint": "apiclient_cert.pem 的内容，选填；填了会与私钥比对公私钥模数、序列号和有效期。"
+    },
+    {
+      "key": "apiclient_cert_p12",
+      "label": "PKCS#12 证书（base64）",
+      "type": "password",
+      "required": false,
+      "sensitive": true,
+      "placeholder": "MIIKcAIBAzCC…",
+      "hint": "apiclient_cert.p12 的 base64 单行文本（不要粘贴整段二进制）。与上面的 PEM 证书二选一或同时提供。"
+    },
+    {
+      "key": "p12_password",
+      "label": "PKCS#12 密码",
+      "type": "password",
+      "required": false,
+      "sensitive": true,
+      "hint": "apiclient_cert.p12 的密码，通常等于商户号；留空时按商户号尝试。"
+    },
+    {
+      "key": "api_v3_key",
+      "label": "APIv3 密钥",
+      "type": "password",
+      "required": false,
+      "sensitive": true,
+      "placeholder": "32 字节",
+      "hint": "仅用于「获取平台证书」时解密证书，以及长度提示；本地证书校验不依赖它。"
+    },
+    {
+      "key": "notes",
+      "label": "备注",
+      "type": "textarea",
+      "required": false
+    }
+  ]
+}

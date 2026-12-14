@@ -1,0 +1,38 @@
+{
+  "name": "TikHub",
+  "version": "1.0.0",
+  "credential_type": "api_tikhub",
+  "author": "Keyrealm",
+  "description": "验证 TikHub 社媒数据 API Key 有效性（按调用计费）",
+  "icon": "🎬",
+  "fields": [
+    {
+      "key": "base_url",
+      "label": "Base URL",
+      "type": "url",
+      "required": false,
+      "placeholder": "留空使用默认地址",
+      "default": "https://api.tikhub.io",
+      "presets": [
+        {
+          "label": "TikHub 官方",
+          "value": "https://api.tikhub.io"
+        }
+      ]
+    },
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "placeholder": "在 TikHub 用户中心获取的 API Key"
+    },
+    {
+      "key": "notes",
+      "label": "备注",
+      "type": "textarea",
+      "required": false
+    }
+  ]
+}

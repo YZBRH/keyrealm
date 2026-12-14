@@ -1,0 +1,54 @@
+{
+  "name": "Langfuse",
+  "version": "1.0.1",
+  "credential_type": "api_langfuse",
+  "author": "Keyrealm",
+  "description": "验证 Langfuse Public API 凭据有效性",
+  "icon": "📊",
+  "fields": [
+    {
+      "key": "host",
+      "label": "实例地址",
+      "type": "url",
+      "required": false,
+      "placeholder": "留空使用 Langfuse Cloud（欧洲）",
+      "default": "https://cloud.langfuse.com",
+      "presets": [
+        {
+          "label": "Langfuse Cloud · 欧洲",
+          "value": "https://cloud.langfuse.com"
+        },
+        {
+          "label": "Langfuse Cloud · 美国",
+          "value": "https://us.cloud.langfuse.com"
+        },
+        {
+          "label": "Langfuse Cloud · 日本",
+          "value": "https://jp.cloud.langfuse.com"
+        }
+      ],
+      "hint": "自建实例填其访问根地址，不要带 /api/public；Public API 路径与 Cloud 一致"
+    },
+    {
+      "key": "public_key",
+      "label": "Public Key",
+      "type": "text",
+      "required": true,
+      "placeholder": "pk-lf-..."
+    },
+    {
+      "key": "secret_key",
+      "label": "Secret Key",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "placeholder": "sk-lf-..."
+    },
+    {
+      "key": "notes",
+      "label": "备注",
+      "type": "textarea",
+      "required": false
+    }
+  ]
+}
