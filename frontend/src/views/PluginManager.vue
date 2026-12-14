@@ -92,7 +92,7 @@ async function load(sync = false) {
   loading.value = true
   try {
     // 首访/切页复用 store 里已有的插件列表（其它页面已通过 ensurePlugins 拉过），
-    // 避免重复拉 72 个插件的完整字段表 + 图标 data URL 并整表重渲染；
+    // 避免重复拉 76 个插件的完整字段表 + 图标 data URL 并整表重渲染；
     // 插件增改删由 App.vue 监听 vault:plugins_changed 统一刷新，只有「刷新」按钮走强制同步。
     if (sync) await vaultStore.fetchPlugins(true)
     else await vaultStore.ensurePlugins()

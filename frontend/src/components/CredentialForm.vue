@@ -125,7 +125,8 @@ const proxyId = ref(null)
 // 该插件的请求是否受框架的「代理 / TLS 版本」管辖（决定要不要显示这两项）。
 // 注意：邮箱虽然用标准库 smtplib，但它读 plugin_sdk.proxy() 穿 SOCKS / HTTP CONNECT 隧道、
 // 也用 plugin_sdk.ssl_context() 取框架的 TLS 版本——**两项都适用**，故照常显示。
-// 只有真正无出网请求的插件才会经后端 USES_PROXY=False 把它们隐藏（目前仓库里没有这类插件）。
+// 只有真正无出网请求的插件才会经后端 USES_PROXY=False 把它们隐藏
+// （例如 plugins/pki/apns；声明后会隐藏代理/TLS 选项）。
 const usesProxy = ref(true)
 // 后端按「子模块预设 > 上层模块预设 > 全局」算好的实际出口，用于下拉里那项的括注
 const inheritedProxy = ref('')
@@ -651,15 +652,16 @@ async function submit() {
   width: 100%;
 }
 
-/* 内容超长时让弹窗内部滚动，避免「保存」按钮被挤出视口（默认窗口高度下也能点到保存） */
-.credential-dialog {
+/* 内容超长时让弹窗内部滚动，避免「保存」按钮被挤出视口（默认窗口高度下也能点到保存）。
+   el-dialog 的根元素不带 scoped 的 data-v 属性，这里必须用 :global 才能命中。 */
+:global(.credential-dialog) {
   display: flex;
   flex-direction: column;
   max-height: 88vh;      /* 与 top="6vh" 配合：上下各留 6vh */
   margin-bottom: 6vh;
 }
 
-.credential-dialog :deep(.el-dialog__body) {
+:global(.credential-dialog .el-dialog__body) {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;

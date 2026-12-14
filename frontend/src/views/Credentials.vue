@@ -638,14 +638,17 @@ async function openActions(row, event) {
   // 单个操作直接进，保住原有的一键体验；只有实现 capabilities 的插件才会真的联网探测
   if (topLevel.length === 1) {
     const caps = await loadCapabilities(row.id)
-    if (caps.available !== null && caps.available.length === 0) {
+    // 与多操作菜单一致：按 capabilities 过滤（available === null 时 fail-open 全部可用），
+    // 唯一操作被排除时不能直接执行，走「无可用操作」提示。
+    const available = filterActions([topLevel[0]], caps)
+    if (!available.length) {
       ElMessageBox.alert(caps.note || '当前凭据没有任何可用操作权限', '无可用操作', {
         type: 'warning',
         confirmButtonText: '知道了',
       }).catch(() => {})
       return
     }
-    openAction(row, topLevel[0], {}, { actions })
+    openAction(row, available[0], {}, { actions })
     return
   }
 
@@ -902,7 +905,20 @@ function findAction(actionId) {
   return actionDialog.value.actions.find((a) => a.id === actionId) || null
 }
 
-function runRowAction(rowAction, row) {
+async function runRowAction(rowAction, row) {
+  // 行内下钻 / 行菜单同样受 capabilities 约束：顶层菜单已按权限过滤，但这里如果不再校验，
+  // 被隐藏的操作仍能借 `row_actions` 里的 `$row.*` 按钮执行。优先用会话缓存；
+  // 未缓存时沿用同一探测（插件未实现 capabilities 时立即返回 available=null）。
+  // available === null 表示「未知 → 全部可用」（fail-open），不拦普通行操作。
+  const credentialId = actionDialog.value.credentialId
+  if (credentialId) {
+    const caps = capsCache.get(credentialId) || (await loadCapabilities(credentialId))
+    const allowed = caps.available
+    if (allowed !== null && !allowed.includes(String(rowAction.id))) {
+      ElMessage.warning('该操作当前不可用')
+      return
+    }
+  }
   const params = resolveRowParams(rowAction.params, row)
   if (params === null) return
   const target = findAction(rowAction.id)
@@ -1416,6 +1432,8 @@ const ACCOUNT_INFO_LABELS = {
   client_email: '服务账号',
   project_id: '项目 ID',
   private_key_id: '密钥 ID',
+  // APNs AuthKey 验证回传的 Key ID（pki/apns）
+  key_id: 'Key ID',
   firebase_state: '项目状态',
   hostingSite: 'Hosting 站点',
   token_expires_in: '令牌有效期（秒）',
@@ -1832,18 +1850,29 @@ const COLUMN_ORDER_KEY = 'vault.credentials.columnOrder'
 const COLUMN_VISIBLE_KEY = 'vault.credentials.visibleColumns'
 const ALL_COLUMN_KEYS = COLUMN_DEFS.map((def) => def.key)
 
+// 锁定列必须固定在首/尾，否则 Element Plus 的 fixed 列不会吸附（旧版本允许拖动它们，
+// localStorage 里可能留着非首尾的顺序）。所有入口都先归一化，用户无需手动清缓存。
+function normalizeColumnOrder(keys) {
+  const valid = (keys || []).filter((key) => ALL_COLUMN_KEYS.includes(key))
+  const rest = valid.filter((key) => key !== 'credential' && key !== 'actions')
+  const missing = ALL_COLUMN_KEYS.filter(
+    (key) => key !== 'credential' && key !== 'actions' && !valid.includes(key),
+  )
+  return ['credential', ...rest, ...missing, 'actions']
+}
+
 function loadColumnOrder() {
   try {
     const saved = JSON.parse(localStorage.getItem(COLUMN_ORDER_KEY) || '[]')
     if (Array.isArray(saved)) {
       const known = saved.filter((key) => ALL_COLUMN_KEYS.includes(key))
       const missing = ALL_COLUMN_KEYS.filter((key) => !known.includes(key))
-      if (known.length) return [...known, ...missing]
+      if (known.length) return normalizeColumnOrder([...known, ...missing])
     }
   } catch {
     // 忽略损坏的本地配置
   }
-  return [...ALL_COLUMN_KEYS]
+  return normalizeColumnOrder(ALL_COLUMN_KEYS)
 }
 
 // 首次使用时默认隐藏的列（用户可在「列设置」里打开）
@@ -1872,7 +1901,7 @@ const effectiveVisible = computed(() => {
 })
 
 const orderedColumns = computed(() =>
-  columnOrder.value
+  normalizeColumnOrder(columnOrder.value)
     .filter((key) => effectiveVisible.value.includes(key))
     .map((key) => COLUMN_DEFS.find((def) => def.key === key))
     .filter(Boolean),
@@ -1902,8 +1931,13 @@ function setupHeaderDrag() {
   const ths = Array.from(
     tableEl.querySelectorAll('.el-table__header-wrapper thead th'),
   ).filter((th) => columnKeyOf(th))
+  // 锁定列（凭据 / 操作）固定在首尾，不参与拖拽，避免自定义顺序与 fixed 渲染冲突。
+  const lockedKeys = new Set(
+    COLUMN_DEFS.filter((def) => def.locked).map((def) => def.key),
+  )
   ths.forEach((th) => {
     const targetKey = columnKeyOf(th)
+    if (lockedKeys.has(targetKey)) return
     th.draggable = true
     th.classList.add('is-draggable')
     const onDragStart = (event) => {
@@ -1923,14 +1957,16 @@ function setupHeaderDrag() {
       th.classList.remove('is-drag-over')
       const fromKey = event.dataTransfer.getData('text/plain')
       if (!fromKey || fromKey === targetKey) return
-      const next = [...columnOrder.value]
+      if (lockedKeys.has(fromKey) || lockedKeys.has(targetKey)) return
+      const next = normalizeColumnOrder([...columnOrder.value])
       const fromIndex = next.indexOf(fromKey)
       const toIndex = next.indexOf(targetKey)
       if (fromIndex === -1 || toIndex === -1) return
       next.splice(fromIndex, 1)
       next.splice(next.indexOf(targetKey), 0, fromKey)
-      columnOrder.value = next
-      localStorage.setItem(COLUMN_ORDER_KEY, JSON.stringify(next))
+      const normalized = normalizeColumnOrder(next)
+      columnOrder.value = normalized
+      localStorage.setItem(COLUMN_ORDER_KEY, JSON.stringify(normalized))
       nextTick(setupHeaderDrag)
     }
     th.addEventListener('dragstart', onDragStart)
@@ -2281,6 +2317,15 @@ async function load() {
   } catch (err) {
     ElMessage.error(err.message || '加载凭据失败')
   }
+}
+
+// 凭据保存成功后必须让该条凭据的 capabilities 缓存失效：编辑可能改了插件 / 字段，
+// 沿用旧结果会让操作列继续按保存前的权限显示或隐藏（匿名模式/锁定在本组件没有明确
+// 的通知事件，所以这里只做按 id 的精确失效，不新增全局监听）。
+function onCredentialSaved(saved) {
+  const id = (saved && saved.id != null) ? saved.id : (editing.value && editing.value.id)
+  if (id != null) capsCache.delete(id)
+  load()
 }
 
 // 翻页 / 改每页条数：时间类排序由后端切页，轻量模式只重取该页（不重拉排序行）。
@@ -2681,6 +2726,7 @@ onMounted(async () => {
             :label="col.label"
             :width="measuredWidths[col.key] || col.width"
             :min-width="measuredWidths[col.key] ? undefined : col.minWidth"
+            :fixed="col.key === 'credential' ? 'left' : (col.key === 'actions' ? 'right' : undefined)"
             :label-class-name="`vault-th-${col.key}`"
           >
             <template v-if="col.key === 'credential'" #default="{ row }">
@@ -3421,7 +3467,7 @@ onMounted(async () => {
       </div>
     </teleport>
 
-    <CredentialForm v-if="formMounted" v-model="formVisible" :credential="editing" :default-type="createDefaultType" @saved="load" />
+    <CredentialForm v-if="formMounted" v-model="formVisible" :credential="editing" :default-type="createDefaultType" @saved="onCredentialSaved" />
   </div>
 </template>
 
