@@ -11,6 +11,7 @@
 """
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 
@@ -19,16 +20,72 @@ sys.path.insert(0, str(ROOT))
 
 SANDBOX = ROOT / "tmp" / "test_plugin_state"
 
-from backend import database as db
+from backend import paths as _paths  # noqa: E402
 
-# 沙盒 DB（必须在任何连接建立之前改）
-db.DATA_DIR = SANDBOX
-db.DB_PATH = SANDBOX / "probe.db"
+from backend import database as db  # noqa: E402
 
-from backend import plugin_manager as pm
+DB_FILE = SANDBOX / "probe.db"
+
+
+def _activate_sandbox(reset=False):
+    """把 db 全局路径指回本模块沙箱并重建连接。
+
+    pytest 会先导入同批所有测试模块、再逐个执行；上一个模块可能已经打开了指向
+    其它数据库（甚至真实 data/）的连接。这里必须先关掉旧连接再 init_db()，
+    否则 get_conn() 会继续复用旧库。setup_module 里会再次调用，防止前一个模块
+    的 teardown 已经把全局路径复原成仓库默认值。
+
+    reset=True 用于 setup：同批里未隔离的模块可能在本模块导入后、setup 前就用
+    本模块的沙箱库跑过（因为 db 全局路径是共享的），先删库再建可避免读到它们
+    写入的主密码等状态。
+    """
+    _paths._data_dir_override = SANDBOX
+    db.DATA_DIR = SANDBOX
+    db.DB_PATH = DB_FILE
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+    db._conn = None
+    if reset:
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{DB_FILE}{suffix}").unlink(missing_ok=True)
+    db.init_db()
+
+
+_activate_sandbox()
+
+from backend import plugin_manager as pm  # noqa: E402
 
 _REAL_STATE_FILE = pm.STATE_FILE
 _realsnapshot = None
+
+
+def _assert_sandbox_db() -> Path:
+    """确认当前 DB_PATH 落在本模块沙箱内；否则先重新激活，仍不在则拒绝删除。"""
+    path = Path(db.DB_PATH)
+    try:
+        path.resolve().relative_to(SANDBOX.resolve())
+    except ValueError:
+        _activate_sandbox(reset=True)
+        path = Path(db.DB_PATH)
+        try:
+            path.resolve().relative_to(SANDBOX.resolve())
+        except ValueError:
+            raise AssertionError(f"拒绝删除沙盒外的数据库: {path}") from None
+    return path
+
+
+def _restore_repo_defaults():
+    """关闭沙箱连接并复原仓库默认路径（必须在删除沙箱之前调用）。"""
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+        db._conn = None
+    default_dir = _paths.default_data_dir()
+    _paths._data_dir_override = None
+    db.DATA_DIR = default_dir
+    db.DB_PATH = default_dir / "credentials.db"
+    assert _paths._data_dir_override is None, _paths._data_dir_override
+    assert db.DATA_DIR == default_dir, db.DATA_DIR
+    assert db.DB_PATH == default_dir / "credentials.db", db.DB_PATH
 
 CT = "im_dingtalk"       # 真实存在的插件（沙盒里由 sync_plugins 从 plugins/ 读到）
 OTHER = "im_wecom"
@@ -47,12 +104,15 @@ def _write_state(payload: str | None):
 
 def setup_module():
     global _realsnapshot
+    # 同批测试的其它模块可能已把全局路径改成自己的沙箱或复原成仓库默认值；
+    # 执行前重新指回本模块沙箱并重建连接（并清掉可能被其它模块用过的库）。
+    _activate_sandbox(reset=True)
     # 记下真实状态文件原貌（它通常根本不存在）
     _realsnapshot = _REAL_STATE_FILE.read_bytes() if _REAL_STATE_FILE.exists() else None
 
     SANDBOX.mkdir(parents=True, exist_ok=True)
-    if db.DB_PATH.exists():
-        db.DB_PATH.unlink()
+    # 删除前必须确认 DB 在沙箱内，绝不 unlink 真实 data/credentials.db。
+    _assert_sandbox_db().unlink(missing_ok=True)
     # 状态文件重定向到沙盒；PLUGINS_DIR 保持真实（只读扫描）
     pm.STATE_FILE = SANDBOX / ".state.json"
     pm.STATE_FILE.unlink(missing_ok=True)
@@ -66,13 +126,9 @@ def teardown_module():
     pm.STATE_FILE = _REAL_STATE_FILE
     now = _REAL_STATE_FILE.read_bytes() if _REAL_STATE_FILE.exists() else None
     assert now == _realsnapshot, "真实 plugins/.state.json 被测试污染了！"
-    if SANDBOX.exists():
-        for f in SANDBOX.iterdir():
-            f.unlink()
-        try:
-            SANDBOX.rmdir()          # 沙盒目录也一并收走，别在 tmp/ 里留空壳
-        except OSError:
-            pass
+    # 先关连接、复原全局路径（并断言回到仓库默认值），再删沙箱。
+    _restore_repo_defaults()
+    shutil.rmtree(SANDBOX, ignore_errors=True)
 
 
 # ── 状态文件解析 ──────────────────────────────────────────

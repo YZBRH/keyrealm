@@ -79,9 +79,94 @@ time.sleep(30)
             single_instance.app_dir = old_app_dir
 
 
+def test_env_override_lock_path():
+    """``KEYREALM_INSTANCE_LOCK``（绝对路径）可把锁挪出真实安装目录。"""
+    if os.name == "nt":
+        return  # Windows 走互斥体，见 test_mutex_name_follows_override
+    previous = os.environ.get(single_instance.LOCK_ENV)
+    with tempfile.TemporaryDirectory(prefix="kr-single-env-") as tmp:
+        lock = Path(tmp) / "nested" / ".instance.lock"
+        other = Path(tmp) / "other.lock"
+        os.environ[single_instance.LOCK_ENV] = str(lock)
+        single_instance.release()
+        try:
+            assert single_instance.acquire() is True
+            assert lock.is_file(), "覆盖路径应被创建（含父目录）"
+            assert single_instance.acquire() is False, "同一路径第二次拿锁必须失败"
+            # 切换到另一个覆盖路径，锁身份应互不影响
+            os.environ[single_instance.LOCK_ENV] = str(other)
+            assert single_instance.acquire() is True
+            assert other.is_file()
+        finally:
+            single_instance.release()
+            if previous is None:
+                os.environ.pop(single_instance.LOCK_ENV, None)
+            else:
+                os.environ[single_instance.LOCK_ENV] = previous
+
+
+def test_override_does_not_touch_repo_lock():
+    """子进程使用覆盖路径时，仓库默认 ``data/.instance.lock`` 不被创建/改写。"""
+    repo_lock = ROOT / "data" / ".instance.lock"
+
+    def _snapshot() -> tuple[bytes, int] | None:
+        if not repo_lock.is_file():
+            return None
+        return repo_lock.read_bytes(), repo_lock.stat().st_mtime_ns
+
+    before = _snapshot()
+    with tempfile.TemporaryDirectory(prefix="kr-single-proc-") as tmp:
+        lock = Path(tmp) / ".instance.lock"
+        env = os.environ.copy()
+        env[single_instance.LOCK_ENV] = str(lock)
+        code = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(ROOT)!r})\n"
+            "from backend import single_instance\n"
+            "ok = single_instance.acquire()\n"
+            "single_instance.release()\n"
+            "print('acquired' if ok else 'blocked')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code], cwd=str(ROOT), env=env,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.strip() == "acquired", proc.stdout
+        assert lock.is_file(), "覆盖路径应被创建"
+    assert _snapshot() == before, "仓库 data/.instance.lock 不应被创建或改写"
+
+
+def test_mutex_name_follows_override():
+    """Windows 互斥体名随覆盖路径变化；未设置时沿用固定名（平台无关地验证逻辑）。"""
+    previous = os.environ.get(single_instance.LOCK_ENV)
+    try:
+        os.environ.pop(single_instance.LOCK_ENV, None)
+        assert single_instance._mutex_name() == single_instance.MUTEX_NAME
+
+        os.environ[single_instance.LOCK_ENV] = str(Path(tempfile.gettempdir()) / "kr-a.lock")
+        name_a = single_instance._mutex_name()
+        os.environ[single_instance.LOCK_ENV] = str(Path(tempfile.gettempdir()) / "kr-b.lock")
+        name_b = single_instance._mutex_name()
+        assert name_a != single_instance.MUTEX_NAME
+        assert name_a != name_b, "不同覆盖路径必须派生不同互斥体名"
+
+        # 非绝对路径不算覆盖：行为回到默认
+        os.environ[single_instance.LOCK_ENV] = "relative/.instance.lock"
+        assert single_instance._mutex_name() == single_instance.MUTEX_NAME
+    finally:
+        if previous is None:
+            os.environ.pop(single_instance.LOCK_ENV, None)
+        else:
+            os.environ[single_instance.LOCK_ENV] = previous
+
+
 def main() -> int:
     test_posix_lock_contention_and_unwritable_dir()
-    print("1 passed, 0 failed")
+    test_env_override_lock_path()
+    test_override_does_not_touch_repo_lock()
+    test_mutex_name_follows_override()
+    print("4 passed, 0 failed")
     return 0
 
 

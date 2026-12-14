@@ -10,28 +10,121 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 SANDBOX = Path(tempfile.mkdtemp(prefix="keyrealm-cred-update-"))
 
+from backend import paths as _paths  # noqa: E402
+
+# 导入前的仓库级路径快照；teardown 先复原、再删沙箱，避免同进程聚合测试
+# 残留指向已删除目录的全局状态。
+_ORIGINAL_PATHS = {
+    "override": _paths._data_dir_override,
+    "data_dir": None,
+    "db_path": None,
+}
+
+_paths._data_dir_override = SANDBOX
+
 from backend import database as db  # noqa: E402
 
-db.DATA_DIR = SANDBOX
-db.DB_PATH = SANDBOX / "credentials.db"
+_ORIGINAL_PATHS["data_dir"] = db.DATA_DIR
+_ORIGINAL_PATHS["db_path"] = db.DB_PATH
+
+
+def _activate_sandbox(reset=False):
+    """把 db 全局路径指回本模块沙箱并重建连接。
+
+    pytest 会先导入同批所有测试模块、再逐个执行；上一个模块可能已经打开了指向
+    其它数据库（甚至真实 data/）的连接。这里必须先关掉旧连接再 init_db()，
+    否则 get_conn() 会继续复用旧库。setup_module 里会再次调用，防止前一个模块
+    的 teardown 已经把全局路径复原成仓库默认值。
+
+    reset=True 用于 setup：同批里未隔离的模块可能在本模块导入后、setup 前就用
+    本模块的沙箱库跑过（因为 db 全局路径是共享的），先删库再建可避免读到它们
+    写入的主密码等状态。
+    """
+    _paths._data_dir_override = SANDBOX
+    db.DATA_DIR = SANDBOX
+    db.DB_PATH = SANDBOX / "credentials.db"
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+    db._conn = None
+    if reset:
+        for suffix in ("", "-wal", "-shm"):
+            (SANDBOX / f"credentials.db{suffix}").unlink(missing_ok=True)
+    db.init_db()
+
+
+_activate_sandbox()
 
 from backend import api, crypto, logger, plugin_manager, tasks  # noqa: E402
 
-# 模块级路径默认指向真实 data/，测试里一并改到沙箱
-tasks._STORE = SANDBOX / "tasks.json"
-tasks._tasks = {}
-tasks._cancel_events = {}
+_ORIGINAL_PATHS["state_file"] = plugin_manager.STATE_FILE
+_ORIGINAL_PATHS["state_cache"] = (
+    set(plugin_manager._state_cache) if isinstance(plugin_manager._state_cache, set)
+    else plugin_manager._state_cache)
+_ORIGINAL_PATHS["state_mtime"] = plugin_manager._state_mtime
+_ORIGINAL_PATHS["loaded_modules"] = dict(plugin_manager._loaded_modules)
+_ORIGINAL_PATHS["log_dir"] = logger.LOG_DIR
+_ORIGINAL_PATHS["log_file"] = logger.LOG_FILE
+_ORIGINAL_PATHS["task_store"] = tasks._STORE
+_ORIGINAL_PATHS["tasks"] = dict(tasks._tasks)
+_ORIGINAL_PATHS["cancel_events"] = dict(tasks._cancel_events)
+_ORIGINAL_PATHS["tasks_loaded"] = tasks._loaded
+
+# 模块级路径默认指向真实 data/，测试里一并改到沙箱。
+tasks._tasks.clear()
+tasks._cancel_events.clear()
 tasks._loaded = True
 logger.LOG_DIR = SANDBOX / "logs"
 logger.LOG_FILE = logger.LOG_DIR / "keyrealm.log"
 
 
+def _repo_default(value, fallback):
+    """导入前值若落在测试临时目录（当前或上一个模块的沙箱），退化为仓库默认。"""
+    if value is None:
+        return fallback
+    try:
+        resolved = Path(value).resolve()
+    except (OSError, TypeError):
+        return fallback
+    for root in (Path(tempfile.gettempdir()), ROOT / "tmp"):
+        try:
+            resolved.relative_to(root.resolve())
+        except (OSError, ValueError):
+            continue
+        return fallback
+    return value
+
+
+def _assert_not_under_tmp():
+    tmp = Path(tempfile.gettempdir()).resolve()
+    for label, value in (("override", _paths._data_dir_override),
+                         ("DATA_DIR", db.DATA_DIR), ("DB_PATH", db.DB_PATH)):
+        if value is None:
+            continue
+        try:
+            Path(value).resolve().relative_to(tmp)
+        except (OSError, ValueError):
+            continue
+        raise AssertionError(f"{label} 仍指向系统临时目录: {value}")
+
+
 def setup_module():
-    db.init_db()
+    # 同批测试的其它模块可能已把全局路径改成自己的沙箱或复原成仓库默认值；
+    # 执行前重新指回本模块沙箱并重建连接；先清掉可能被其它模块用过的库。
+    _activate_sandbox(reset=True)
+    plugin_manager.STATE_FILE = SANDBOX / ".state.json"
+    plugin_manager._state_cache = None
+    plugin_manager._state_mtime = None
+    tasks._STORE = SANDBOX / "tasks.json"
+    tasks._tasks.clear()
+    tasks._cancel_events.clear()
+    tasks._loaded = True
+    logger.LOG_DIR = SANDBOX / "logs"
+    logger.LOG_FILE = logger.LOG_DIR / "keyrealm.log"
     plugin_manager.sync_plugins()
     # 直接注入测试密钥，模拟已解锁状态
     salt = crypto.generate_salt()
@@ -40,6 +133,36 @@ def setup_module():
 
 def teardown_module():
     api._set_key(None)
+    # 先关闭沙箱 DB 连接并复原全局路径，再删沙箱。
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+        db._conn = None
+    default_dir = _paths.default_data_dir()
+    _paths._data_dir_override = _repo_default(_ORIGINAL_PATHS["override"], None)
+    db.DATA_DIR = _repo_default(_ORIGINAL_PATHS["data_dir"], default_dir)
+    db.DB_PATH = _repo_default(
+        _ORIGINAL_PATHS["db_path"], default_dir / "credentials.db")
+    plugin_manager.STATE_FILE = _repo_default(
+        _ORIGINAL_PATHS["state_file"], plugin_manager.PLUGINS_DIR / ".state.json")
+    plugin_manager._state_cache = _ORIGINAL_PATHS["state_cache"]
+    plugin_manager._state_mtime = _ORIGINAL_PATHS["state_mtime"]
+    logger.LOG_DIR = _repo_default(_ORIGINAL_PATHS["log_dir"], default_dir / "logs")
+    logger.LOG_FILE = _repo_default(
+        _ORIGINAL_PATHS["log_file"], logger.LOG_DIR / "keyrealm.log")
+    tasks._STORE = _repo_default(
+        _ORIGINAL_PATHS["task_store"], default_dir / "tasks.json")
+    tasks._tasks.clear()
+    tasks._tasks.update(_ORIGINAL_PATHS["tasks"])
+    tasks._cancel_events.clear()
+    tasks._cancel_events.update(_ORIGINAL_PATHS["cancel_events"])
+    tasks._loaded = _ORIGINAL_PATHS["tasks_loaded"]
+    plugin_manager._loaded_modules.clear()
+    plugin_manager._loaded_modules.update(_ORIGINAL_PATHS["loaded_modules"])
+    # 复原后必须指回仓库默认值，而不是已删除的 /tmp 沙箱。
+    assert _paths._data_dir_override is None, _paths._data_dir_override
+    assert db.DATA_DIR == default_dir, db.DATA_DIR
+    assert db.DB_PATH == default_dir / "credentials.db", db.DB_PATH
+    _assert_not_under_tmp()
     shutil.rmtree(SANDBOX, ignore_errors=True)
 
 

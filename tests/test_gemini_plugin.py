@@ -78,6 +78,48 @@ def test_success_is_valid():
     assert result.status == "valid"
 
 
+def test_empty_object_is_error():
+    assert _probe(200, {}).status == "error"
+
+
+def test_success_false_is_error():
+    assert _probe(200, {"success": False}).status == "error"
+
+
+def test_500_is_error():
+    result = _probe(500, {"error": {"status": "INTERNAL", "message": "upstream"}})
+    assert result.status == "error"
+    assert "服务端故障" in result.message
+
+
+def test_401_structured_is_invalid():
+    result = _probe(401, {"error": {
+        "code": 401, "status": "UNAUTHENTICATED",
+        "message": "Request had invalid authentication credentials."}})
+    assert result.status == "invalid"
+
+
+def test_401_generic_error_is_error():
+    """只有 error dict 不算证据：空对象 / 泛化文案一律 error。"""
+    for payload in (
+        {"error": {}},
+        {"error": {"message": "Unauthorized"}},
+        {"error": {"code": 401, "message": "authentication failed"}},
+    ):
+        result = _probe(401, payload)
+        assert result.status == "error", (payload, result.status)
+
+
+def test_401_error_object_needs_explicit_evidence():
+    result = _probe(401, {"error": {
+        "code": 401, "status": "UNAUTHENTICATED",
+        "message": "Request had invalid authentication credentials."}})
+    assert result.status == "invalid"
+    result = _probe(401, {"error": {
+        "code": 401, "message": "API key not valid. Please pass a valid API key."}})
+    assert result.status == "invalid"
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

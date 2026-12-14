@@ -10,37 +10,144 @@
 
 运行：.venv/bin/python tests/test_idle_lock.py
 """
-import os
 import shutil
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
 
 SANDBOX = Path(tempfile.mkdtemp(prefix="keyrealm-idle-"))
 
+from backend import paths as _paths  # noqa: E402
+
+# 导入前的仓库级路径快照；teardown 先复原、再删沙箱。
+_ORIGINAL_PATHS = {
+    "override": _paths._data_dir_override,
+    "data_dir": None,
+    "db_path": None,
+}
+
+_paths._data_dir_override = SANDBOX
+
 from backend import database as db  # noqa: E402
 
-db.DATA_DIR = SANDBOX
-db.DB_PATH = SANDBOX / "credentials.db"
+_ORIGINAL_PATHS["data_dir"] = db.DATA_DIR
+_ORIGINAL_PATHS["db_path"] = db.DB_PATH
+
+
+def _activate_sandbox(reset=False):
+    """把 db 全局路径指回本模块沙箱并重建连接。
+
+    pytest 先导入同批所有模块再逐个执行，上一个模块可能已打开指向其它数据库
+    （甚至真实 data/）的连接；必须先关旧连接再 init_db()，否则会继续复用旧库。
+    """
+    _paths._data_dir_override = SANDBOX
+    db.DATA_DIR = SANDBOX
+    db.DB_PATH = SANDBOX / "credentials.db"
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+    db._conn = None
+    if reset:
+        for suffix in ("", "-wal", "-shm"):
+            (SANDBOX / f"credentials.db{suffix}").unlink(missing_ok=True)
+    db.init_db()
+
+
+_activate_sandbox()
 
 from backend import api, idle_lock, logger, tasks  # noqa: E402
 
-# 模块级路径默认指向真实 data/，测试里一并改到沙箱
-tasks._STORE = SANDBOX / "tasks.json"
-tasks._tasks = {}
-tasks._cancel_events = {}
+_ORIGINAL_PATHS["log_dir"] = logger.LOG_DIR
+_ORIGINAL_PATHS["log_file"] = logger.LOG_FILE
+_ORIGINAL_PATHS["task_store"] = tasks._STORE
+_ORIGINAL_PATHS["tasks"] = dict(tasks._tasks)
+_ORIGINAL_PATHS["cancel_events"] = dict(tasks._cancel_events)
+_ORIGINAL_PATHS["tasks_loaded"] = tasks._loaded
+
+# 模块级路径默认指向真实 data/，测试里一并改到沙箱。
+tasks._tasks.clear()
+tasks._cancel_events.clear()
 tasks._loaded = True
 logger.LOG_DIR = SANDBOX / "logs"
 logger.LOG_FILE = logger.LOG_DIR / "keyrealm.log"
 
 
+def _repo_default(value, fallback):
+    """导入前值若落在测试临时目录（当前或上一个模块的沙箱），退化为仓库默认。"""
+    if value is None:
+        return fallback
+    try:
+        resolved = Path(value).resolve()
+    except (OSError, TypeError):
+        return fallback
+    for root in (Path(tempfile.gettempdir()), ROOT / "tmp"):
+        try:
+            resolved.relative_to(root.resolve())
+        except (OSError, ValueError):
+            continue
+        return fallback
+    return value
+
+
+def _assert_not_under_tmp():
+    tmp = Path(tempfile.gettempdir()).resolve()
+    for label, value in (("override", _paths._data_dir_override),
+                         ("DATA_DIR", db.DATA_DIR), ("DB_PATH", db.DB_PATH)):
+        if value is None:
+            continue
+        try:
+            Path(value).resolve().relative_to(tmp)
+        except (OSError, ValueError):
+            continue
+        raise AssertionError(f"{label} 仍指向系统临时目录: {value}")
+
+
 def setup_module():
-    db.init_db()
+    # 上一个模块可能留下看门狗线程；先停掉再切沙箱，避免它继续读旧路径。
+    idle_lock.stop()
+    # 同批其它模块可能已把路径改成自己的沙箱或复原成仓库默认值；重新激活并清库。
+    _activate_sandbox(reset=True)
+    tasks._STORE = SANDBOX / "tasks.json"
+    tasks._tasks.clear()
+    tasks._cancel_events.clear()
+    tasks._loaded = True
+    logger.LOG_DIR = SANDBOX / "logs"
+    logger.LOG_FILE = logger.LOG_DIR / "keyrealm.log"
 
 
 def teardown_module():
+    # **必须最先停看门狗**：``api.set_auto_lock(>0)`` 会拉起后台线程，它每个周期都要
+    # 调 ``db.get_setting``。若拖到下面把路径还原成仓库默认值之后线程还在跑，下一拍就会
+    # 在真实 ``data/`` 上读/建 ``credentials.db``（曾真实发生）。
+    idle_lock.stop()
+    assert idle_lock._thread is None, "看门狗线程未重置"
+    assert not any(t.name == "idle-lock" and t.is_alive()
+                   for t in threading.enumerate()), "teardown 后仍有 idle-lock 线程"
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+        db._conn = None
+    default_dir = _paths.default_data_dir()
+    _paths._data_dir_override = _repo_default(_ORIGINAL_PATHS["override"], None)
+    db.DATA_DIR = _repo_default(_ORIGINAL_PATHS["data_dir"], default_dir)
+    db.DB_PATH = _repo_default(
+        _ORIGINAL_PATHS["db_path"], default_dir / "credentials.db")
+    logger.LOG_DIR = _repo_default(_ORIGINAL_PATHS["log_dir"], default_dir / "logs")
+    logger.LOG_FILE = _repo_default(
+        _ORIGINAL_PATHS["log_file"], logger.LOG_DIR / "keyrealm.log")
+    tasks._STORE = _repo_default(
+        _ORIGINAL_PATHS["task_store"], default_dir / "tasks.json")
+    tasks._tasks.clear()
+    tasks._tasks.update(_ORIGINAL_PATHS["tasks"])
+    tasks._cancel_events.clear()
+    tasks._cancel_events.update(_ORIGINAL_PATHS["cancel_events"])
+    tasks._loaded = _ORIGINAL_PATHS["tasks_loaded"]
+    assert _paths._data_dir_override is None, _paths._data_dir_override
+    assert db.DATA_DIR == default_dir, db.DATA_DIR
+    assert db.DB_PATH == default_dir / "credentials.db", db.DB_PATH
+    _assert_not_under_tmp()
     shutil.rmtree(SANDBOX, ignore_errors=True)
 
 

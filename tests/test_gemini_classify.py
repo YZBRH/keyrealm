@@ -140,6 +140,55 @@ def test_unknown_403_is_error():
     assert "UNKNOWN_REASON" in result.message
 
 
+def test_html_success_is_error():
+    response = httpx.Response(200, text="<html>gateway</html>")
+    with patch.object(gemini, "make_client", lambda: _FakeClient(response)):
+        result = gemini._probe(BASE_URL, "test-key")
+    assert result.status == "error"
+    assert "非预期内容" in result.message
+
+
+def test_empty_success_object_is_error():
+    assert _probe(200, {}).status == "error"
+
+
+def test_401_html_is_error():
+    response = httpx.Response(401, text="<html>401 Unauthorized</html>")
+    with patch.object(gemini, "make_client", lambda: _FakeClient(response)):
+        result = gemini._probe(BASE_URL, "test-key")
+    assert result.status == "error"
+
+
+def test_401_google_error_is_invalid():
+    result = _probe(401, _error(
+        "UNAUTHENTICATED", "Request had invalid authentication credentials."))
+    assert result.status == "invalid"
+
+
+def test_401_generic_error_is_error():
+    """401 + 普通 error dict 但没有明确凭据无效证据 → error。"""
+    for payload in (
+        {"error": {}},
+        {"error": {"message": "Unauthorized"}},
+        {"error": {"code": 401, "status": "PERMISSION_DENIED",
+                   "message": "authentication failed"}},
+    ):
+        result = _probe(401, payload)
+        assert result.status == "error", (payload, result.status)
+
+
+def test_401_api_key_invalid_reason_is_invalid():
+    result = _probe(401, _error(
+        "INVALID_ARGUMENT", "API key not valid", reason="API_KEY_INVALID"))
+    assert result.status == "invalid"
+
+
+def test_500_is_error():
+    result = _probe(500, _error("INTERNAL", "upstream failure"))
+    assert result.status == "error"
+    assert "服务端故障" in result.message
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

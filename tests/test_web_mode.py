@@ -60,12 +60,15 @@ def test_web_mode():
         port = free_port()
         base = f"http://127.0.0.1:{port}"
         log = Path(tmp) / "web.log"
+        # 单实例锁默认落在仓库 data/ 下；测试显式指到临时目录，避免改写真实锁文件。
+        env = cli_env(None)
+        env["KEYREALM_INSTANCE_LOCK"] = str(Path(tmp) / ".instance.lock")
         import subprocess
         with open(log, "w", encoding="utf-8") as sink:
             proc = subprocess.Popen(
                 [PYTHON, str(MAIN), "--web", "--no-browser", "--port", str(port),
                  "--token", TOKEN],
-                cwd=str(ROOT), env=cli_env(None), stdout=sink, stderr=subprocess.STDOUT,
+                cwd=str(ROOT), env=env, stdout=sink, stderr=subprocess.STDOUT,
             )
             try:
                 assert wait_http(f"{base}/", timeout=30), log.read_text(encoding="utf-8", errors="replace")

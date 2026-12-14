@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import sys
 import tempfile
@@ -17,6 +18,33 @@ import launcher
 from backend import paths, updater
 
 NAME = "Keyrealm.exe" if os.name == "nt" else "Keyrealm"
+
+
+@contextlib.contextmanager
+def _isolated_instance_lock(lock: Path):
+    """把 backend 单实例锁指向临时文件。
+
+    ``updater.restore_backup`` 内部 ``single_instance.acquire()`` 默认落在
+    ``app_dir()/data/.instance.lock``——也就是**仓库真实锁**。这些用例在临时目录里跑，
+    绝不能去写仓库锁，故用 ``KEYREALM_INSTANCE_LOCK``（绝对路径）把锁挪走。
+    """
+    previous = os.environ.get("KEYREALM_INSTANCE_LOCK")
+    os.environ["KEYREALM_INSTANCE_LOCK"] = str(lock)
+    try:
+        yield lock
+    finally:
+        updater.single_instance.release()
+        if previous is None:
+            os.environ.pop("KEYREALM_INSTANCE_LOCK", None)
+        else:
+            os.environ["KEYREALM_INSTANCE_LOCK"] = previous
+
+
+def _lock_snapshot(path: Path):
+    """锁文件的 (内容, mtime)；不存在返回 None。只读，不创建。"""
+    if not path.is_file():
+        return None
+    return path.read_bytes(), path.stat().st_mtime_ns
 
 
 def _bundle(base: Path, tag: str) -> Path:
@@ -249,18 +277,28 @@ def test_restore_backup_swaps_old_runtime():
         (root / "runtime" / "new.txt").write_text("new", encoding="utf-8")
         (root / "runtime.old").mkdir()
         (root / "runtime.old" / NAME).write_text("old-exe", encoding="utf-8")
+        # 本用例根目录自带的 data/.instance.lock 是 sentinel：锁必须落到 env 指定处，
+        # 不能碰这个文件（更不该碰仓库真实锁）。
+        (root / "data").mkdir()
+        sentinel = root / "data" / ".instance.lock"
+        sentinel.write_text("sentinel", encoding="utf-8")
+        repo_lock = ROOT / "data" / ".instance.lock"
+        repo_before = _lock_snapshot(repo_lock)
         archive = root / "backup.zip"
         with zipfile.ZipFile(archive, "w") as zf:
             zf.writestr("plugins/demo/plugin.py", "restored")
             zf.writestr("data/credentials.db", "db")
 
-        result = updater.restore_backup(archive, root=root)
+        with _isolated_instance_lock(Path(tmp) / "run" / ".instance.lock"):
+            result = updater.restore_backup(archive, root=root)
         assert result.get("ok"), result
         assert result.get("runtime_restored") is True
         assert (root / "runtime" / NAME).read_text(encoding="utf-8") == "old-exe"
         assert not (root / "runtime" / "new.txt").exists()
         assert (root / "plugins" / "demo" / "plugin.py").read_text(encoding="utf-8") == "restored"
         assert (root / "data" / "credentials.db").read_text(encoding="utf-8") == "db"
+        assert sentinel.read_text(encoding="utf-8") == "sentinel", "锁不应落到用例根目录 data/"
+        assert _lock_snapshot(repo_lock) == repo_before, "仓库 data/.instance.lock 被改动"
 
 
 def test_extract_zip_preserves_symlinks():
@@ -325,6 +363,11 @@ def test_restore_backup_honors_custom_data_dir():
         base = Path(tmp)
         root = base / "app"
         root.mkdir()
+        (root / "data").mkdir()
+        sentinel = root / "data" / ".instance.lock"
+        sentinel.write_text("sentinel", encoding="utf-8")
+        repo_lock = ROOT / "data" / ".instance.lock"
+        repo_before = _lock_snapshot(repo_lock)
         custom = base / "custom-data"
         archive = base / "backup.zip"
         with zipfile.ZipFile(archive, "w") as zf:
@@ -334,12 +377,15 @@ def test_restore_backup_honors_custom_data_dir():
         old_data_dir = updater._data_dir
         updater._data_dir = lambda root=None: custom  # noqa: ARG005
         try:
-            result = updater.restore_backup(archive, root=root)
+            with _isolated_instance_lock(base / "run" / ".instance.lock"):
+                result = updater.restore_backup(archive, root=root)
         finally:
             updater._data_dir = old_data_dir
         assert result.get("ok"), result
         assert (custom / "credentials.db").read_text(encoding="utf-8") == "db"
-        assert not (root / "data").exists(), "备份里的 data/ 不能写回入口目录"
+        assert not (root / "data" / "credentials.db").exists(), "备份里的 data/ 不能写回入口目录"
+        assert sentinel.read_text(encoding="utf-8") == "sentinel", "锁不应落到用例根目录 data/"
+        assert _lock_snapshot(repo_lock) == repo_before, "仓库 data/.instance.lock 被改动"
         assert (root / "plugins" / "demo" / "plugin.py").exists()
 
 
@@ -353,6 +399,72 @@ def test_update_lock_excludes_second_holder():
             launcher._release_update_lock()
         assert launcher._acquire_update_lock(root) is True
         launcher._release_update_lock()
+
+
+def test_update_lock_shares_backend_override():
+    """``KEYREALM_INSTANCE_LOCK`` 同时作用于 backend 与启动器：同一把锁不能两边同时持有。"""
+    if os.name == "nt":
+        return  # Windows 走互斥体，逐名比对见 test_update_lock_mutex_name_follows_override
+    with tempfile.TemporaryDirectory(prefix="kr-lock-share-") as tmp:
+        lock = Path(tmp) / "nested" / ".instance.lock"
+        previous = os.environ.get(launcher.LOCK_ENV)
+        os.environ[launcher.LOCK_ENV] = str(lock)
+        launcher._release_update_lock()
+        updater.single_instance.release()
+        try:
+            assert launcher._acquire_update_lock(Path(tmp) / "app") is True
+            assert lock.is_file(), "启动器应使用覆盖路径（并创建父目录）"
+            assert updater.single_instance.acquire() is False, "同一把锁不能两边同时持有"
+            launcher._release_update_lock()
+            assert updater.single_instance.acquire() is True
+            assert launcher._acquire_update_lock(Path(tmp) / "app") is False, "后端持锁时启动器必须失败"
+        finally:
+            updater.single_instance.release()
+            launcher._release_update_lock()
+            if previous is None:
+                os.environ.pop(launcher.LOCK_ENV, None)
+            else:
+                os.environ[launcher.LOCK_ENV] = previous
+
+
+def test_update_lock_default_and_relative_override():
+    """未设置 / 非绝对路径 → 仍用 ``<root>/data/.instance.lock``（行为不变）。"""
+    with tempfile.TemporaryDirectory(prefix="kr-lock-default-") as tmp:
+        root = Path(tmp) / "app"
+        root.mkdir()
+        previous = os.environ.get(launcher.LOCK_ENV)
+        try:
+            os.environ.pop(launcher.LOCK_ENV, None)
+            assert launcher._lock_path(root) == root / "data" / ".instance.lock"
+            assert launcher._mutex_name() == launcher.LOCK_MUTEX_NAME
+            os.environ[launcher.LOCK_ENV] = "relative/.instance.lock"
+            assert launcher._lock_path(root) == root / "data" / ".instance.lock"
+            assert launcher._mutex_name() == launcher.LOCK_MUTEX_NAME
+        finally:
+            if previous is None:
+                os.environ.pop(launcher.LOCK_ENV, None)
+            else:
+                os.environ[launcher.LOCK_ENV] = previous
+
+
+def test_update_lock_mutex_name_follows_override():
+    """Windows 互斥体名随覆盖路径变化，且与 backend 派生规则一致（平台无关验证）。"""
+    with tempfile.TemporaryDirectory(prefix="kr-lock-name-") as tmp:
+        previous = os.environ.get(launcher.LOCK_ENV)
+        try:
+            os.environ.pop(launcher.LOCK_ENV, None)
+            assert launcher._mutex_name() == launcher.LOCK_MUTEX_NAME
+            os.environ[launcher.LOCK_ENV] = str(Path(tmp) / "a.lock")
+            name_a = launcher._mutex_name()
+            assert name_a != launcher.LOCK_MUTEX_NAME
+            assert name_a == updater.single_instance._mutex_name(), "启动器与后端必须派生同一个名字"
+            os.environ[launcher.LOCK_ENV] = str(Path(tmp) / "b.lock")
+            assert launcher._mutex_name() != name_a
+        finally:
+            if previous is None:
+                os.environ.pop(launcher.LOCK_ENV, None)
+            else:
+                os.environ[launcher.LOCK_ENV] = previous
 
 
 def test_app_dir_env_and_runtime_fallback():

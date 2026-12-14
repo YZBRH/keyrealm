@@ -11,13 +11,68 @@
 import importlib.util
 import io
 import re
+import shutil
 import socket
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+
+SANDBOX = Path(tempfile.mkdtemp(prefix="keyrealm-ssh-"))
+
+from backend import paths as _paths  # noqa: E402
+
+# 导入前的仓库级路径快照；teardown 先复原、再删沙箱。
+_ORIGINAL_PATHS = {
+    "override": _paths._data_dir_override,
+    "data_dir": None,
+    "db_path": None,
+}
+
+from backend import database as db  # noqa: E402
+
+_ORIGINAL_PATHS["data_dir"] = db.DATA_DIR
+_ORIGINAL_PATHS["db_path"] = db.DB_PATH
+
+
+def _activate_sandbox(reset=False):
+    """把 db 全局路径指回本模块沙箱并重建连接（避免复用其它模块 / 仓库真实库）。
+
+    ``ssh_session.open_session`` 会经 ``proxy_store`` → ``preset_store`` 读 plugins 表；
+    没有隔离数据库时，空 data/ 下会直接 ``no such table: plugins``。
+    """
+    _paths._data_dir_override = SANDBOX
+    db.DATA_DIR = SANDBOX
+    db.DB_PATH = SANDBOX / "credentials.db"
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+    db._conn = None
+    if reset:
+        for suffix in ("", "-wal", "-shm"):
+            (SANDBOX / f"credentials.db{suffix}").unlink(missing_ok=True)
+    db.init_db()
+
+
+_activate_sandbox()
+
+
+def setup_function(function=None):
+    """pytest：每个用例前把 db 全局路径重新指回本模块沙箱。
+
+    只在模块导入时激活是不够的：pytest 在收集阶段先 import 所有测试模块，随后逐模块
+    执行。若别的模块（如 test_sensitive_plain_migration）的 ``teardown_module`` 在本
+    模块用例之前把 ``db.DATA_DIR`` / ``DB_PATH`` 复原成默认仓库路径，本模块后续用例就会
+    经 ``proxy_store`` / ``preset_store`` 打开真实 ``data/credentials.db``（空 data 下
+    甚至 ``no such table: plugins``）。逐用例重新激活可保证组合运行与单跑等价。
+
+    沙箱内没有跨用例共享数据（用例只建 / 关 SSH 会话），因此不需要 reset，保留已建表
+    的库即可。
+    """
+    _activate_sandbox()
+
 
 from backend import ssh_session  # noqa: E402
 
@@ -371,20 +426,38 @@ def test_publickey_full_auth_when_silent_disabled():
     assert "静默校验" not in result.message
 
 
+def teardown_module():
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+        db._conn = None
+    default_dir = _paths.default_data_dir()
+    _paths._data_dir_override = None
+    db.DATA_DIR = default_dir
+    db.DB_PATH = default_dir / "credentials.db"
+    shutil.rmtree(SANDBOX, ignore_errors=True)
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0
-    for test in tests:
-        try:
-            test()
-            print(f"  PASS  {test.__name__}")
-            passed += 1
-        except Exception as exc:  # noqa: BLE001
-            print(f"  FAIL  {test.__name__}: {exc}")
-            failed += 1
-    ssh_session.close_all()
-    print(f"{passed} passed, {failed} failed")
-    return 0 if failed == 0 else 1
+    try:
+        for test in tests:
+            try:
+                # 与 pytest 的 setup_function 对齐：每个用例前确保仍在沙箱库。
+                _activate_sandbox()
+                test()
+                print(f"  PASS  {test.__name__}")
+                passed += 1
+            except Exception as exc:  # noqa: BLE001
+                print(f"  FAIL  {test.__name__}: {exc}")
+                failed += 1
+        ssh_session.close_all()
+        print(f"{passed} passed, {failed} failed")
+        if failed == 0:
+            print("ALL PASSED")
+        return 0 if failed == 0 else 1
+    finally:
+        teardown_module()
 
 
 if __name__ == "__main__":

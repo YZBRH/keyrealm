@@ -18,6 +18,47 @@ FACE_GROUP = plugin._FACE_GROUP_PATH
 FACE_USERS = plugin._FACE_USERS_PATH
 
 
+class FakeResponse:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+        self.text = "" if payload is None else json.dumps(payload, ensure_ascii=False)
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+
+class FakeClient:
+    def __init__(self, response=None, exc=None):
+        self.response = response
+        self.exc = exc
+        self.calls = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def post(self, url, headers=None, data=None):
+        self.calls.append((url, headers or {}, data or {}))
+        if self.exc is not None:
+            raise self.exc
+        return self.response
+
+
+def _patch_client(response=None, exc=None):
+    fake = FakeClient(response, exc)
+    old = plugin.make_client
+    plugin.make_client = lambda **kwargs: fake
+
+    def restore():
+        plugin.make_client = old
+    return fake, restore
+
+
 def _patched(**values):
     """临时替换插件模块属性，返回 restore 函数。"""
     old = {name: getattr(plugin, name) for name in values}
@@ -45,15 +86,16 @@ def test_manifest_identity_and_fields():
     manifest = json.loads((PLUGIN_PATH.parent / "manifest.json").read_text())
     assert manifest["name"] == "百度 AI 开放平台"
     assert manifest["credential_type"] == "api_baidu_ai"
-    assert manifest["version"] == "1.1.0"
+    assert manifest["version"] == "1.2.0"
     auth = next(f for f in manifest["fields"] if f["key"] == "auth_mode")
     assert auth["default"] == "ak_sk"
-    assert [o["value"] for o in auth["options"]] == ["ak_sk", "access_token"]
+    assert [o["value"] for o in auth["options"]] == ["ak_sk", "access_token", "bce_v3"]
     sensitive = {f["key"] for f in manifest["fields"] if f.get("sensitive")}
-    assert sensitive == {"api_key", "secret_key", "access_token"}
+    assert sensitive == {"api_key", "secret_key", "access_token", "bce_v3_token"}
     shown = {f["key"]: f.get("show_if") for f in manifest["fields"]}
     assert shown["api_key"] == {"auth_mode": "ak_sk"}
     assert shown["access_token"] == {"auth_mode": "access_token"}
+    assert shown["bce_v3_token"] == {"auth_mode": "bce_v3"}
     # 直填 token 模式不暴露任何探针配置字段
     assert "probe_path" not in shown and "probe_body" not in shown
 
@@ -96,6 +138,19 @@ def test_classify_codes():
     assert plugin._classify(None, 200) == plugin._PROBE_UNKNOWN
 
 
+def test_classify_rejects_bool_and_non_2xx_zero():
+    """布尔 error_code 与非 2xx 的 error_code:0 都不得判 OK。"""
+    # False == 0：布尔不是合法业务码
+    assert plugin._classify({"error_code": False}, 200) != plugin._PROBE_OK
+    assert plugin._classify({"error_code": True}, 200) != plugin._PROBE_OK
+    # 非 2xx + error_code 0：WAF/网关伪成功形状，不能证明探针通过
+    for status in (403, 500):
+        assert plugin._classify({"error_code": 0}, status) != plugin._PROBE_OK
+    # 正常 200 语义不变
+    assert plugin._classify({"error_code": 0}, 200) == plugin._PROBE_OK
+    assert plugin._classify({"error_code": 17}, 200) == plugin._PROBE_QUOTA
+
+
 def test_verify_ak_sk_exchange_only():
     restore = _patched(_get_access_token=lambda base, ak, sk: ("tok", "", False, 2592000))
     try:
@@ -123,6 +178,9 @@ def test_verify_token_mode_states():
         ("business", ({"error_code": 216201, "error_msg": "bad image"}, 200, None), "valid"),
         ("bad", ({"error_code": 110, "error_msg": "invalid token"}, 200, None), "invalid"),
         ("network", (None, 0, "网络请求失败（ConnectError）"), "error"),
+        ("unknown", (None, 500, None), "error"),
+        ("empty200", ({}, 200, None), "error"),
+        ("portal200", ({"foo": "bar"}, 200, None), "error"),
     ]
     for name, response, expected in cases:
         restore = _patched(_call_api=lambda base, token, path, body, _r=response: _r)
@@ -259,6 +317,196 @@ def test_old_credential_without_auth_mode_still_validates():
     assert plugin.validate({"api_key": "ak", "secret_key": "sk"}) == []
     assert "refresh_access_token" in [a["id"] for a in plugin.actions(
         {"api_key": "ak", "secret_key": "sk"})]
+
+
+def test_get_access_token_requires_2xx_and_token():
+    """换 token 成功必须同时满足 2xx + 非空 access_token。"""
+    fake, restore = _patch_client(
+        FakeResponse({"access_token": "TOK", "expires_in": 2592000}, 200))
+    try:
+        result = plugin._get_access_token("https://x.example", "ak", "sk")
+    finally:
+        restore()
+    assert result == ("TOK", "", False, 2592000)
+    url, _headers, data = fake.calls[0]
+    assert url == "https://x.example/oauth/2.0/token"
+    assert data["grant_type"] == "client_credentials"
+
+    # 非 2xx 即使响应体带 access_token，也绝不返回 token / 判 valid
+    for status in (403, 500):
+        _, restore = _patch_client(FakeResponse({"access_token": "TOK"}, status))
+        try:
+            token, _err, rejected, _ttl = plugin._get_access_token(
+                "https://x.example", "ak", "sk")
+        finally:
+            restore()
+        assert token is None, status
+        assert rejected is False, status
+
+    # 2xx 但没有 token → error，不是 valid
+    for payload in ({}, {"foo": "bar"}, {"access_token": ""}, {"access_token": 123}):
+        _, restore = _patch_client(FakeResponse(payload, 200))
+        try:
+            token, err, rejected, _ttl = plugin._get_access_token(
+                "https://x.example", "ak", "sk")
+        finally:
+            restore()
+        assert token is None, payload
+        assert rejected is False, payload
+        assert "access_token" in err, (payload, err)
+
+
+def test_get_access_token_5xx_is_error_not_invalid():
+    """5xx 是服务端故障：即使错误体写着 invalid_client，也不能判凭据无效。"""
+    for payload in (
+        {"error": "internal_server_error"},
+        {"error": "invalid_client", "error_description": "unknown client id"},
+        {"access_token": "TOK"},
+        {},
+    ):
+        _, restore = _patch_client(FakeResponse(payload, 500))
+        try:
+            token, err, rejected, _ttl = plugin._get_access_token(
+                "https://x.example", "ak", "sk")
+        finally:
+            restore()
+        assert token is None, payload
+        assert rejected is False, payload
+        assert "服务端" in err, (payload, err)
+        assert "TOK" not in err
+
+
+def test_get_access_token_4xx_needs_explicit_auth_evidence():
+    cases = [
+        ({"error": "invalid_client"}, 403, True),
+        ({"error": "invalid_iam_token"}, 401, True),
+        ({"error": "invalid_grant", "error_description": "token expired"}, 400, True),
+        ({"error": "invalid_request"}, 400, False),
+        ({"error": "rate_limit_exceeded"}, 429, False),
+        ({"access_token": "TOK"}, 403, False),
+        ({}, 404, False),
+    ]
+    for payload, status, expected_rejected in cases:
+        _, restore = _patch_client(FakeResponse(payload, status))
+        try:
+            token, err, rejected, _ttl = plugin._get_access_token(
+                "https://x.example", "ak", "sk")
+        finally:
+            restore()
+        assert token is None, (payload, status)
+        assert rejected is expected_rejected, (payload, status, rejected)
+        assert "TOK" not in err
+
+
+def test_verify_ak_sk_http_status_gates():
+    # 500 + access_token：error，不得假绿
+    _, restore = _patch_client(FakeResponse({"access_token": "TOK"}, 500))
+    try:
+        result = plugin.verify({"api_key": "ak", "secret_key": "sk"})
+    finally:
+        restore()
+    assert result.status == "error"
+
+    # 500 + internal_server_error：error，不得假红（invalid）
+    _, restore = _patch_client(FakeResponse({"error": "internal_server_error"}, 500))
+    try:
+        result = plugin.verify({"api_key": "ak", "secret_key": "sk"})
+    finally:
+        restore()
+    assert result.status == "error"
+
+    # 403 + 明确 invalid_client：invalid
+    _, restore = _patch_client(FakeResponse({"error": "invalid_client"}, 403))
+    try:
+        result = plugin.verify({"api_key": "ak", "secret_key": "sk"})
+    finally:
+        restore()
+    assert result.status == "invalid"
+
+    # 200 + access_token：valid
+    _, restore = _patch_client(FakeResponse({"access_token": "TOK"}, 200))
+    try:
+        result = plugin.verify({"api_key": "ak", "secret_key": "sk"})
+    finally:
+        restore()
+    assert result.status == "valid"
+
+
+def test_classify_http_status_first():
+    # 正常 200 语义保留
+    assert plugin._classify({"error_code": 0}, 200) == plugin._PROBE_OK
+    assert plugin._classify({"error_code": 0}, 201) == plugin._PROBE_OK
+    assert plugin._classify({"error_code": 6}, 200) == plugin._PROBE_DENIED
+    assert plugin._classify({"error_code": 14}, 200) == plugin._PROBE_DENIED
+    assert plugin._classify({"error_code": 17}, 200) == plugin._PROBE_QUOTA
+    assert plugin._classify({"error_code": 216}, 200) == plugin._PROBE_BUSINESS
+    assert plugin._classify({"error_code": 110}, 200) == plugin._PROBE_BAD_CRED
+
+    # 布尔 error_code 不是合法业务码
+    assert plugin._classify({"error_code": False}, 200) == plugin._PROBE_UNKNOWN
+    assert plugin._classify({"error_code": True}, 200) == plugin._PROBE_UNKNOWN
+
+    # 非 2xx + error_code 0 不得判 OK / DENIED
+    for status in (401, 403, 429):
+        assert plugin._classify({"error_code": 0}, status) == plugin._PROBE_UNKNOWN
+    # 5xx 一律服务端错误（先于业务码/错误体）
+    assert plugin._classify({"error_code": 0}, 500) == plugin._PROBE_SERVER
+    assert plugin._classify({"error": "internal_server_error"}, 502) == plugin._PROBE_SERVER
+
+    # 非 2xx 的无权限/限额业务码不得映射为 DENIED/QUOTA（否则会被当成 valid）
+    assert plugin._classify({"error_code": 6}, 403) == plugin._PROBE_UNKNOWN
+    assert plugin._classify({"error_code": 14}, 403) == plugin._PROBE_UNKNOWN
+    assert plugin._classify({"error_code": 17}, 403) == plugin._PROBE_UNKNOWN
+
+    # 非 2xx + 明确 token 失效证据 → invalid
+    assert plugin._classify({"error_code": 110}, 403) == plugin._PROBE_BAD_CRED
+    assert plugin._classify({"error_code": "111"}, 401) == plugin._PROBE_BAD_CRED
+    assert plugin._classify({"error": "InvalidAccessKeyId"}, 403) == plugin._PROBE_BAD_CRED
+    assert plugin._classify({"error": "InvalidCredential"}, 401) == plugin._PROBE_BAD_CRED
+
+    # 权限/作用域类 403 不是鉴权失败证据，不能假红
+    assert plugin._classify({"error": "AccessDenied"}, 403) == plugin._PROBE_UNKNOWN
+    assert plugin._classify(
+        {"error": "invalid token scope"}, 403) == plugin._PROBE_UNKNOWN
+
+
+def test_verify_token_http_status_first():
+    data = {"auth_mode": "access_token", "access_token": TOKEN}
+    cases = [
+        # 正常 200 语义
+        (({"error_code": 0, "error_msg": "SUCCESS"}, 200, None), "valid"),
+        (({"error_code": 6, "error_msg": "No permission"}, 200, None), "valid"),
+        (({"error_code": 17, "error_msg": "limit"}, 200, None), "valid"),
+        (({"error_code": 216201, "error_msg": "bad image"}, 200, None), "valid"),
+        (({"error_code": 110, "error_msg": "invalid token"}, 200, None), "invalid"),
+        # 非 2xx 永不 valid，即使 error_code 为 0
+        (({"error_code": 0}, 403, None), "error"),
+        (({"error_code": 0}, 500, None), "error"),
+        (({"error": "internal_server_error"}, 500, None), "error"),
+        # 布尔 error_code 不得判 valid
+        (({"error_code": False}, 200, None), "error"),
+        (({"error_code": True}, 200, None), "error"),
+        # 非 2xx 只有明确鉴权失败证据才 invalid
+        (({"error_code": 110}, 403, None), "invalid"),
+        (({"error": "InvalidAccessKeyId"}, 403, None), "invalid"),
+        (({"error": "InvalidCredential"}, 401, None), "invalid"),
+        # 权限类 401/403 无法判定，按 error
+        (({"error": "AccessDenied"}, 403, None), "error"),
+        (({"error_code": 6}, 403, None), "error"),
+        (({"error_code": 14}, 401, None), "error"),
+        # 既有网络异常分支
+        ((None, 0, "网络请求失败（ConnectError）"), "error"),
+        ((None, 500, None), "error"),
+        (({}, 200, None), "error"),
+    ]
+    for response, expected in cases:
+        restore = _patched(_call_api=lambda base, token, path, body, _r=response: _r)
+        try:
+            result = plugin.verify(dict(data))
+        finally:
+            restore()
+        assert result.status == expected, (response, result.status, result.message)
+        assert TOKEN not in result.message
 
 
 def main():

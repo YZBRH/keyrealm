@@ -18,6 +18,47 @@ def _load_plugin():
 
 plugin = _load_plugin()
 
+SKILL_DATA = {"kind": "skill_gateway", "api_key": "V2V-test-key", "soft_name": "tx_skills"}
+
+VALID_PAYLOAD = {
+    "result": {"code": 0, "msg": "请求成功"},
+    "object": {"code": "600519", "name": "贵州茅台", "now": "1542.00"},
+}
+
+
+class FakeResponse:
+    def __init__(self, payload=None, status_code=200, text=""):
+        self._payload = payload
+        self.status_code = status_code
+        self.text = text
+
+    def json(self):
+        return self._payload
+
+
+class _FakeClient:
+    def __init__(self, resp):
+        self._resp = resp
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get(self, *args, **kwargs):
+        return self._resp
+
+
+def _verify_with(payload, status_code):
+    """把网关客户端替换成固定响应，调用 verify（不联网）。"""
+    old = plugin._legacy_client
+    plugin._legacy_client = lambda: _FakeClient(FakeResponse(payload, status_code))
+    try:
+        return plugin.verify(SKILL_DATA)
+    finally:
+        plugin._legacy_client = old
+
 
 def test_manifest_identity():
     import json
@@ -71,6 +112,59 @@ def test_result_of_accepts_object_and_list():
     assert plugin._result_of({"result": {"code": 0, "msg": "ok"}})["code"] == 0
     assert plugin._result_of({"result": [{"code": 197001}]})["code"] == 197001
     assert plugin._result_of({"result": []}) == {}
+
+
+def test_verify_skill_2xx_code_zero_with_object_is_valid():
+    result = _verify_with(VALID_PAYLOAD, 200)
+    assert result.status == "valid"
+    assert "有效" in result.message
+
+
+def test_verify_skill_2xx_code_zero_without_object_is_error():
+    """2xx + code==0 但缺 object/data：结构不合理，不能判 valid。"""
+    result = _verify_with({"result": {"code": 0, "msg": "请求成功"}}, 200)
+    assert result.status == "error"
+    assert "缺少" in result.message
+
+
+def test_verify_skill_http_401_with_code_zero_and_no_evidence_is_error():
+    """HTTP 401 + 正文 code==0：不得判 valid；无凭据无效证据时归 error。"""
+    result = _verify_with(VALID_PAYLOAD, 401)
+    assert result.status == "error"
+    assert "HTTP 401" in result.message
+
+
+def test_verify_skill_http_401_with_invalid_evidence_is_invalid():
+    """HTTP 401 + 正文明确写凭据无效：判 invalid。"""
+    result = _verify_with(
+        {"result": {"code": 0, "msg": "invalid api key"}}, 401
+    )
+    assert result.status == "invalid"
+
+
+def test_verify_skill_http_403_with_code_zero_is_error():
+    """HTTP 403 + 正文 code==0：不得判 valid；无明确证据时归 error（可能只是权限不足）。"""
+    result = _verify_with(VALID_PAYLOAD, 403)
+    assert result.status == "error"
+    assert "HTTP 403" in result.message
+
+
+def test_verify_skill_http_404_with_code_zero_is_error():
+    result = _verify_with(VALID_PAYLOAD, 404)
+    assert result.status == "error"
+    assert "404" in result.message
+
+
+def test_verify_skill_http_429_with_code_zero_is_error():
+    result = _verify_with(VALID_PAYLOAD, 429)
+    assert result.status == "error"
+    assert "429" in result.message
+
+
+def test_verify_skill_http_500_with_code_zero_is_error():
+    result = _verify_with(VALID_PAYLOAD, 500)
+    assert result.status == "error"
+    assert "500" in result.message
 
 
 def main():

@@ -7,37 +7,91 @@ MCP 工具权限：全局开关 + 请求已鉴权标记（ContextVar）传播。
 """
 import shutil
 import sys
+import tempfile
 import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from _testutil import repo_default as _repo_default  # noqa: E402
 
 SANDBOX = ROOT / "tmp" / "test_mcp_permissions"
 
-from backend import database as db
+from backend import paths as _paths  # noqa: E402
 
-# 沙盒 DB（必须在任何连接建立之前改）
-db.DATA_DIR = SANDBOX
-db.DB_PATH = SANDBOX / "probe.db"
+# 导入前的仓库级路径快照；teardown 先复原、再删沙箱。
+_ORIGINAL_PATHS = {
+    "override": _paths._data_dir_override,
+    "data_dir": None,
+    "db_path": None,
+}
+
+_paths._data_dir_override = SANDBOX
+
+from backend import database as db  # noqa: E402
+
+_ORIGINAL_PATHS["data_dir"] = db.DATA_DIR
+_ORIGINAL_PATHS["db_path"] = db.DB_PATH
+
+
+def _activate_sandbox(reset=False):
+    """把 db 全局路径指回本模块沙箱并重建连接。
+
+    pytest 先导入同批所有模块再逐个执行，上一个模块可能已打开指向其它数据库
+    （甚至真实 data/）的连接；必须先关旧连接再 init_db()，否则会继续复用旧库。
+    """
+    _paths._data_dir_override = SANDBOX
+    db.DATA_DIR = SANDBOX
+    db.DB_PATH = SANDBOX / "probe.db"
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+    db._conn = None
+    if reset:
+        for suffix in ("", "-wal", "-shm"):
+            Path(f"{SANDBOX / 'probe.db'}{suffix}").unlink(missing_ok=True)
+    db.init_db()
+
+
+_activate_sandbox()
 
 from backend.mcp_server import _authenticated_var, _perm_denied  # noqa: E402
 
 
+def _assert_not_under_tmp():
+    tmp = Path(tempfile.gettempdir()).resolve()
+    for label, value in (("override", _paths._data_dir_override),
+                         ("DATA_DIR", db.DATA_DIR), ("DB_PATH", db.DB_PATH)):
+        if value is None:
+            continue
+        try:
+            Path(value).resolve().relative_to(tmp)
+        except (OSError, ValueError):
+            continue
+        raise AssertionError(f"{label} 仍指向系统临时目录: {value}")
+
+
 def setup_module():
+    # 同批其它模块可能已把路径改成自己的沙箱或复原成仓库默认值；重新激活并清库。
+    _activate_sandbox(reset=True)
     SANDBOX.mkdir(parents=True, exist_ok=True)
     db.init_db()
 
 
 def teardown_module():
-    try:
-        if getattr(db, "_conn", None) is not None:
-            db._conn.close()
-            db._conn = None
-    except Exception:  # noqa: BLE001
-        pass
-    if SANDBOX.exists():
-        shutil.rmtree(SANDBOX, ignore_errors=True)
+    if getattr(db, "_conn", None) is not None:
+        db._conn.close()
+        db._conn = None
+    default_dir = _paths.default_data_dir()
+    _paths._data_dir_override = _repo_default(_ORIGINAL_PATHS["override"], None)
+    db.DATA_DIR = _repo_default(_ORIGINAL_PATHS["data_dir"], default_dir)
+    db.DB_PATH = _repo_default(
+        _ORIGINAL_PATHS["db_path"], default_dir / "credentials.db")
+    assert _paths._data_dir_override is None, _paths._data_dir_override
+    assert db.DATA_DIR == default_dir, db.DATA_DIR
+    assert db.DB_PATH == default_dir / "credentials.db", db.DB_PATH
+    _assert_not_under_tmp()
+    shutil.rmtree(SANDBOX, ignore_errors=True)
 
 
 def _in_thread(fn):

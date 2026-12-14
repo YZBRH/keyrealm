@@ -65,11 +65,14 @@ def test_mcp_lifecycle():
 
         port = free_port()
         log = Path(tmp) / "mcp.log"
+        # 单实例锁默认落在仓库 data/ 下；测试显式指到临时目录，避免改写真实锁文件。
+        env = cli_env(PASSWORD)
+        env["KEYREALM_INSTANCE_LOCK"] = str(Path(tmp) / ".instance.lock")
         with open(log, "w", encoding="utf-8") as sink:
             proc = subprocess.Popen(
                 [PYTHON, str(MAIN), "--cli", "--data-dir", tmp,
                  "mcp", "start", "--host", "127.0.0.1", "--port", str(port), "--new-token"],
-                cwd=str(ROOT), env=cli_env(PASSWORD), stdout=sink, stderr=subprocess.STDOUT,
+                cwd=str(ROOT), env=env, stdout=sink, stderr=subprocess.STDOUT,
             )
             try:
                 assert wait_port("127.0.0.1", port, timeout=30), log.read_text(encoding="utf-8", errors="replace")
