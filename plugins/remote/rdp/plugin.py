@@ -1,7 +1,9 @@
 """RDP 凭据：使用 aardwolf 完成 CredSSP/NLA 登录校验。
 
 - 优先 ``auth_only=True``：只做 CredSSP/NLA 认证，不建立桌面会话。
-- 服务器不支持 NLA 时回退一次完整 RDP 登录（随后立即断开），以校验证书 / 标准 RDP 安全下的凭据。
+- 默认**不**回退完整登录（完整登录会创建桌面会话并留下更完整的登录记录）；仅在凭据
+  显式开启 ``allow_full_login`` 时，服务器不支持 NLA 才回退一次完整 RDP 登录（随后立即断开），
+  以校验证书 / 标准 RDP 安全下的凭据。
 - 密码错误、账户被拒等认证失败返回 ``invalid``；网络 / TLS / 协议错误返回 ``error``。
 """
 from __future__ import annotations

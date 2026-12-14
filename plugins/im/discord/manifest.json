@@ -1,6 +1,6 @@
 {
   "name": "Discord Webhook",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "credential_type": "im_discord",
   "author": "Keyrealm",
   "description": "验证 Discord Webhook URL 有效性",

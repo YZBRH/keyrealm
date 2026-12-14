@@ -1,6 +1,6 @@
 {
   "name": "DNSPod",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "credential_type": "dns_dnspod",
   "author": "Keyrealm",
   "description": "验证 DNSPod API Token 有效性并统计名下域名数量",

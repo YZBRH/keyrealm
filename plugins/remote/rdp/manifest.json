@@ -1,6 +1,6 @@
 {
   "name": "RDP",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "credential_type": "remote_rdp",
   "author": "Keyrealm",
   "description": "管理 RDP 登录凭据，使用 NLA/CredSSP 校验账户密码（默认不回退完整登录）",

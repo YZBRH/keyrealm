@@ -39,6 +39,8 @@ from urllib.parse import unquote, urlsplit
 from backend.plugin_sdk import VerifyResult, guarded, log, proxy, timeout
 
 NAME = "Telegram API ID / Hash"
+# session_info 只本地解析会话串（不联网），匿名模式下应放行。
+LOCAL_ACTIONS = {"session_info"}
 DISPLAY_FIELD = "api_id"
 HASH_FIELD = "api_hash"
 SESSION_FIELD = "session_string"
@@ -315,6 +317,76 @@ def verify(data) -> VerifyResult:
     if not parts:
         return VerifyResult(status="invalid", message="至少需要 api_id/api_hash，或一段会话串")
     return _combine(parts)
+
+
+# ── 可选操作：会话串信息（纯本地）─────────────────────────
+
+def _server_endpoint(server, port) -> str:
+    """拼接 ``host:port``；IPv6 主机必须加方括号（``[2001:db8::1]:443``）。"""
+    host = str(server or "-")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    port_text = "-" if port is None else str(port)
+    return f"{host}:{port_text}"
+
+
+def _as_text(value) -> str:
+    """统一转字符串并去除首尾空白。"""
+    if value is None:
+        return ""
+    return str(value).strip()
+
+
+def actions(data) -> list[dict]:
+    """只有填了会话串才提供「会话信息」；api_id / api_hash 没有可本地执行的操作。"""
+    data = data or {}
+    if not _as_text(data.get(SESSION_FIELD)):
+        return []
+    return [{
+        "id": "session_info",
+        "name": "查看会话信息",
+        "kind": "form",
+        "group": "查看",
+        "order": 10,
+        "submit": "解析",
+        "description": "本地解析会话串结构（不回显会话串、不联网复用会话）",
+        "fields": [],
+    }]
+
+
+def run_action(action_id: str, params: dict, data: dict) -> dict:
+    """执行操作：本地解析 StringSession（只读、无网络、无副作用）。
+
+    只展示结构信息；会话串本身与 auth_key 原文绝不回显。由于 StringSession 不含用户身份，
+    且插件刻意不联网复用会话，user_id 与「是否已授权」都无法给出确定值，如实标注为未知。
+    """
+    data = data or {}
+    if action_id != "session_info":
+        return {"ok": False, "error": "未知操作"}
+    session_text = _as_text(data.get(SESSION_FIELD))
+    if not session_text:
+        return {"ok": False, "error": "缺少会话串"}
+    result = _inspect_session(session_text)
+    if result.status != "unknown":
+        return {"ok": False, "error": result.message}
+    session = (result.account_info or {}).get("session") or {}
+    lines = [
+        "用户 ID：会话串不含（Telethon StringSession 只保存 DC / 服务器 / 端口 / auth_key）",
+        f"数据中心 (DC)：{session.get('dc_id', '-')}",
+        f"服务器：{_server_endpoint(session.get('server'), session.get('port'))}",
+        f"auth_key：{session.get('auth_key_bytes', '-')} 字节"
+        f"（SHA-256 指纹 {session.get('auth_key_fingerprint', '-')}）",
+        "是否已授权：结构上已登录（含非空 auth_key）；远端登录态未联网验证",
+    ]
+    return {"ok": True, "output": "\n".join(lines)}
+
+
+def local_verify(data) -> bool:
+    """verify 是否会完全本地完成：只填了会话串（没有 api_id/api_hash）时只做本地解析。"""
+    data = data or {}
+    has_pair = bool(str(data.get(DISPLAY_FIELD) or "").strip()
+                    or str(data.get(HASH_FIELD) or "").strip())
+    return bool(str(data.get(SESSION_FIELD) or "").strip()) and not has_pair
 
 
 def get_display_summary(data) -> str:

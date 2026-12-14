@@ -1,6 +1,6 @@
 {
   "name": "微信小程序",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "credential_type": "im_wechat_miniprogram",
   "author": "Keyrealm",
   "description": "验证 微信小程序 AppID + AppSecret，支持获取调用凭据/小程序基础信息/接口调用配额",

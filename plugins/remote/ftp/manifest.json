@@ -1,9 +1,9 @@
 {
   "name": "FTP",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "credential_type": "remote_ftp",
   "author": "Keyrealm",
-  "description": "管理 FTP / FTPS 登录凭据并验证登录（支持匿名、显式与隐式 TLS）",
+  "description": "管理 FTP / FTPS 登录凭据并验证登录（支持匿名、显式与隐式 TLS），可浏览目录与下载文件",
   "icon": "logo.svg",
   "fields": [
     {
@@ -65,7 +65,7 @@
       "type": "checkbox",
       "required": false,
       "default": true,
-      "hint": "默认开启；登录验证本身不传输数据，此设置保留给后续文件操作。"
+      "hint": "默认开启；目录浏览与文件下载沿用此设置（部分内网服务器只支持主动模式时请关闭）。"
     },
     {
       "key": "timeout",

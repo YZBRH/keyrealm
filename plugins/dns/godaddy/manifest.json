@@ -1,6 +1,6 @@
 {
   "name": "GoDaddy",
-  "version": "1.0.0",
+  "version": "1.0.5",
   "credential_type": "dns_godaddy",
   "author": "Keyrealm",
   "description": "验证 GoDaddy API Key / Secret 有效性",
@@ -11,6 +11,7 @@
       "label": "API Key",
       "type": "text",
       "required": true,
+      "sensitive": true,
       "placeholder": "GoDaddy API Key"
     },
     {

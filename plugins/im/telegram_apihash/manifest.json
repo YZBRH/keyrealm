@@ -1,6 +1,6 @@
 {
   "name": "Telegram API ID / Hash",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "credential_type": "im_telegram_apihash",
   "author": "Keyrealm",
   "description": "验证 Telegram api_id / api_hash（未登录状态探针，不发送验证码），并离线解析会话串",

@@ -10,7 +10,7 @@
 
 参考文档：https://support.dnspod.cn/api/domains-list/
 """
-from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
+from backend.plugin_sdk import VerifyResult, guarded, make_client, safe_json
 
 # DNSPod 明确的鉴权/账号类失败状态码：
 # "-1" 登录失败、"-2" 需要实名认证、"-3" 缺少参数或 token 非法、
@@ -31,26 +31,23 @@ def _verify_dnspod(data: dict) -> VerifyResult:
 
     code == "1" 表示 Token 有效，并返回名下域名列表用于统计数量。
     """
-    dp_id = (data.get("dp_id") or "").strip()
-    dp_key = (data.get("dp_key") or "").strip()
-
-    with make_client() as client:
-        resp = client.post(
-            "https://dnsapi.cn/Domain.List",
-            data={
-                "login_token": f"{dp_id},{dp_key}",
-                "format": "json",
-                "lang": "cn",
-                "error_on_empty": "no",
-            },
+    status, payload = _dnspod_post("Domain.List", data, error_on_empty="no")
+    if status >= 500:
+        return VerifyResult(
+            status="error",
+            message=f"DNSPod 服务端错误 (HTTP {status})，无法判定凭证状态",
         )
-
-    payload = safe_json(resp)
     if payload is None:
         # 非 JSON 响应（如网关错误页）视为无法确认
         return VerifyResult(
             status="error",
-            message=f"响应非 JSON (HTTP {resp.status_code}): {body_snippet(resp)}",
+            message=f"响应非 JSON (HTTP {status})，无法判定凭证状态",
+        )
+    if not (200 <= status < 300):
+        # 业务码只在 2xx 下生效；非 2xx 一律不判 valid / invalid
+        return VerifyResult(
+            status="error",
+            message=f"DNSPod 返回 HTTP {status}，非预期状态，未作判定",
         )
 
     status_info = payload.get("status")
@@ -68,7 +65,7 @@ def _verify_dnspod(data: dict) -> VerifyResult:
         return VerifyResult(status="invalid", message=message)
 
     if not code:
-        return _unconfirmed(resp.status_code, body_snippet(resp))
+        return _unconfirmed(status, "")
 
     detail = f"{api_message}" if api_message else f"code {code}"
     return VerifyResult(status="error", message=f"无法确认凭证状态 ({detail})")
@@ -206,11 +203,24 @@ def actions(data: dict) -> list[dict]:
     ]
 
 
-def _dnspod_post(path: str, data: dict, **payload) -> dict:
+def _dnspod_post(path: str, data: dict, **payload) -> tuple[int, dict | None]:
+    """POST DNSPod API，返回 ``(HTTP 状态码, JSON 回包或 None)``。
+
+    业务码（status.code）只在 HTTP 2xx 下有意义；调用方必须先看状态码。
+    """
     body = {"login_token": _login_token(data), "format": "json", "lang": "cn", **payload}
     with make_client() as client:
         resp = client.post(f"{_DNSPOD_API}/{path}", data=body)
-    return safe_json(resp) or {}
+    return resp.status_code, safe_json(resp)
+
+
+def _http_gate(status: int) -> str:
+    """非 2xx 时返回一句不可判定的说明；2xx 返回空串。"""
+    if status >= 500:
+        return f"上游返回 HTTP {status}，服务端错误，无法判定"
+    if not (200 <= status < 300):
+        return f"上游返回 HTTP {status}，非预期状态，未作判定"
+    return ""
 
 
 def _status(payload: dict) -> tuple[str, str]:
@@ -266,12 +276,15 @@ def _write_record(action_id: str, params: dict, data: dict) -> dict:
     if action_id == "edit_record":
         if not record_id:
             return _fail("缺少记录 ID，无法修改（请从解析记录列表行内的「修改」进入）")
-        payload = _dnspod_post("Record.Modify", data, record_id=record_id, **common)
+        status, payload = _dnspod_post("Record.Modify", data, record_id=record_id, **common)
         verb = "修改"
     else:
-        payload = _dnspod_post("Record.Create", data, **common)
+        status, payload = _dnspod_post("Record.Create", data, **common)
         verb = "新增"
 
+    gate = _http_gate(status)
+    if gate or payload is None:
+        return _fail(f"{verb}解析记录失败（HTTP {status}）：{gate or '响应非 JSON'}")
     code, message = _status(payload)
     if code != "1":
         return _fail(f"{verb}解析记录失败（code {code}）：{message}")
@@ -289,7 +302,10 @@ def _execute(action_id: str, params: dict, data: dict) -> dict:
     params = params or {}
     try:
         if action_id == "list_domains":
-            payload = _dnspod_post("Domain.List", data)
+            status, payload = _dnspod_post("Domain.List", data)
+            gate = _http_gate(status)
+            if gate or payload is None:
+                return _fail(f"查询域名失败（HTTP {status}）：{gate or '响应非 JSON'}")
             code, message = _status(payload)
             if code != "1":
                 return _fail(f"查询域名失败（code {code}）：{message}")
@@ -316,7 +332,10 @@ def _execute(action_id: str, params: dict, data: dict) -> dict:
             domain = (params.get("domain") or "").strip()
             if not domain:
                 return _fail("请先选择域名（从「域名列表」行内的「解析」进入）")
-            payload = _dnspod_post("Record.List", data, domain=domain)
+            status, payload = _dnspod_post("Record.List", data, domain=domain)
+            gate = _http_gate(status)
+            if gate or payload is None:
+                return _fail(f"查询解析失败（HTTP {status}）：{gate or '响应非 JSON'}")
             code, message = _status(payload)
             if code != "1":
                 return _fail(f"查询解析失败（code {code}）：{message}")

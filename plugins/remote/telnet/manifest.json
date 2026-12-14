@@ -1,9 +1,9 @@
 {
   "name": "Telnet",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "credential_type": "remote_telnet",
   "author": "Keyrealm",
-  "description": "管理 Telnet 登录凭据，实际尝试登录并确认成功 / 失败",
+  "description": "管理 Telnet 登录凭据，实际尝试登录并确认成功 / 失败，可读取初始 Banner（不登录）",
   "icon": "logo.svg",
   "fields": [
     {

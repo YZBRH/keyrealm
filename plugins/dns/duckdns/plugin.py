@@ -26,37 +26,65 @@ def _normalize_duckdns_domain(raw: str) -> str:
     return value
 
 
-def _doh_resolve_a(fqdn: str) -> str | None:
-    """用 Cloudflare DoH 查询 A 记录，返回首个 IPv4；失败或无记录返回 None。"""
+def _doh_lookup(fqdn: str, record_type: str) -> tuple[str | None, str]:
+    """用 Cloudflare DoH 查询指定记录，返回 ``(值, 错误)``。
+
+    只有「拿到了可信的 DoH 响应」才算查询成功：网络异常 / 非 2xx / 非 JSON 都返回
+    非空错误，调用方不得把这类响应当成「无记录」或成功。查询成功但没有记录时返回
+    ``(None, "")``。
+    """
+    record_type = record_type.upper()
+    type_code = 1 if record_type == "A" else 16
     try:
         with make_client() as client:
             resp = client.get(
                 _DOH_URL,
-                params={"name": fqdn, "type": "A"},
+                params={"name": fqdn, "type": record_type},
                 headers={"Accept": "application/dns-json"},
             )
-        payload = safe_json(resp)
-    except Exception:  # noqa: BLE001 - 解析失败按无记录处理
-        return None
+    except Exception:  # noqa: BLE001 - 网络异常按查询失败处理
+        return None, "DoH 请求异常"
+
+    status = getattr(resp, "status_code", 0)
+    if not (200 <= status < 300):
+        return None, f"请求失败（HTTP {status}）"
+    payload = safe_json(resp)
+    if payload is None:
+        return None, f"响应不是 JSON（HTTP {status}）"
+
     for ans in (payload or {}).get("Answer") or []:
-        if ans.get("type") == 1 and ans.get("data"):
-            return str(ans["data"])
-    return None
+        if ans.get("type") == type_code and ans.get("data"):
+            value = str(ans["data"])
+            if type_code == 16:
+                value = value.strip().strip('"')
+            return value, ""
+    return None, ""
 
 
-def _duckdns_update(domain: str, token: str, ip: str | None) -> tuple[bool, str]:
-    """调用 DuckDNS update 接口；返回 (是否 OK, 状态行)。
+def _doh_resolve_a(fqdn: str) -> str | None:
+    """用 Cloudflare DoH 查询 A 记录，返回首个 IPv4；失败或无记录返回 None。"""
+    value, _error = _doh_lookup(fqdn, "A")
+    return value
 
-    ip 为 None 时由 DuckDNS 使用请求来源 IP；给定 ip 时写入该 IP。
+
+def _duckdns_update(domain: str, token: str, ip: str | None) -> tuple[bool, str, int]:
+    """调用 DuckDNS update 接口；返回 ``(是否 OK, 状态行, HTTP 状态码)``。
+
+    HTTP 非 2xx 时无论正文是不是 ``OK`` 都不算成功，状态行会给出
+    ``请求失败（HTTP <status>）``。ip 为 None 时由 DuckDNS 使用请求来源 IP；给定 ip
+    时写入该 IP。
     """
     params: dict[str, str] = {"domains": domain, "token": token, "txt": "", "verbose": "true"}
     if ip:
         params["ip"] = ip
     with make_client() as client:
         resp = client.get("https://www.duckdns.org/update", params=params)
+    http_status = resp.status_code
+    if not (200 <= http_status < 300):
+        return False, f"请求失败（HTTP {http_status}）", http_status
     text = (resp.text or "").strip()
     status_line = text.splitlines()[0].strip().upper() if text else ""
-    return status_line == "OK", status_line
+    return status_line == "OK", status_line, http_status
 
 
 def _verify_duckdns(data: dict) -> VerifyResult:
@@ -81,8 +109,14 @@ def _verify_duckdns(data: dict) -> VerifyResult:
             message=f"无法读取 {fqdn} 当前 A 记录，为避免残留测试 IP 已中止（未做任何写入）",
         )
 
-    ok, status_line = _duckdns_update(domain, token, _DUCKDNS_TEST_IP)
+    ok, status_line, http_status = _duckdns_update(domain, token, _DUCKDNS_TEST_IP)
     if not ok:
+        # 非 2xx 是上游/网络故障，不能据此判凭证无效；2xx + KO 才是 token/域名问题。
+        if not (200 <= http_status < 300):
+            return VerifyResult(
+                status="error",
+                message=f"{status_line}，无法确认凭证状态",
+            )
         # DuckDNS 拒绝（KO）→ token 或域名不正确，未改动记录
         return VerifyResult(
             status="invalid",
@@ -100,7 +134,7 @@ def _verify_duckdns(data: dict) -> VerifyResult:
     # 无论验证结果如何，都还原原始解析，并确认还原是否生效
     restored = False
     try:
-        restored, _ = _duckdns_update(domain, token, original)
+        restored, _, _ = _duckdns_update(domain, token, original)
         if restored:
             for _ in range(3):
                 if _doh_resolve_a(fqdn) == original:
@@ -161,32 +195,26 @@ def verify(data):
 
 def _doh_resolve_txt(fqdn: str) -> str | None:
     """用 Cloudflare DoH 查询 TXT 记录，返回首个值（已去掉两侧引号）；无记录返回 None。"""
-    try:
-        with make_client() as client:
-            resp = client.get(
-                _DOH_URL,
-                params={"name": fqdn, "type": "TXT"},
-                headers={"Accept": "application/dns-json"},
-            )
-        payload = safe_json(resp)
-    except Exception:  # noqa: BLE001 - 解析失败按无记录处理
-        return None
-    for ans in (payload or {}).get("Answer") or []:
-        if ans.get("type") == 16 and ans.get("data"):
-            return str(ans["data"]).strip().strip('"')
-    return None
+    value, _error = _doh_lookup(fqdn, "TXT")
+    return value
 
 
-def _duckdns_clear(domain: str, token: str) -> tuple[bool, str]:
-    """清除该子域名的 TXT 记录（DuckDNS 的 clear 语义）；返回 (是否 OK, 状态行)。"""
+def _duckdns_clear(domain: str, token: str) -> tuple[bool, str, int]:
+    """清除该子域名的 TXT 记录（DuckDNS 的 clear 语义）。
+
+    返回 ``(是否 OK, 状态行, HTTP 状态码)``；非 2xx 时即使正文是 ``OK`` 也不算成功。
+    """
     with make_client() as client:
         resp = client.get(
             "https://www.duckdns.org/update",
             params={"domains": domain, "token": token, "clear": "true"},
         )
+    http_status = resp.status_code
+    if not (200 <= http_status < 300):
+        return False, f"请求失败（HTTP {http_status}）", http_status
     text = (resp.text or "").strip()
     status_line = text.splitlines()[0].strip().upper() if text else ""
-    return status_line == "OK", status_line
+    return status_line == "OK", status_line, http_status
 
 
 def actions(data: dict) -> list[dict]:
@@ -264,8 +292,12 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
             if not domain:
                 return {"ok": False, "error": "请填写域名"}
             fqdn = f"{domain}{_DUCKDNS_FQDN_SUFFIX}"
-            ip = _doh_resolve_a(fqdn)
-            txt = _doh_resolve_txt(fqdn)
+            ip, ip_error = _doh_lookup(fqdn, "A")
+            if ip_error:
+                return {"ok": False, "error": f"{ip_error}：无法查询 {fqdn} 的 A 记录"}
+            txt, txt_error = _doh_lookup(fqdn, "TXT")
+            if txt_error:
+                return {"ok": False, "error": f"{txt_error}：无法查询 {fqdn} 的 TXT 记录"}
             rows = [
                 {"type": "A", "name": fqdn, "value": ip or "—", "domain": domain},
                 {"type": "TXT", "name": fqdn, "value": txt or "—", "domain": domain},
@@ -277,8 +309,11 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
             if not domain:
                 return {"ok": False, "error": "请填写域名"}
             ip = (params.get("ip") or "").strip()
-            ok, status_line = _duckdns_update(domain, (data.get("token") or "").strip(), ip or None)
+            ok, status_line, http_status = _duckdns_update(
+                domain, (data.get("token") or "").strip(), ip or None)
             if not ok:
+                if not (200 <= http_status < 300):
+                    return {"ok": False, "error": f"{status_line}：更新未生效"}
                 return {"ok": False, "error": f"DuckDNS 返回 {status_line or '空响应'}（更新未生效）"}
             target = ip or "当前公网 IP"
             return {"ok": True, "output": f"已更新 {domain}{_DUCKDNS_FQDN_SUFFIX} → {target}"}
@@ -287,8 +322,11 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
             domain = _normalize_duckdns_domain(params.get("domain") or data.get("domain") or "")
             if not domain:
                 return {"ok": False, "error": "请填写域名"}
-            ok, status_line = _duckdns_clear(domain, (data.get("token") or "").strip())
+            ok, status_line, http_status = _duckdns_clear(
+                domain, (data.get("token") or "").strip())
             if not ok:
+                if not (200 <= http_status < 300):
+                    return {"ok": False, "error": f"{status_line}：清除未生效"}
                 return {"ok": False, "error": f"DuckDNS 返回 {status_line or '空响应'}（清除未生效）"}
             return {"ok": True, "output": f"已清除 {domain}{_DUCKDNS_FQDN_SUFFIX} 的 TXT 记录"}
 

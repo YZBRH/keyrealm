@@ -23,9 +23,10 @@
   认证失败(授权码错)  → invalid
   连接/超时/其它异常  → error
 
-可选操作（凭据含 host/username/password 时可见，均只读、绝不回显授权码）：
+可选操作（凭据含 host/username/password 时可见，错误信息绝不回显授权码）：
   - ``inbox``     (list) 经 IMAP 列出最近若干封（时间 / 发件人 / 主题 / 是否带附件）
   - ``read_mail`` (list) 「查看收件箱」的行内下钻，读取单封正文与基本头部
+  - ``send_mail`` (form) 通过 SMTP 真实发送一封邮件（**写操作**，提交前二次确认）
 IMAP 主机默认由 ``smtp.*`` 推导为 ``imap.*``，端口默认 993；非 993 端口先试
 STARTTLS 再回落 SSL。全程用 EXAMINE / ``BODY.PEEK``，不置「已读」标记、不改动邮箱。
 网易 163/126 额外要求登录后先按 RFC 2971 发 ``ID`` 声明客户端身份，否则 EXAMINE 会
@@ -654,6 +655,26 @@ def actions(data: dict) -> list[dict]:
             "empty_text": "没有可显示的正文",
             "fields": [],
         },
+        {
+            "id": "send_mail",
+            "name": "发送邮件",
+            "kind": "form",
+            "group": "邮箱",
+            "order": 30,
+            "description": "通过当前 SMTP 服务器真实投递一封纯文本邮件。",
+            "write": True,
+            "submit": "发送",
+            "confirm": ("将通过当前 SMTP 服务器真实投递这封邮件给收件人，发送后无法撤回。"
+                        "确认发送？"),
+            "fields": [
+                {"key": "to", "label": "收件人", "type": "text", "required": True,
+                 "placeholder": "多个地址用逗号分隔"},
+                {"key": "cc", "label": "抄送", "type": "text", "required": False,
+                 "placeholder": "可选，多个地址用逗号分隔"},
+                {"key": "subject", "label": "主题", "type": "text", "required": False},
+                {"key": "body", "label": "正文", "type": "textarea", "required": True},
+            ],
+        },
     ]
 
 
@@ -800,12 +821,176 @@ def _run_read_mail(params: dict, data: dict) -> dict:
         _safe_imap_close(conn)
 
 
+# ── 写操作：发送邮件（真实投递，提交前由前端二次确认）────────
+
+_ADDRESS_SPLIT_RE = re.compile(r"[,;，；\s]+")
+
+
+def _parse_addresses(raw: Any) -> list[str]:
+    """收件人输入支持逗号 / 分号 / 空白分隔。"""
+    return [part for part in _ADDRESS_SPLIT_RE.split(_as_text(raw)) if part]
+
+
+def _address_error(addresses: list[str], label: str) -> str:
+    """做最低限度的地址校验：拒绝头注入与空 local/domain。"""
+    for address in addresses:
+        if any(ch in address for ch in "\r\n\x00"):
+            return f"{label}地址包含非法字符"
+        local, sep, domain = address.rpartition("@")
+        if not sep or not local or not domain:
+            return f"{label}地址不合法：{address}"
+    return ""
+
+
+def _header_value(raw: Any, label: str) -> str:
+    """头部字段不允许换行，避免主题注入额外头。"""
+    value = _as_text(raw)
+    if any(ch in value for ch in "\r\n\x00"):
+        raise ValueError(f"{label}包含非法字符")
+    return value
+
+
+def _connect_action_smtp(host: str, port: int, use_ssl: bool):
+    """按与 verify 相同的方式建连（SSL 或 STARTTLS）。异常交由调用方分类。"""
+    if use_ssl:
+        return _connect_smtp_ssl(host, port)
+    server = TunneledSMTP(host, port, timeout=timeout())
+    server.ehlo()
+    server.starttls(context=ssl_context(verify=False))
+    server.ehlo()
+    return server
+
+
+def _login_action_smtp(server: smtplib.SMTP, username: str, password: str) -> str:
+    """登录；成功返回空串，失败返回可直接展示的中文原因。异常交由调用方分类。"""
+    auth = _auth_login(server, username, password)
+    if auth is None:
+        server.login(username, password)
+        return ""
+    code, resp = auth
+    detail = _redact(_err_text(resp), password)
+    if code == 535:
+        return f"认证失败：{detail or '账号或授权码错误'}"
+    if code != 235:
+        return f"SMTP 认证异常（{code}）：{detail or '服务器未返回原因'}"
+    return ""
+
+
+def _run_send_mail(params: dict, data: dict) -> dict:
+    """通过 SMTP 真实发送一封纯文本邮件。From 取凭据里的邮箱账号。"""
+    from email.message import EmailMessage
+    from email.utils import formatdate, make_msgid
+
+    host = _as_text(data.get("host"))
+    username = _as_text(data.get("username"))
+    password = _as_text(data.get("password"))
+    from_addr = _as_text(data.get("email")) or username
+    if not host:
+        return {"ok": False, "error": "SMTP 服务器地址为空"}
+    if not username:
+        return {"ok": False, "error": "邮箱账号为空"}
+    if not password:
+        return {"ok": False, "error": "授权码 / 应用专用密码为空"}
+
+    to_list = _parse_addresses(params.get("to"))
+    cc_list = _parse_addresses(params.get("cc"))
+    if not to_list:
+        return {"ok": False, "error": "收件人不能为空"}
+    error = _address_error(to_list, "收件人") or _address_error(cc_list, "抄送")
+    if error:
+        return {"ok": False, "error": error}
+    body = str(params.get("body") or "")
+    if not body.strip():
+        return {"ok": False, "error": "正文不能为空"}
+    try:
+        subject = _header_value(params.get("subject"), "主题")
+    except ValueError as exc:
+        return {"ok": False, "error": str(exc)}
+
+    use_ssl = _as_bool(data.get("ssl"), True)
+    port = _as_port(data.get("port"), DEFAULT_SSL_PORT if use_ssl else DEFAULT_STARTTLS_PORT)
+
+    if any(ch in from_addr for ch in "\r\n\x00"):
+        return {"ok": False, "error": "发件地址包含非法字符"}
+    message = EmailMessage()
+    message["From"] = from_addr
+    message["To"] = ", ".join(to_list)
+    if cc_list:
+        message["Cc"] = ", ".join(cc_list)
+    message["Subject"] = subject or "(无主题)"
+    message["Date"] = formatdate(localtime=True)
+    message["Message-ID"] = make_msgid()
+    message.set_content(body)
+
+    server: Optional[smtplib.SMTP] = None
+    try:
+        try:
+            server = _connect_action_smtp(host, port, use_ssl)
+        except TimeoutError:
+            return {"ok": False, "error": f"连接超时（{int(timeout())} 秒）"}
+        except smtplib.SMTPConnectError as exc:
+            return {"ok": False, "error": f"无法连接 SMTP 服务器：{exc}"}
+        except smtplib.SMTPException as exc:
+            return {"ok": False, "error": f"SMTP 连接失败：{exc}"}
+        except ssl.SSLError as exc:
+            if _looks_like_legacy_tls(exc):
+                return {"ok": False, "error": f"SSL/TLS 握手失败：{_tls_hint()}"}
+            return {"ok": False, "error": f"SSL/TLS 握手失败：{exc}"}
+        except socket.gaierror as exc:
+            return {"ok": False, "error": f"无法解析服务器地址：{exc}"}
+        except RuntimeError as exc:
+            return {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            return {"ok": False, "error": f"网络连接失败：{exc}"}
+
+        auth_error = _login_action_smtp(server, username, password)
+        if auth_error:
+            return {"ok": False, "error": auth_error}
+
+        recipients = to_list + cc_list
+        refused = server.send_message(message, from_addr=from_addr, to_addrs=recipients)
+        if refused:
+            # sendmail 的约定：全部成功返回 {}；部分被拒返回 {地址: (code, resp)}。
+            # 只要有地址被拒就按失败上报，并逐个列出地址与服务器给的原因。
+            details = []
+            for address, (code, response) in refused.items():
+                reason = _redact(_err_text(response), password)
+                details.append(f"{address}（{code} {reason or '服务器未返回原因'}）")
+            return {
+                "ok": False,
+                "error": "部分收件人被服务器拒绝：" + "；".join(details),
+            }
+        cc_note = f"（抄送 {len(cc_list)} 个地址）" if cc_list else ""
+        return {"ok": True, "output": f"邮件已提交给 SMTP 服务器：{'、'.join(to_list)}{cc_note}"}
+    except smtplib.SMTPAuthenticationError as exc:
+        detail = _redact(_err_text(getattr(exc, "smtp_error", b"")), password)
+        return {"ok": False, "error": f"认证失败：{detail or '账号或授权码错误'}"}
+    except smtplib.SMTPRecipientsRefused as exc:
+        detail = _redact(_err_text(exc), password)
+        return {"ok": False, "error": f"收件人被服务器拒绝：{detail[:300]}"}
+    except smtplib.SMTPDataError as exc:
+        detail = _redact(_err_text(getattr(exc, "smtp_error", b"")), password)
+        return {"ok": False, "error": f"服务器拒绝邮件内容（{exc.smtp_code}）：{detail[:300]}"}
+    except smtplib.SMTPServerDisconnected:
+        return {"ok": False, "error": "发送阶段连接被服务器断开：常见于登录频率限制或服务器拒收"}
+    except smtplib.SMTPException as exc:
+        detail = _redact(_err_text(exc), password)
+        return {"ok": False, "error": f"SMTP 发送失败：{detail[:300] or type(exc).__name__}"}
+    except (OSError, ValueError) as exc:
+        return {"ok": False,
+                "error": f"发送失败：{_redact(_err_text(exc) or type(exc).__name__, password)}"}
+    finally:
+        _safe_quit(server)
+
+
 def run_action(action_id: str, params: dict, data: dict) -> dict:
-    """执行操作：经 IMAP 只读查看收件箱 / 邮件正文（不改动邮箱状态）。"""
+    """执行操作：经 IMAP 只读查看收件箱 / 邮件正文，或经 SMTP 真实发送邮件。"""
     if action_id == "inbox":
         return _run_inbox(params or {}, data or {})
     if action_id == "read_mail":
         return _run_read_mail(params or {}, data or {})
+    if action_id == "send_mail":
+        return _run_send_mail(params or {}, data or {})
     return {"ok": False, "error": "未知操作"}
 
 

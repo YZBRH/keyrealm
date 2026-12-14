@@ -1,6 +1,6 @@
 {
   "name": "Telegram Bot",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "credential_type": "im_telegram",
   "author": "Keyrealm",
   "description": "验证 Telegram Bot Token 有效性",

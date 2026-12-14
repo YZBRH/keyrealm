@@ -55,6 +55,14 @@ APP_ID = "bot"
 # 业务码：session 过期（需重新扫码登录）
 CODE_SESSION_EXPIRED = -14
 
+# 正常回包至少带其中一项；HTML / {} / 陌生 JSON 都不算预期形状。
+_EXPECTED_KEYS = ("ret", "errcode", "msgs", "get_updates_buf")
+# 4xx 判 invalid 需要正文里出现这些明确的登录态失效特征
+_AUTH_FAIL_MARKS = (
+    "token", "session", "expired", "unauthorized", "auth",
+    "登录", "失效", "过期",
+)
+
 # item.type → 展示名
 _ITEM_KINDS = {1: "文本", 2: "图片", 3: "语音", 4: "文件", 5: "视频"}
 # 没有原始文件名时给的默认后缀（图片/视频/语音上游不带文件名，只能按惯例猜；用户可在另存为里改）
@@ -121,6 +129,23 @@ def _biz_error(payload: dict) -> tuple[Optional[int], str]:
     return None, ""
 
 
+def _expected_shape(payload) -> bool:
+    """HTTP 200 回包是否为预期的 iLink JSON 形状。"""
+    return isinstance(payload, dict) and any(key in payload for key in _EXPECTED_KEYS)
+
+
+def _auth_failed(payload, code: int | None, detail: str) -> bool:
+    """4xx / 401 / 403 是否带明确的登录态失效证据（而非 WAF / 代理页）。"""
+    if code == CODE_SESSION_EXPIRED:
+        return True
+    if isinstance(payload, dict):
+        text = str(payload.get("errmsg") or payload.get("err_msg") or "").lower()
+    else:
+        text = ""
+    text = f"{text} {detail or ''}".lower()
+    return any(mark in text for mark in _AUTH_FAIL_MARKS)
+
+
 def _fmt_ms(value) -> str:
     """毫秒时间戳 → 本地可读时间；非法值原样返回空串。"""
     try:
@@ -152,15 +177,35 @@ def verify(data) -> VerifyResult:
         return VerifyResult(status="error", message=f"网络请求失败（{type(exc).__name__}）")
 
     payload = safe_json(resp)
-    if resp.status_code != 200:
-        if resp.status_code in (401, 403):
+    status = resp.status_code
+    if status >= 500:
+        return VerifyResult(
+            status="error",
+            message=f"微信服务端错误 (HTTP {status})，无法判定凭据状态",
+        )
+    if status != 200:
+        code, detail = _biz_error(payload)
+        if status in (401, 403) and _auth_failed(payload, code, detail):
             return VerifyResult(
                 status="invalid",
-                message=f"登录态已失效（HTTP {resp.status_code}，请在微信里重新登录 Bot）",
+                message=f"登录态已失效（HTTP {status}，请在微信里重新登录 Bot）",
+            )
+        if status in (401, 403):
+            return VerifyResult(
+                status="error",
+                message=f"请求被拒绝 (HTTP {status})，响应无明确登录态失效证据"
+                        f"（可能是 WAF / 代理拦截），无法判定凭据",
             )
         return VerifyResult(
             status="error",
-            message=f"无法确认凭据状态 (HTTP {resp.status_code}): {body_snippet(resp)}",
+            message=f"无法确认凭据状态 (HTTP {status}): {body_snippet(resp)}",
+        )
+
+    if not _expected_shape(payload):
+        return VerifyResult(
+            status="error",
+            message="HTTP 200 但回包不是预期的 iLink JSON（可能是门户页或代理拦截），"
+                    "无法确认凭据状态",
         )
 
     code, detail = _biz_error(payload)
@@ -172,7 +217,7 @@ def verify(data) -> VerifyResult:
     if code not in (None, 0):
         return VerifyResult(status="error", message=f"上游返回错误码 {code}：{detail or '无说明'}")
 
-    msgs = payload.get("msgs") if isinstance(payload, dict) else None
+    msgs = payload.get("msgs")
     pending = len(msgs) if isinstance(msgs, list) else 0
     return VerifyResult(
         status="valid",
@@ -459,15 +504,26 @@ def _run_messages(token: str, params: dict) -> dict:
         return {"ok": False, "error": f"网络请求失败（{type(exc).__name__}）"}
 
     payload = safe_json(resp)
-    if resp.status_code != 200:
-        return {"ok": False, "error": f"HTTP {resp.status_code}：{body_snippet(resp)}"}
+    status = resp.status_code
+    if status >= 500:
+        return {"ok": False, "error": f"微信服务端错误（HTTP {status}），无法拉取消息"}
+    if status != 200:
+        code, detail = _biz_error(payload)
+        if status in (401, 403) and _auth_failed(payload, code, detail):
+            return {"ok": False, "error": "登录态已失效（请在微信里重新登录 Bot）"}
+        return {"ok": False, "error": f"HTTP {status}：{body_snippet(resp)}"}
+    if not _expected_shape(payload):
+        return {
+            "ok": False,
+            "error": "HTTP 200 但回包不是预期的 iLink JSON（可能是门户页或代理拦截），无法拉取消息",
+        }
     code, detail = _biz_error(payload)
     if code == CODE_SESSION_EXPIRED:
         return {"ok": False, "error": "登录态已失效（session 过期），请在微信里重新登录 Bot"}
     if code not in (None, 0):
         return {"ok": False, "error": f"上游返回错误码 {code}：{detail or '无说明'}"}
 
-    rows = _rows_from_msgs(payload.get("msgs") if isinstance(payload, dict) else [])
+    rows = _rows_from_msgs(payload.get("msgs") if isinstance(payload.get("msgs"), list) else [])
     return {"ok": True, "rows": rows, "total": len(rows)}
 
 

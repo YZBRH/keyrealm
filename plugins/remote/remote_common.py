@@ -127,8 +127,74 @@ def open_socket(host: str, port_number: int, timeout_seconds: float) -> socket.s
     )
 
 
+def _tunneled_ntransfercmd(ftp, cmd, rest=None):
+    """数据连接同样穿代理：标准库这里用 socket.create_connection，绕过了控制连接的隧道。"""
+    size = None
+    if ftp.passiveserver:
+        host, port_number = ftp.makepasv()
+        conn = open_socket(host, port_number, ftp.timeout)
+        try:
+            if rest is not None:
+                ftp.sendcmd("REST %s" % rest)
+            resp = ftp.sendcmd(cmd)
+            if resp[0] == "2":
+                resp = ftp.getresp()
+            if resp[0] != "1":
+                raise ftplib.error_reply(resp)
+        except Exception:
+            conn.close()
+            raise
+    else:
+        if sdk_proxy():
+            raise ValueError("经代理时 FTP 需要被动模式（请在凭据里启用 passive）")
+        with ftp.makeport() as sock:
+            if rest is not None:
+                ftp.sendcmd("REST %s" % rest)
+            resp = ftp.sendcmd(cmd)
+            if resp[0] == "2":
+                resp = ftp.getresp()
+            if resp[0] != "1":
+                raise ftplib.error_reply(resp)
+            conn, sockaddr = sock.accept()
+            if ftp.timeout is not ftplib._GLOBAL_DEFAULT_TIMEOUT:
+                conn.settimeout(ftp.timeout)
+    if resp[:3] == "150":
+        size = ftplib.parse150(resp)
+    return conn, size
+
+
+
 # ── 代理感知的 FTP ────────────────────────────────────────
-class TunneledFTP(ftplib.FTP):
+class _SafePasvMixin:
+    """数据连接主机只认控制连接目标，绝不用 PASV / EPSV 响应里的主机。
+
+    服务器可以在 227 响应里随意填写主机：经代理时若照单全收，代理就会替它去连
+    任意内网或云元数据地址（SSRF，典型如 169.254.169.254）；NAT 后的服务器还常
+    返回 0.0.0.0 或内网地址，直连同样会失败。代理模式下控制连接的对端是代理，
+    因此固定用控制连接的主机名 ``self.host``；直连模式用控制连接对端地址（与
+    标准库默认不信任 PASV 主机一致）。
+    """
+
+    # 显式关闭标准库的 PASV 主机信任开关：这里的 makepasv() 完全自行决定主机，
+    # 保留 False 只为表明「永远不信任服务器给的 PASV 地址」这一意图。
+    trust_server_pasv_ipv4_address = False
+
+    def makepasv(self):
+        if self.af == socket.AF_INET:
+            # 只从 227 取端口，主机一律由控制连接决定。
+            _pasv_host, port_number = ftplib.parse227(self.sendcmd("PASV"))
+            host = self.host if sdk_proxy() else self.sock.getpeername()[0]
+            return host, port_number
+        # AF_INET6：EPSV 的地址由标准库按控制连接对端填好；代理模式下对端是代理，
+        # 因此改用控制连接的主机名。
+        host, port_number = ftplib.parse229(
+            self.sendcmd("EPSV"), self.sock.getpeername())
+        if sdk_proxy():
+            host = self.host
+        return host, port_number
+
+
+class TunneledFTP(_SafePasvMixin, ftplib.FTP):
     """只覆写建连处，登录 / 命令行为与标准库一致。"""
 
     def connect(self, host="", port=0, timeout=-999, source_address=None):
@@ -144,9 +210,11 @@ class TunneledFTP(ftplib.FTP):
         self.welcome = self.getresp()
         return self.welcome
 
+    def ntransfercmd(self, cmd, rest=None):
+        return _tunneled_ntransfercmd(self, cmd, rest)
 
-class TunneledFTP_TLS(ftplib.FTP_TLS):
-    """显式 FTPS（AUTH TLS）。"""
+class TunneledFTP_TLS(_SafePasvMixin, ftplib.FTP_TLS):
+    """显式 FTPS（AUTH TLS）；数据通道由调用方 prot_p() 后自动加密。"""
 
     def connect(self, host="", port=0, timeout=-999, source_address=None):
         if host != "":
@@ -162,7 +230,20 @@ class TunneledFTP_TLS(ftplib.FTP_TLS):
         return self.welcome
 
 
-class TunneledFTPImplicitTLS(ftplib.FTP_TLS):
+    def ntransfercmd(self, cmd, rest=None):
+        conn, size = _tunneled_ntransfercmd(self, cmd, rest)
+        if self._prot_p:
+            # FTPS 数据连接复用控制连接的 TLS 会话（部分服务器要求 session resumption）。
+            session = getattr(self.sock, "session", None)
+            if session is not None:
+                conn = self.context.wrap_socket(
+                    conn, server_hostname=self.host, session=session)
+            else:
+                conn = self.context.wrap_socket(conn, server_hostname=self.host)
+        return conn, size
+
+
+class TunneledFTPImplicitTLS(TunneledFTP_TLS):
     """隐式 FTPS：连上后立即 TLS 握手（常见端口 990，欢迎语在 TLS 之后）。"""
 
     def connect(self, host="", port=0, timeout=-999, source_address=None):

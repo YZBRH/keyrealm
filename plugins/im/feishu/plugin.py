@@ -23,6 +23,8 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
+import re
 import time
 
 import httpx
@@ -54,27 +56,69 @@ _PROBE_TIMEOUT = 8.0
 _TOKEN_SAFETY = 120
 _DEFAULT_EXPIRE = 7200.0
 
-# app_id → (token, 到期时间戳)
-_TOKEN_CACHE: dict[str, tuple[str, float]] = {}
+# (app_id, sha256(app_secret)) → (token, 到期时间戳)
+# 键里只放 secret 的 SHA-256，绝不把明文 secret 留在这份模块级缓存里。
+_TOKEN_CACHE: dict[tuple[str, str], tuple[str, float]] = {}
 
 
 # ── 通用小工具 ───────────────────────────────────────────
 
+# 响应正文可能带 token（飞书成功响应里就有 tenant_access_token /
+# app_access_token），回显前统一把这类字段的值打码。覆盖与钉钉
+# ``_redact_tokens`` 同一范围，并扩展到飞书常见变体：
+# 大小写不敏感、JSON 双/单引号键值（冒号或等号两侧允许空格）、查询串
+# ``tenant_access_token=`` / ``app_access_token=`` / ``access_token=``，以及被
+# body_snippet 截断后没有闭合引号的值。
+_SENSITIVE_JSON = re.compile(
+    r'(?P<key>"(?:tenant_|app_|user_)?access_token"|\'(?:tenant_|app_|user_)?access_token\''
+    r'|\b(?:tenant_|app_|user_)?access_token\b)'
+    r'(?P<sep>\s*[:=]\s*)'
+    r'(?P<value>'
+    r'"(?:[^"\\]|\\.)*"'      # 完整双引号值
+    r"|'(?:[^'\\]|\\.)*'"     # 完整单引号值
+    r'|"[^"]*\Z'              # 被截断的双引号值
+    r"|'[^']*\Z"              # 被截断的单引号值
+    r'|[^\s,;&}\]]+'          # 裸值 / 查询串形式
+    r')',
+    re.IGNORECASE,
+)
+
+
+def _redact_secrets(snippet: str) -> str:
+    if not snippet:
+        return snippet
+
+    def _replace(match: re.Match) -> str:
+        value = match.group("value")
+        quote = value[:1]
+        if quote in ("'", '"'):
+            secret = f"{quote}***{quote}" if value[-1:] == quote else f"{quote}***"
+        else:
+            secret = "***"
+        return f'{match.group("key")}{match.group("sep")}{secret}'
+
+    return _SENSITIVE_JSON.sub(_replace, snippet)
+
+
 def _unconfirmed(status: int, snippet: str) -> VerifyResult:
     message = f"无法确认凭证状态 (HTTP {status})"
+    snippet = _redact_secrets(snippet)
     if snippet:
         message = f"{message}: {snippet}"
     return VerifyResult(status="error", message=message)
 
 
 def _error_detail(payload) -> str:
-    """尽力从错误响应中提取可读原因（飞书/钉钉/QQ 均有 message 类字段）。"""
+    """尽力从错误响应中提取可读原因（飞书/钉钉/QQ 均有 message 类字段）。
+
+    上游可能把 token 回显在 message 里，返回值进入用户消息前统一脱敏。
+    """
     if not isinstance(payload, dict):
         return ""
     for key in ("message", "msg", "errmsg", "description", "error_description"):
         value = payload.get(key)
         if value:
-            return str(value)
+            return _redact_secrets(str(value))
     code = payload.get("code")
     if code is None:
         code = payload.get("errcode")
@@ -136,13 +180,33 @@ def _fmt_time(value) -> str:
         return text
 
 
+def _http_fail(resp, payload=None) -> dict:
+    """非 2xx 的统一失败结果。
+
+    HTTP 状态是先决条件：只要不在 2xx，正文里无论 code/ok 长什么样，
+    都不能据此判定成功。正文仅用于补充诊断信息（并统一脱敏）。
+    """
+    if payload is None:
+        payload = safe_json(resp)
+    detail = _redact_secrets(_error_detail(payload)) if isinstance(payload, dict) else ""
+    message = f"请求失败（HTTP {resp.status_code}）"
+    if detail:
+        message = f"{message}：{detail}"
+    return {"ok": False, "error": message}
+
+
 def _fail(payload, resp) -> dict:
-    """统一的失败结果：飞书的错误一律是 HTTP 200/400 + body 里的 code/msg。"""
+    """统一的失败结果：飞书的错误一律是 HTTP 2xx/4xx + body 里的 code/msg。"""
+    if not 200 <= resp.status_code < 300:
+        return _http_fail(resp, payload)
     if isinstance(payload, dict):
         code = payload.get("code")
         if code is not None:
-            detail = _error_detail(payload) or "未知错误"
-            return {"ok": False, "error": f"飞书接口返回错误（{code}: {detail}）"}
+            detail = _redact_secrets(_error_detail(payload) or "未知错误")
+            return {
+                "ok": False,
+                "error": _redact_secrets(f"飞书接口返回错误（{code}: {detail}）"),
+            }
     return {"ok": False, "error": f"飞书接口请求失败（HTTP {resp.status_code}）"}
 
 
@@ -170,23 +234,45 @@ def _data_obj(payload, *path):
 
 
 def _code_ok(payload) -> bool:
-    return isinstance(payload, dict) and payload.get("code") in (0, "0")
+    """业务成功码只接受整数 0（排除 bool）或字符串 "0"；其余类型不算成功。
+
+    Python 里 ``False == 0``，``payload.get("code") in (0, "0")`` 会把
+    ``{"code": false}`` 误判为成功，因此这里显式排除布尔类型。
+    """
+    if not isinstance(payload, dict):
+        return False
+    code = payload.get("code")
+    if isinstance(code, bool):
+        return False
+    if isinstance(code, int):
+        return code == 0
+    return code == "0"
 
 
 # ── tenant_access_token（模块级缓存） ────────────────────
 
-def _store_token(app_id: str, token: str, expire_raw) -> None:
+def _cache_key(app_id: str, app_secret: str) -> tuple[str, str]:
+    """缓存键：``(app_id, sha256(app_secret))``。
+
+    同一 app_id 配错 secret 时必须视为另一个凭据组合：既不能命中旧 token，
+    也不能因此被判 valid。键里只放 secret 的摘要，明文 secret 不进入缓存。
+    """
+    digest = hashlib.sha256(str(app_secret).encode("utf-8")).hexdigest()
+    return str(app_id), digest
+
+
+def _store_token(app_id: str, app_secret: str, token: str, expire_raw) -> None:
     try:
         ttl = float(expire_raw)
     except (TypeError, ValueError):
         ttl = _DEFAULT_EXPIRE
     if ttl <= 0:
         ttl = _DEFAULT_EXPIRE
-    _TOKEN_CACHE[app_id] = (str(token), time.time() + ttl)
+    _TOKEN_CACHE[_cache_key(app_id, app_secret)] = (str(token), time.time() + ttl)
 
 
 def _tenant_token(data: dict) -> tuple[str | None, str | None]:
-    """返回 ``(token, error)``。按 ``app_id`` 缓存，快过期时自动刷新。
+    """返回 ``(token, error)``。按 ``(app_id, secret)`` 缓存，快过期时自动刷新。
 
     每个操作都重新换一次 token 既慢又容易撞飞书的频率限制，所以这里做模块级缓存：
     验证通过后 token 就留在这里，后续操作直接复用。失败时给出可读原因。
@@ -197,7 +283,8 @@ def _tenant_token(data: dict) -> tuple[str | None, str | None]:
         return None, "缺少 App ID 或 App Secret"
 
     now = time.time()
-    cached = _TOKEN_CACHE.get(app_id)
+    cache_key = _cache_key(app_id, app_secret)
+    cached = _TOKEN_CACHE.get(cache_key)
     if cached and cached[1] - _TOKEN_SAFETY > now:
         return cached[0], None
 
@@ -213,12 +300,18 @@ def _tenant_token(data: dict) -> tuple[str | None, str | None]:
 
     payload = safe_json(resp)
     if isinstance(payload, dict):
-        code = payload.get("code")
         token = payload.get("tenant_access_token")
-        if code in (0, "0") and token:
-            _store_token(app_id, token, payload.get("expire"))
-            return str(token), None
-        detail = _error_detail(payload) or f"HTTP {resp.status_code}"
+        if _code_ok(payload):
+            # 业务码 0 还不够：HTTP 必须是 2xx，且真的带回非空 token，
+            # 否则视为拿不到 token（不能返回空 token 当成功）。
+            if not 200 <= resp.status_code < 300:
+                return None, f"获取 tenant_access_token 失败（HTTP {resp.status_code}）"
+            token_text = str(token).strip() if token else ""
+            if not token_text:
+                return None, "获取 tenant_access_token 失败：响应缺少 tenant_access_token"
+            _store_token(app_id, app_secret, token_text, payload.get("expire"))
+            return token_text, None
+        detail = _redact_secrets(_error_detail(payload) or f"HTTP {resp.status_code}")
         return None, f"获取 tenant_access_token 失败：{detail}"
     return None, f"获取 tenant_access_token 失败（HTTP {resp.status_code}）"
 
@@ -447,6 +540,8 @@ def _action_app_info(client, token, params, data) -> dict:
         headers=_auth(token),
         params={"lang": "zh_cn"},
     )
+    if not 200 <= resp.status_code < 300:
+        return _http_fail(resp)
     payload = safe_json(resp)
     app = _data_obj(payload, "data", "app")
     if not isinstance(app, dict):
@@ -492,6 +587,8 @@ def _scopes_text(client, token, data, app: dict) -> str:
 
 def _action_bot_info(client, token, params, data) -> dict:
     resp = client.get(f"{BASE}/open-apis/bot/v3/info", headers=_auth(token))
+    if not 200 <= resp.status_code < 300:
+        return _http_fail(resp)
     payload = safe_json(resp)
     bot = payload.get("bot") if isinstance(payload, dict) else None
     if not isinstance(bot, dict):
@@ -534,6 +631,8 @@ def _action_user_detail(client, token, params, data) -> dict:
         headers=_auth(token),
         params={"user_id_type": "open_id"},
     )
+    if not 200 <= resp.status_code < 300:
+        return _http_fail(resp)
     payload = safe_json(resp)
     user = _data_obj(payload, "data", "user")
     if not isinstance(user, dict):
@@ -571,6 +670,8 @@ def _resolve_open_id(client, token, email: str) -> str:
         params={"user_id_type": "open_id"},
         json={"emails": [email]},
     )
+    if not 200 <= resp.status_code < 300:
+        return ""
     payload = safe_json(resp)
     if not _code_ok(payload):
         return ""
@@ -586,6 +687,8 @@ def _action_list_chats(client, token, params, data) -> dict:
     resp = client.get(
         f"{BASE}/open-apis/im/v1/chats", headers=_auth(token), params={"page_size": 50}
     )
+    if not 200 <= resp.status_code < 300:
+        return _http_fail(resp)
     payload = safe_json(resp)
     if not _code_ok(payload):
         return _fail(payload, resp)
@@ -614,6 +717,8 @@ def _action_list_wikis(client, token, params, data) -> dict:
     resp = client.get(
         f"{BASE}/open-apis/wiki/v2/spaces", headers=_auth(token), params={"page_size": 50}
     )
+    if not 200 <= resp.status_code < 300:
+        return _http_fail(resp)
     payload = safe_json(resp)
     if not _code_ok(payload):
         return _fail(payload, resp)
@@ -640,6 +745,8 @@ def _action_list_docs(client, token, params, data) -> dict:
     resp = client.get(
         f"{BASE}/open-apis/drive/v1/files", headers=_auth(token), params={"page_size": 50}
     )
+    if not 200 <= resp.status_code < 300:
+        return _http_fail(resp)
     payload = safe_json(resp)
     if not _code_ok(payload):
         return _fail(payload, resp)
@@ -722,20 +829,33 @@ def _verify(data: dict) -> VerifyResult:
         )
     status = resp.status_code
     payload = safe_json(resp)
+    # HTTP 非 2xx 一律 error：5xx 正文里即便带 code 10003 等业务码，也只说明
+    # 这次请求没成功，不能据此判定凭据无效（invalid 只在 2xx 时成立）。
+    if not 200 <= status < 300:
+        return _unconfirmed(status, body_snippet(resp))
     if isinstance(payload, dict):
-        code = payload.get("code")
-        if code in (0, "0"):
+        if _code_ok(payload):
+            # 成功必须同时满足：HTTP 2xx + 业务码 0 + 非空 tenant_access_token。
             token = payload.get("tenant_access_token")
-            if token:
-                # 顺手把 token 存进缓存，后续「操作」无需重新换取
-                _store_token(app_id, token, payload.get("expire"))
+            if not token or not str(token).strip():
+                return VerifyResult(
+                    status="error",
+                    message=f"HTTP {status} 但响应缺少 tenant_access_token，无法确认凭证状态",
+                )
+            # 顺手把 token 存进缓存，后续「操作」无需重新换取
+            _store_token(app_id, app_secret, str(token).strip(), payload.get("expire"))
             return VerifyResult(status="valid", message="凭证有效")
-        if code is not None:
-            detail = _error_detail(payload)
+        code = payload.get("code")
+        # 只有可解释的业务码（整数，排除 bool；或字符串）才判 invalid。
+        if not isinstance(code, bool) and isinstance(code, (int, str)):
+            detail = _redact_secrets(_error_detail(payload))
             return VerifyResult(status="invalid", message=f"凭证无效: {detail}")
-    if status in (400, 401, 403):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
-    return _unconfirmed(status, body_snippet(resp))
+    # HTTP 2xx 却没有可解释的业务码（布尔 / 浮点 / None / 其他类型，或正文不是对象）：
+    # 服务端可能把 tenant_access_token 放在正文里，绝不能把它带进消息。
+    return VerifyResult(
+        status="error",
+        message=f"HTTP {status} 但业务码类型无法识别，无法确认凭证状态",
+    )
 
 
 @guarded

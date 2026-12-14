@@ -80,11 +80,38 @@ def _scrub(text: str, secrets=()) -> str:
     return text
 
 
+# 明确表示 AppID / AppSecret 不成立的业务码（只有这些才判 invalid）
+_EXPLICIT_INVALID_CODES = {40001, 40013, 40125, 41002, 41004}
+
+
+def _errcode_value(payload):
+    """把 errcode 转成 int；缺失、布尔值或非数字一律返回 None。
+
+    微信的错误码是整数；``True`` / ``False`` 这类布尔值不能被当成 0。
+    """
+    if not isinstance(payload, dict):
+        return None
+    value = payload.get("errcode")
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _errcode_indicates_error(payload) -> bool:
+    """按 errcode 判断是否为错误响应；布尔 / 非数字 errcode 也视为错误（不当 0）。"""
+    if not isinstance(payload, dict) or payload.get("errcode") is None:
+        return False
+    code = _errcode_value(payload)
+    return code is None or code != 0
+
+
 def _err(payload: dict, secrets=()) -> tuple:
     """把微信的错误响应转成 ``(中文说明, 判定)``。"""
-    try:
-        code = int(payload.get("errcode"))
-    except (TypeError, ValueError):
+    code = _errcode_value(payload)
+    if code is None:
         return "微信返回了无法识别的响应", "error"
     verdict, label = _ERRORS.get(code, ("error", ""))
     if label:
@@ -142,18 +169,29 @@ def _fetch_token(client, appid: str, secret: str):
             "force_refresh": False,
         },
     )
+    status = resp.status_code
+    # 5xx 一律 error：即使正文里带了 errcode 40001 也不能据此判 invalid。
+    if status >= 500:
+        return "", "", f"微信服务端错误（HTTP {status}），无法判定 AppSecret", "error"
     payload = safe_json(resp)
     if not isinstance(payload, dict):
-        return "", "", f"响应无法解析（HTTP {resp.status_code}）", "error"
-    token = str(payload.get("access_token") or "").strip()
-    if token:
-        try:
-            expires = int(payload.get("expires_in"))
-        except (TypeError, ValueError):
-            expires = 0
-        return token, expires, "", ""
-    message, verdict = _err(payload, (secret, appid))
-    return "", "", message, verdict
+        return "", "", f"响应无法解析（HTTP {status}）", "error"
+    if 200 <= status < 300:
+        token = str(payload.get("access_token") or "").strip()
+        if token:
+            try:
+                expires = int(payload.get("expires_in"))
+            except (TypeError, ValueError):
+                expires = 0
+            return token, expires, "", ""
+        message, verdict = _err(payload, (secret, appid))
+        return "", "", message, verdict
+    # 非 2xx：只有 4xx + 明确 invalid 业务码才判 invalid，其余一律 error
+    code = _errcode_value(payload)
+    if 400 <= status < 500 and code in _EXPLICIT_INVALID_CODES:
+        message, _ = _err(payload, (secret, appid))
+        return "", "", message, "invalid"
+    return "", "", f"微信返回 HTTP {status}，无法判定 AppSecret", "error"
 
 
 # ── 列定义 ───────────────────────────────────────────────
@@ -188,10 +226,13 @@ def _h_basicinfo(client, appid, secret, params) -> dict:
         f"{BASE}/cgi-bin/account/getaccountbasicinfo",
         params={"access_token": token},
     )
+    # 非 2xx 先于正文：即使正文是成功形状也不能报 ok。
+    if not 200 <= resp.status_code < 300:
+        return {"ok": False, "error": f"请求失败（HTTP {resp.status_code}）"}
     payload = safe_json(resp)
     if not isinstance(payload, dict):
         return {"ok": False, "error": f"响应无法解析（HTTP {resp.status_code}）"}
-    if int(payload.get("errcode") or 0) != 0:
+    if _errcode_indicates_error(payload):
         message, _ = _err(payload, (secret, token))
         return {"ok": False, "error": message}
 
@@ -199,6 +240,28 @@ def _h_basicinfo(client, appid, secret, params) -> dict:
     if not rows:
         return {"ok": False, "error": "微信未返回可用的小程序基础信息"}
     return _rows(rows, _KV_COLUMNS, "微信未返回可用的小程序基础信息")
+
+
+_QUOTA_FIELDS = ("daily_limit", "used", "remain")
+
+
+def _is_quota_number(value) -> bool:
+    """真正的数值字段；``True`` / ``False`` 在 Python 里是 int 子类，必须排除。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _quota_numbers(payload: dict):
+    """返回配额字段所在的 dict；没有任何数值配额字段时返回 None。
+
+    ``{"quota": null}``、``{"quota": "x"}``、``{"quota": {}}`` 以及空对象都不算
+    合法配额；配额字段直接放在正文顶层时同样按数值判定。
+    """
+    quota = payload.get("quota")
+    if isinstance(quota, dict) and any(_is_quota_number(quota.get(key)) for key in _QUOTA_FIELDS):
+        return quota
+    if any(_is_quota_number(payload.get(key)) for key in _QUOTA_FIELDS):
+        return payload
+    return None
 
 
 def _h_quota(client, appid, secret, params) -> dict:
@@ -213,14 +276,22 @@ def _h_quota(client, appid, secret, params) -> dict:
         params={"access_token": token},
         json={"cgi_path": cgi_path},
     )
+    # 非 2xx 先于正文：正文里带 quota 也不能当成功。
+    if not 200 <= resp.status_code < 300:
+        return {"ok": False, "error": f"请求失败（HTTP {resp.status_code}）"}
     payload = safe_json(resp)
     if not isinstance(payload, dict):
         return {"ok": False, "error": f"响应无法解析（HTTP {resp.status_code}）"}
-    if int(payload.get("errcode") or 0) != 0:
+    if _errcode_indicates_error(payload):
         message, _ = _err(payload, (secret, token))
         return {"ok": False, "error": message}
 
-    quota = payload.get("quota") if isinstance(payload.get("quota"), dict) else {}
+    # 2xx 但配额字段形状不对（null / 字符串 / 空对象 / 没有数值字段，典型的
+    # WAF / 门户拦截后返回的空 JSON）不能当成功。
+    quota = _quota_numbers(payload)
+    if quota is None:
+        return {"ok": False, "error": "响应不是预期的配额数据（可能被 WAF/门户拦截）"}
+
     rows = [
         {"item": "接口路径", "value": cgi_path},
         {"item": "日调用上限", "value": _scalar(quota.get("daily_limit"))},

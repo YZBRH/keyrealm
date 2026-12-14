@@ -1,6 +1,6 @@
 {
   "name": "QQ 频道机器人",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "credential_type": "im_qq_bot",
   "author": "Keyrealm",
   "description": "验证 QQ 频道机器人 AppID / ClientSecret 有效性",

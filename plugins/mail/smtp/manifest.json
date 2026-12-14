@@ -1,9 +1,9 @@
 {
   "name": "通用 SMTP 邮箱",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "credential_type": "mail_smtp",
   "author": "Keyrealm",
-  "description": "通过 SMTP 登录验证邮箱账号与授权码（Gmail / QQ / 163 / 126 等）",
+  "description": "通过 SMTP 登录验证邮箱账号与授权码（Gmail / QQ / 163 / 126 等），可查看收件箱与发送邮件",
   "icon": "✉️",
   "fields": [
     {

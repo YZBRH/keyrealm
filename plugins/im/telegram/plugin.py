@@ -7,6 +7,8 @@
 
 参考文档：https://core.telegram.org/bots/api
 """
+import re
+
 import httpx
 
 from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
@@ -15,9 +17,23 @@ SERVICE = "telegram"
 NAME = "Telegram Bot"
 REQUIRED = (("bot_token", "Bot Token"),)
 
+# Bot Token 位于路径 ``/bot<token>/...``。上游错误正文可能回显完整 URL，
+# 进入用户消息前把 token 段替换为 ***。
+_TG_BOT_TOKEN_RE = re.compile(
+    r"(?P<prefix>api\.telegram\.org/bot)(?P<token>[^/\s\"'?]+)"
+)
+
+
+def _redact_snippet(snippet: str) -> str:
+    """把回显正文里的 Telegram Bot URL token 打码。"""
+    if not snippet:
+        return snippet
+    return _TG_BOT_TOKEN_RE.sub(r"\g<prefix>***", snippet)
+
 
 def _unconfirmed(status: int, snippet: str) -> VerifyResult:
     message = f"无法确认凭证状态 (HTTP {status})"
+    snippet = _redact_snippet(snippet)
     if snippet:
         message = f"{message}: {snippet}"
     return VerifyResult(status="error", message=message)
@@ -40,6 +56,19 @@ def _error_detail(payload) -> str:
     if code is None:
         code = payload.get("errcode")
     return f"错误码 {code}" if code is not None else ""
+
+
+# Telegram 在 HTTP 200 里用 ok=false 表达业务错误，只有 description 明确指向
+# 鉴权失败时才可判 invalid；其余业务错误（参数、被删除等）一律无法确认。
+_AUTH_FAILURE_MARKERS = (
+    "invalid", "unauthorized", "not found", "forbidden",
+    "token is invalid", "bot token is invalid",
+)
+
+
+def _is_auth_failure(detail: str) -> bool:
+    text = (detail or "").lower()
+    return any(marker in text for marker in _AUTH_FAILURE_MARKERS)
 
 
 def validate(data) -> list[str]:
@@ -66,21 +95,54 @@ def _verify(data: dict) -> VerifyResult:
 
     status = resp.status_code
     payload = safe_json(resp)
-    if status == 200 and isinstance(payload, dict) and payload.get("ok"):
-        result = payload.get("result")
+    body = payload if isinstance(payload, dict) else {}
+
+    if status == 200 and body.get("ok"):
+        result = body.get("result")
+        # getMe 的成功响应必带 result.id / is_bot；200+ok 但缺这些字段多为网关/代理页。
+        if not (isinstance(result, dict) and ("id" in result or "is_bot" in result)):
+            return _unconfirmed(status, body_snippet(resp))
         info: dict = {}
         if isinstance(result, dict):
             for key in ("id", "username", "first_name"):
                 if result.get(key) is not None:
                     info[key] = result[key]
         return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
-    if isinstance(payload, dict) and payload.get("ok") is False:
-        detail = _error_detail(payload) or "Bot Token 无效"
-        return VerifyResult(status="invalid", message=f"凭证无效: {detail}")
-    if status in (401, 404):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+
+    # 状态/错误码优先：429 与 5xx 不携带任何凭据有效性信息，无论 body 怎么写都不能
+    # 判 valid / invalid。Telegram 的 429 响应体同样是 {"ok": false, ...}。
     if status == 429:
-        return VerifyResult(status="valid", message="凭证有效，但触发速率限制 (HTTP 429)")
+        return VerifyResult(
+            status="error", message="请求被限流，无法确认凭据状态 (HTTP 429)")
+    if 500 <= status < 600:
+        return _unconfirmed(status, body_snippet(resp))
+
+    error_code = body.get("error_code")
+    try:
+        error_code = int(error_code)
+    except (TypeError, ValueError):
+        error_code = None
+
+    # 鉴权失败：HTTP 状态或 body error_code 任一为 401/404 即可确定 token 无效。
+    if status in (401, 404) or error_code in (401, 404):
+        detail = _error_detail(payload)
+        return VerifyResult(
+            status="invalid",
+            message=f"凭证无效: {detail}" if detail else f"凭证无效 (HTTP {status})",
+        )
+
+    # 200 + ok=false 的其他业务错误：只有 description 明确是鉴权失败才 invalid，
+    # 否则（参数错误、chat 不存在等）无法据此判断 token 本身是否有效。
+    if status == 200 and body.get("ok") is False:
+        detail = _error_detail(payload)
+        if _is_auth_failure(detail):
+            return VerifyResult(status="invalid", message=f"凭证无效: {detail}")
+        message = f"无法确认凭据状态 (HTTP {status})"
+        if detail:
+            message = f"{message}: {detail}"
+        return VerifyResult(status="error", message=message)
+
+    # 其余状态一律无法确认，不猜。
     return _unconfirmed(status, body_snippet(resp))
 
 
@@ -98,7 +160,7 @@ def _bot_id(token: str) -> str:
     return token.split(":", 1)[0].strip()
 
 
-# ── 可选操作：查看机器人信息（只读）/ 发送消息（写操作）────────────
+# ── 可选操作：机器人 / Webhook 信息（只读）/ 发送消息（写操作）────────────
 
 def _as_text(value) -> str:
     """统一转字符串并去除首尾空白。"""
@@ -117,13 +179,27 @@ def actions(data) -> list[dict]:
             "id": "bot_info",
             "name": "查看机器人信息",
             "kind": "form",
+            "group": "查看",
+            "order": 10,
             "submit": "查询",
+            "fields": [],
+        },
+        {
+            "id": "webhook_info",
+            "name": "查看 Webhook 信息",
+            "kind": "form",
+            "group": "查看",
+            "order": 20,
+            "submit": "查询",
+            "description": "读取 getWebhookInfo（只读）：地址、待处理更新数与最近一次投递错误",
             "fields": [],
         },
         {
             "id": "send_message",
             "name": "发送消息（写操作）",
             "kind": "form",
+            "group": "管理",
+            "order": 30,
             "submit": "发送",
             "write": True,
             "fields": [
@@ -149,7 +225,7 @@ def actions(data) -> list[dict]:
 
 
 def run_action(action_id: str, params: dict, data: dict) -> dict:
-    """执行操作：查看机器人信息（只读）/ 发送消息（写操作）。
+    """执行操作：查看机器人 / Webhook 信息（只读）/ 发送消息（写操作）。
 
     错误消息只暴露异常类型或 Telegram 自身 description，绝不带 URL
     （token 位于 URL 路径中）。
@@ -168,6 +244,9 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
                     resp = client.get(f"{base}/getMe")
             except httpx.HTTPError as exc:
                 return {"ok": False, "error": f"网络请求失败：{type(exc).__name__}"}
+            # HTTP 非 2xx 先于正文：正文即便 ok=true 也不能当成功。
+            if not 200 <= resp.status_code < 300:
+                return {"ok": False, "error": f"请求失败（HTTP {resp.status_code}）"}
             payload = safe_json(resp)
             if not isinstance(payload, dict):
                 return {"ok": False, "error": f"响应异常 (HTTP {resp.status_code})"}
@@ -178,6 +257,29 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
                 f"机器人 ID：{result.get('id', '-')}",
                 f"用户名：{result.get('username', '-')}",
                 f"名称：{result.get('first_name', '-')}",
+            ]
+            return {"ok": True, "output": "\n".join(lines)}
+
+        if action_id == "webhook_info":
+            try:
+                with make_client() as client:
+                    resp = client.get(f"{base}/getWebhookInfo")
+            except httpx.HTTPError as exc:
+                return {"ok": False, "error": f"网络请求失败：{type(exc).__name__}"}
+            # HTTP 非 2xx 先于正文：正文即便 ok=true 也不能当成功。
+            if not 200 <= resp.status_code < 300:
+                return {"ok": False, "error": f"请求失败（HTTP {resp.status_code}）"}
+            payload = safe_json(resp)
+            if not isinstance(payload, dict):
+                return {"ok": False, "error": f"响应异常 (HTTP {resp.status_code})"}
+            if not payload.get("ok"):
+                return {"ok": False, "error": f"查询失败：{_error_detail(payload) or '未知错误'}"}
+            result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+            pending = result.get("pending_update_count")
+            lines = [
+                f"Webhook 地址：{_as_text(result.get('url')) or '未设置'}",
+                f"待处理更新数：{0 if pending is None else pending}",
+                f"最近错误：{_as_text(result.get('last_error_message')) or '无'}",
             ]
             return {"ok": True, "output": "\n".join(lines)}
 
@@ -193,6 +295,9 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
                     resp = client.post(f"{base}/sendMessage", json={"chat_id": chat_id, "text": text})
             except httpx.HTTPError as exc:
                 return {"ok": False, "error": f"网络请求失败：{type(exc).__name__}"}
+            # 写操作尤其不能信正文：HTTP 500 + {"ok": true} 绝不能报「已发送」。
+            if not 200 <= resp.status_code < 300:
+                return {"ok": False, "error": f"请求失败（HTTP {resp.status_code}）"}
             payload = safe_json(resp)
             if isinstance(payload, dict) and payload.get("ok"):
                 return {"ok": True, "output": "已发送"}

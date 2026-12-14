@@ -3,6 +3,8 @@
 Telnet 没有统一认证协议，提示符与成功标志因设备而异。本插件只在填写了用户名 / 密码时
 尝试一次文本登录：匹配常见的 login / password 提示，检测明确的失败关键字；结果仅为
 「尽力而为」，不保证覆盖所有网络设备。
+
+可选操作 ``banner``（只读）：连接后发送一次回车并读取初始 banner，**不尝试登录**。
 """
 from __future__ import annotations
 
@@ -10,7 +12,8 @@ import re
 import socket
 
 from backend.plugin_sdk import VerifyResult, guarded, log, mask_secret
-from remote_common import open_socket, port, printable, recv_idle, recv_until, text, timeout
+from remote_common import (open_socket, port, printable, readable_text, recv_idle,
+                           recv_until, text, timeout)
 
 NAME = "Telnet"
 DEFAULT_PORT = 23
@@ -134,3 +137,80 @@ def get_display_summary(data):
     user = text(data, "username")
     prefix = f"{user}@" if user else ""
     return f"{prefix}{host}:{port(data, DEFAULT_PORT) or DEFAULT_PORT}"
+
+
+# ── 可选操作：读取初始 Banner（只读，不登录）────────────────
+
+def actions(data: dict) -> list[dict]:
+    """声明操作；只有填了主机才值得连一次。"""
+    data = data or {}
+    if not text(data, "host"):
+        return []
+    return [
+        {
+            "id": "banner",
+            "name": "Banner",
+            "kind": "form",
+            "group": "查看",
+            "order": 10,
+            "description": "连接后发送一次回车并读取初始 banner，不尝试登录。",
+            "submit": "读取",
+            "fields": [],
+        },
+    ]
+
+
+def _banner_text(raw: bytes) -> str:
+    """去掉 Telnet / ANSI 控制序列，保留可读的多行文本。"""
+    value = readable_text(raw)
+    value = value.replace("\r\n", "\n").replace("\r", "\n")
+    value = "".join(ch if ch.isprintable() or ch in "\n\t" else " " for ch in value)
+    lines = [line.rstrip() for line in value.split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    return "\n".join(lines).strip()
+
+
+def _run_banner(data: dict) -> dict:
+    host = text(data, "host")
+    if not host:
+        return {"ok": False, "error": "主机不能为空"}
+    port_number = port(data, DEFAULT_PORT)
+    if not port_number:
+        return {"ok": False, "error": "端口必须是 1–65535 的整数"}
+    timeout_seconds = timeout(data, DEFAULT_TIMEOUT)
+    sock = None
+    try:
+        sock = open_socket(host, port_number, timeout_seconds)
+        sock.settimeout(timeout_seconds)
+        # 部分设备要收到回车才吐出欢迎语；只发这一行，不提交任何凭据。
+        try:
+            sock.sendall(b"\r\n")
+        except OSError:
+            pass
+        raw = recv_idle(sock, min(2.0, timeout_seconds))
+        shown = _banner_text(raw)
+        if not shown:
+            return {"ok": True, "output": "已连接，但未收到任何 banner 数据"}
+        if len(shown) > 2000:
+            shown = shown[:2000] + "\n…（已截断）"
+        return {"ok": True, "output": shown}
+    except socket.timeout:
+        return {"ok": False, "error": f"连接超时（{int(timeout_seconds)} 秒）"}
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "error": f"连接失败：{exc or type(exc).__name__}"}
+    finally:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+def run_action(action_id: str, params: dict, data: dict) -> dict:
+    """执行操作；未知 id 返回统一错误。"""
+    if action_id == "banner":
+        return _run_banner(data or {})
+    return {"ok": False, "error": "未知操作"}

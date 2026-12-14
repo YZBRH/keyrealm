@@ -16,6 +16,9 @@
   - 40008 invalid message type  → 密钥成立（机器人已被认领）⇒ valid
   - 93000 invalid webhook url   → 密钥不成立                      ⇒ invalid
   - 45009 api freq out of limit → 频率限制，与密钥无关            ⇒ error
+  该服务契约是「HTTP 200 + errcode」：非 2xx 或响应体不是可解析 JSON 时一律 error，
+  **裸 401/403 不再据此判 invalid**（可能是 WAF / 门户拦截）；仅 4xx 且响应体明确给出
+  93000 一类「密钥无效」错误码才 invalid。
   最后兜一层：万一机器人真把探测类型当普通消息收下了（errcode 0），如实说明
   「探测内容已被投递」，不假装什么都没发生。
 
@@ -28,6 +31,8 @@
 """
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 import httpx
@@ -123,18 +128,34 @@ def _action_error(payload: dict) -> str:
 
 
 def _fetch_access_token(client, corpid: str, corpsecret: str):
-    """取 access_token：返回 ``(token, expires_in, error)``；token 只在内存中使用。"""
+    """取 access_token：返回 ``(token, expires_in, error)``；token 只在内存中使用。
+
+    成功同样要求 HTTP 2xx + errcode 0 + 非空 access_token，三者缺一不可，
+    避免把「业务码 0 但响应里没有 token」当成可用凭据。
+    """
     resp = client.get(GETTOKEN_URL, params={"corpid": corpid, "corpsecret": corpsecret})
+    status = resp.status_code
+    # HTTP 状态先于业务码：非 2xx（尤其 5xx）说明这次请求没成功，
+    # 正文里的 errcode 0 / access_token 都不能据此判定凭据可用。
+    if not 200 <= status < 300:
+        return None, None, f"请求失败（HTTP {status}）"
     payload = safe_json(resp)
     if not isinstance(payload, dict):
-        return None, None, f"响应无法解析（HTTP {resp.status_code}）"
+        return None, None, f"响应无法解析（HTTP {status}）"
     if _errcode(payload) == 0:
-        return str(payload.get("access_token") or ""), payload.get("expires_in"), None
+        token = payload.get("access_token")
+        token_text = str(token).strip() if token else ""
+        if not token_text:
+            return None, None, "响应缺少 access_token，无法确认凭据状态"
+        return token_text, payload.get("expires_in"), None
     return None, None, _action_error(payload)
 
 
 def _get(client, path: str, token: str, params: dict | None = None):
     resp = client.get(f"{BASE_URL}{path}", params={**(params or {}), "access_token": token})
+    # HTTP 状态先于业务码：非 2xx 的正文即便带 errcode 0 也不能当成功。
+    if not 200 <= resp.status_code < 300:
+        return None, f"请求失败（HTTP {resp.status_code}）"
     payload = safe_json(resp)
     if not isinstance(payload, dict):
         return None, f"响应无法解析（HTTP {resp.status_code}）"
@@ -147,6 +168,9 @@ def _h_token(client, corpid, corpsecret, params):
     token, expires, error = _fetch_access_token(client, corpid, corpsecret)
     if error:
         return {"ok": False, "error": error}
+    # 兜底：即便上游拿到 code 0，没有 non-empty token 也不能报成功。
+    if not token:
+        return {"ok": False, "error": "未能取得调用凭据"}
     rows = [
         {"item": "CorpID", "value": corpid},
         {"item": "调用凭据", "value": mask_secret(token)},
@@ -256,6 +280,9 @@ def _webhook_send(client, key: str, content: str) -> dict:
         headers={"Content-Type": "application/json"},
         json={"msgtype": "text", "text": {"content": content}},
     )
+    # 写操作同理：HTTP 非 2xx 时正文即便 errcode 0 也不能报「已发送」。
+    if not 200 <= resp.status_code < 300:
+        return {"ok": False, "error": f"请求失败（HTTP {resp.status_code}）"}
     payload = safe_json(resp)
     if not isinstance(payload, dict):
         return {"ok": False, "error": f"响应无法解析（HTTP {resp.status_code}）"}
@@ -401,26 +428,74 @@ def _kind(data) -> str:
     return k if k in (KIND_APP, KIND_WEBHOOK) else KIND_APP
 
 
+# 上游错误文案可能回显 access_token；进入用户消息前统一打码。
+# 覆盖 JSON 双/单引号键值（冒号或等号两侧允许空格）、查询串
+# ``access_token=``，以及被 body_snippet 截断后没有闭合引号的值。
+_SENSITIVE_JSON = re.compile(
+    r'(?P<key>"access_token"|\'access_token\'|\baccess_token\b)'
+    r'(?P<sep>\s*[:=]\s*)'
+    r'(?P<value>'
+    r'"(?:[^"\\]|\\.)*"'      # 完整双引号值
+    r"|'(?:[^'\\]|\\.)*'"     # 完整单引号值
+    r'|"[^"]*\Z'              # 被截断的双引号值
+    r"|'[^']*\Z"              # 被截断的单引号值
+    r'|[^\s,;&}\]]+'          # 裸值 / 查询串形式
+    r')',
+    re.IGNORECASE,
+)
+
+
+def _redact_secrets(text: str) -> str:
+    if not text:
+        return text
+
+    def _replace(match: re.Match) -> str:
+        value = match.group("value")
+        quote = value[:1]
+        if quote in ("'", '"'):
+            secret = f"{quote}***{quote}" if value[-1:] == quote else f"{quote}***"
+        else:
+            secret = "***"
+        return f'{match.group("key")}{match.group("sep")}{secret}'
+
+    return _SENSITIVE_JSON.sub(_replace, text)
+
+
 def _short(text: Any, limit: int = 160) -> str:
-    """把回包文案压到一行；顺手切掉企微 errmsg 里的 ``hint: [...]`` 噪音。"""
+    """把回包文案压到一行并脱敏；顺手切掉企微 errmsg 里的 ``hint: [...]`` 噪音。"""
     flat = " ".join(str(text or "").split())
+    flat = _redact_secrets(flat)
     flat = flat.split(", hint:", 1)[0]
     return flat if len(flat) <= limit else flat[: limit - 1] + "…"
 
 
 def _unconfirmed(status: int, snippet: str) -> VerifyResult:
     message = f"无法确认凭证状态 (HTTP {status})"
+    snippet = _redact_secrets(snippet)
     if snippet:
         message = f"{message}: {snippet}"
     return VerifyResult(status="error", message=message)
 
 
 def _errcode(payload) -> int | None:
-    raw = (payload or {}).get("errcode")
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
+    """业务码只接受整数（排除 bool）或数字字符串；其余类型一律「无法确认」。
+
+    Python 里 ``False == 0``，直接 ``int(False)`` 会把布尔业务码当成成功；
+    布尔、浮点、None 等类型统一返回 None，交给调用方的「无法确认」分支。
+    """
+    if not isinstance(payload, dict):
         return None
+    raw = payload.get("errcode")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 def validate(data) -> list[str]:
@@ -447,9 +522,23 @@ def _verify_app(corpid: str, corpsecret: str) -> VerifyResult:
         resp = client.get(GETTOKEN_URL, params={"corpid": corpid, "corpsecret": corpsecret})
     status = resp.status_code
     payload = safe_json(resp)
+
+    # HTTP 非 2xx（尤其 5xx）一律 error：必须先于业务码判断，
+    # 否则 500 + errcode 40001 会被误判成凭据失效。
+    if not 200 <= status < 300:
+        return _unconfirmed(status, body_snippet(resp))
+
     code = _errcode(payload) if isinstance(payload, dict) else None
 
     if code == 0:
+        # 成功必须同时满足：HTTP 2xx + errcode 0 + strip 后非空 access_token。
+        token = (payload or {}).get("access_token")
+        token_text = str(token).strip() if token else ""
+        if not token_text:
+            return VerifyResult(
+                status="error",
+                message=f"HTTP {status} 但响应缺少 access_token，无法确认凭证状态",
+            )
         info: dict[str, Any] = {}
         # access_token 是换来的敏感值，绝不进 account_info；只放有效期
         expires = (payload or {}).get("expires_in")
@@ -501,24 +590,59 @@ def _verify_webhook(key: str) -> VerifyResult:
         # 密钥在查询串里，异常文本可能带 URL ⇒ 只露类型名
         return VerifyResult(status="error", message=f"网络请求失败: {type(exc).__name__}")
 
-    payload = safe_json(resp)
-    if not isinstance(payload, dict):
-        payload = {}
+    parsed = safe_json(resp)
+    payload = parsed if isinstance(parsed, dict) else {}
+    http_status = resp.status_code
+    http_ok = 200 <= http_status < 300
     code = _errcode(payload)
     detail = _short(payload.get("errmsg") or body_snippet(resp))
 
+    # 非 2xx：不判 valid；裸 401/403 / 5xx / 无 JSON 证据一律 error。
+    # 该服务契约是「HTTP 200 + errcode」，只有 4xx 且响应体明确给出 93000
+    # 一类「密钥无效」错误码时才 invalid。
+    if not http_ok:
+        if 400 <= http_status < 500 and code in _WEBHOOK_INVALID:
+            return VerifyResult(
+                status="invalid",
+                message=f"密钥无效（{code}{'，' + detail if detail else ''}）",
+            )
+        return VerifyResult(
+            status="error",
+            message=f"无法确认密钥状态 (HTTP {http_status})" + (f"：{detail}" if detail else ""),
+        )
+
+    if code is None:
+        # HTTP 200 但没有可用的 JSON 业务码：无法确认，不做 401/403 式猜测。
+        # 三种情况分开：非 JSON（HTML / 空正文）、合法 JSON 但缺少 errcode、
+        # errcode 存在但类型不可接受（布尔、浮点、null、非数字字符串等）。
+        if parsed is None:
+            return VerifyResult(
+                status="error",
+                message="无法确认密钥状态 (HTTP 200)：响应不是可解析的 JSON 业务体"
+                        + (f"：{detail}" if detail else ""),
+            )
+        if "errcode" in payload:
+            raw = payload.get("errcode")
+            try:
+                shown = _short(json.dumps(raw, ensure_ascii=False))
+            except (TypeError, ValueError):
+                shown = _short(raw)
+            return VerifyResult(
+                status="error",
+                message=f"无法确认密钥状态 (HTTP 200)：业务码类型无法确认（errcode={shown}）"
+                        + (f"：{detail}" if detail else ""),
+            )
+        raw_body = _short(body_snippet(resp))
+        return VerifyResult(
+            status="error",
+            message="无法确认密钥状态 (HTTP 200)：响应缺少 errcode 业务码"
+                    + (f"：{raw_body}" if raw_body else ""),
+        )
     if code == 0:
         # 探测内容真的被投递了 —— 如实说明，不掩盖
         return VerifyResult(
             status="valid",
             message="密钥有效（注意：该机器人接受了探测类型，探测消息已被投递到群里）",
-        )
-    if code is None:
-        if resp.status_code in (401, 403):
-            return VerifyResult(status="invalid", message=f"密钥无效 (HTTP {resp.status_code})")
-        return VerifyResult(
-            status="error",
-            message=f"无法确认密钥状态 (HTTP {resp.status_code})" + (f"：{detail}" if detail else ""),
         )
 
     if code in _WEBHOOK_INVALID:
