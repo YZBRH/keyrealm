@@ -1,0 +1,230 @@
+# Keyrealm 插件能力与操作审计
+
+- 日期：2026-12-12
+- 仓库：`/home/kali/vibecoding/Keyrealm`
+- 范围：`plugins/` 下全部 `manifest.json` 与各 `plugin.py` 的 `actions()` / `run_action()`
+
+## 一、范围与方法
+
+1. 扫描 `plugins/` 下全部 76 个插件的 `manifest.json`，共 13 个类别（api、cloud、dev、dns、exchange、im、llm、mail、map、netdisk、pki、remote、storage）。
+2. 按框架的加载方式（插件目录 + 类别父目录临时加入 `sys.path`）动态导入每个 `plugin.py`，构造覆盖全部字段的 dummy data，并枚举所有 `select` 选项，调用 `actions(data)` 取并集；再逐项核对 `run_action()` 的 `id` 分支。
+3. 操作名从源码 `actions()` 真实返回中提取（不是从文档转抄）；条件性操作在表内注明触发条件。
+4. 统计口径：同一插件内因模式互斥而不会同时出现的操作也分别列出（如百度 AI 新旧平台、钉钉/企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态）。
+
+## 二、总结
+
+- 共 **76 个插件 / 13 个类别**；**74 个插件有操作**，操作声明合计 **224 条**（含互斥模式）。
+- 本轮新增 **5 个服务**：
+  1. 百度智能云千帆 v2（`api_baidu_ai` 增加 `bce_v3` 认证模式与「模型列表」）
+  2. Langfuse（`api_langfuse`）
+  3. TikHub（`api_tikhub`）
+  4. 微信支付商户证书（`pki_wechat_pay`，新增「证书与密钥」类别）
+  5. Apple APNs（`pki_apns`）
+- **2 个插件没有安全只读操作面**（`actions()` 未定义，按钮置灰）：
+  - `api/google_api_credentials`：API Key 与 OAuth 客户端密钥是应用级密钥，没有可枚举资源，也没有除「验证本身」之外的只读查询端点；强行做列表/读取只会产生假操作。
+  - `remote/rdp`：RDP 没有无副作用的读接口；任何操作都是登录尝试，会在目标侧留下认证记录，因此只做凭据验证，不提供操作。
+
+## 三、按类别操作清单
+
+> 格式：`操作 id`（中文名）。标「写操作」的会修改远端数据或发送消息；标「需…」的是 `actions()` 的触发条件。
+
+### 3.1 API 服务（10 个插件 / 27 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| 百度 AI 开放平台（`api_baidu_ai`） | 1.2.0 | `probe_permissions`（权限枚举）；`list_face_groups`（人脸库分组列表）；`list_face_users`（人脸库成员列表）；`refresh_access_token`（用 AK/SK 换取新 access_token）；`list_models`（模型列表，仅 `bce_v3` 模式） |
+| 字节扣子 Coze（`api_coze`） | 1.1.0 | `workspaces`（查看工作区）；`list_bots`（Bot 列表）；`bot_detail`（Bot 详情） |
+| Dify（`api_dify`） | 1.0.1 | `app_info`（应用信息）；`app_parameters`（应用参数）；`chat`（对话）；`run_workflow`（运行工作流） |
+| Firecrawl（`api_firecrawl`） | 1.2.0 | `scrape`（抓取网页）；`map`（站点地图）；`search`（搜索） |
+| FOFA（`api_fofa`） | 1.1.0 | `account_info`（账号信息）；`search`（资产搜索） |
+| Google API（`google_api_credentials`） | 1.0.2 | 无操作（原因见「总结」） |
+| Langfuse（`api_langfuse`） | 1.0.1 | `list_projects`（项目列表）；`list_observations`（最近观测数据）；`list_scores`（scores 列表） |
+| 秘塔 AI 搜索（`api_metaso`） | 1.0.1 | `search`（搜索）；`read`（网页解析） |
+| Tavily（`api_tavily`） | 1.2.0 | `search`（执行搜索）；`extract`（网页抽取）；`map`（站点地图） |
+| TikHub（`api_tikhub`） | 1.0.0 | `user_info`（当前用户信息）；`video_detail`（作品详情） |
+
+### 3.2 云服务商（12 个插件 / 60 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| 阿里云（`cloud_aliyun`） | 1.1.7 | `whoami`（查看调用者身份）；`list_regions`（地域列表）；`list_instances`（云主机实例列表）；`list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
+| AWS（`cloud_aws`） | 1.0.7 | `whoami`（查看调用者身份）；`list_regions`（区域列表）；`list_instances`（云主机实例列表）；`list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
+| 百度智能云（`cloud_baiducloud`） | 1.0.2 | `list_users`（IAM 子用户列表）；`list_groups`（IAM 用户组列表）；`list_roles`（IAM 角色列表）；`list_policies`（IAM 权限策略列表）；`list_buckets`（BOS 存储桶列表）；`list_objects`（BOS 对象浏览） |
+| Cloudflare（`cloud_cloudflare`） | 1.0.2 | `list_zones`（站点列表）；`list_dns_records`（DNS 记录）；`set_dns_record`（新增 / 修改 DNS 记录，写操作） |
+| 天翼云（`cloud_ctyun`） | 1.0.2 | `list_regions`（地域列表） |
+| Firebase 管理密钥（`firebase_admin`） | 1.1.0 | `details`（获取详细信息）；`list_apps`（应用列表） |
+| GCP 服务账号（`cloud_gcp`） | 1.2.0 | `list_projects`（项目列表）；`list_buckets`（存储桶列表）；`list_instances`（云主机列表）；`list_service_accounts`（服务账号列表） |
+| 华为云（`cloud_huaweicloud`） | 1.0.7 | `whoami`（查看调用者身份）；`list_regions`（区域列表）；`list_instances`（云主机实例列表）；`list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
+| 京东云（`cloud_jdcloud`） | 1.0.1 | `whoami`（查看调用者身份）；`list_access_keys`（AccessKey 列表）；`list_regions`（地域与可用区）；`list_instances`（云主机实例列表）；`list_disks`（云硬盘列表） |
+| 腾讯云（`cloud_tencentcloud`） | 1.1.7 | `whoami`（查看调用者身份）；`list_regions`（地域列表）；`list_instances`（云主机实例列表）；`list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
+| UCloud（`cloud_ucloud`） | 1.0.0 | `whoami`（账号信息）；`list_regions`（地域列表）；`list_projects`（项目列表）；`list_hosts`（云主机列表）；`list_eips`（弹性 IP 列表）；`list_firewalls`（防火墙列表） |
+| 火山引擎（`cloud_volcengine`） | 1.1.1 | `whoami`（账号信息）；`list_regions`（地域列表）；`list_zones`（可用区列表）；`list_instances`（云服务器列表）；`list_images`（镜像列表） |
+
+### 3.3 开发者平台（4 个插件 / 14 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| GitHub（`dev_github`） | 1.0.1 | `account_info`（账号信息）；`list_repos`（我的仓库）；`repo_detail`（仓库详情）；`download_repo`（打包下载） |
+| HuggingFace（`dev_huggingface`） | 1.1.0 | `account_info`（查看账号信息）；`my_models`（我的模型）；`my_datasets`（我的数据集）；`my_spaces`（我的 Spaces）；`search_models`（模型搜索） |
+| npm（`dev_npm`） | 1.1.0 | `whoami`（当前用户）；`list_tokens`（访问令牌列表）；`user_profile`（用户资料） |
+| Weights & Biases（`dev_wandb`） | 1.1.0 | `account_info`（查看账号信息）；`list_projects`（项目列表） |
+
+### 3.4 域名解析（3 个插件 / 11 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| DNSPod（`dns_dnspod`） | 1.0.1 | `list_domains`（域名列表）；`list_records`（解析记录）；`add_record`（新增解析，写操作）；`edit_record`（修改解析，写操作） |
+| DuckDNS（`dns_duckdns`） | 1.0.1 | `view_records`（当前解析）；`update_record`（更新解析，写操作）；`clear_txt`（清除 TXT，写操作） |
+| GoDaddy（`dns_godaddy`） | 1.0.5 | `list_domains`（域名列表）；`list_records`（解析记录）；`add_record`（新增解析，写操作）；`edit_record`（修改解析，写操作） |
+
+### 3.5 交易所（3 个插件 / 10 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| Binance（`exchange_binance`） | 1.1.0 | `account`（查看账户信息）；`spot_balance`（查看现货余额）；`open_orders`（查看未成交订单）；`server_time`（查看交易所时间） |
+| 国信证券（`exchange_guosen`） | 1.1.0 | `quote`（查询实时行情）；`market_rank`（查看涨跌幅排名） |
+| OKX（`exchange_okx`） | 1.1.0 | `balance`（查看账户余额）；`positions`（查看持仓）；`pending_orders`（查看未成交订单）；`account_config`（查看账户配置） |
+
+### 3.6 即时通讯（10 个插件 / 33 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| 钉钉（`im_dingtalk`） | 1.1.0 | 应用态：`token`（调用凭据）；`departments`（部门列表）；`users`（成员列表）。Webhook 模式：`webhook_send`（发送文本消息，写操作） |
+| Discord Webhook（`im_discord`） | 1.1.0 | `webhook_info`（查看 Webhook 信息）；`send_message`（发送消息，写操作） |
+| 飞书（`im_feishu`） | 1.0.1 | `app_info`（账号与权限）；`bot_info`（机器人信息）；`user_detail`（查询通讯录用户）；`list_chats`（群组列表）；`list_wikis`（知识库）；`list_docs`（云文档） |
+| QQ 频道机器人（`im_qq_bot`） | 1.1.0 | `guilds`（频道列表）；`channels`（子频道列表）；`send_message`（发送频道消息，写操作） |
+| Telegram Bot（`im_telegram`） | 1.1.0 | `bot_info`（查看机器人信息）；`webhook_info`（查看 Webhook 信息）；`send_message`（发送消息，写操作） |
+| Telegram API ID / Hash（`im_telegram_apihash`） | 1.1.0 | `session_info`（查看会话信息，需填 session_string） |
+| 微信 iLink Bot（`im_wechat_ilink`） | 1.0.1 | `messages`（拉取消息）；`download`（下载附件） |
+| 微信小程序（`im_wechat_miniprogram`） | 1.0.1 | `token`（获取调用凭据）；`basicinfo`（小程序基础信息）；`quota`（接口调用配额） |
+| 微信公众号（`im_wechat_mp`） | 1.0.1 | `token`（获取调用凭据）；`users`（关注者列表）；`quota`（接口调用配额） |
+| 企业微信（`im_wecom`） | 1.1.3 | 应用态：`token`（获取调用凭据）；`departments`（部门列表）；`users`（成员列表）；`follow_users`（客户联系成员）；`external_contacts`（成员的外部联系人）。Webhook 模式：`webhook_send`（发送文本消息，写操作） |
+
+### 3.7 LLM 模型（20 个插件 / 22 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| Anthropic（`llm_anthropic`） | 1.0.3 | `chat`（简单对话） |
+| 火山方舟（`llm_ark`） | 1.1.4 | `chat`（简单对话） |
+| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.5 | `token_info`（登录态信息，需 access_token） |
+| 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.3 | `chat`（简单对话） |
+| DeepSeek（`llm_deepseek`） | 1.0.4 | `chat`（简单对话） |
+| Google Gemini（`llm_gemini`） | 1.1.4 | `chat`（简单对话） |
+| 智谱 GLM（`llm_glm`） | 1.3.5 | `chat`（简单对话） |
+| 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.3 | `chat`（简单对话） |
+| LiteLLM API（`llm_litellm`） | 1.0.4 | `chat`（简单对话） |
+| 小米 MiMo（`llm_mimo`） | 1.1.3 | `chat`（简单对话） |
+| MiniMax（`llm_minimax`） | 1.1.3 | `chat`（简单对话） |
+| 月之暗面 Moonshot（`llm_moonshot`） | 1.0.4 | `chat`（简单对话） |
+| New API（`llm_newapi`） | 1.1.3 | `chat`（简单对话） |
+| NVIDIA NIM（`llm_nvidia`） | 1.1.3 | `chat`（简单对话） |
+| OpenAI（`llm_openai`） | 1.0.4 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
+| 兼容接口（`llm_openai_compatible`） | 1.2.4 | `chat`（简单对话） |
+| OpenRouter（`llm_openrouter`） | 1.0.7 | `chat`（简单对话） |
+| 商汤 SenseNova（`llm_sensenova`） | 1.0.3 | `chat`（简单对话） |
+| 硅基流动 SiliconFlow（`llm_siliconflow`） | 1.0.3 | `chat`（简单对话） |
+| 百度文心（`llm_wenxin`） | 1.1.4 | `chat`（简单对话） |
+
+### 3.8 邮箱 / 短信（2 个插件 / 4 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| 短信服务商（`sms_gateway`） | 1.1.2 | `account_info`（查看账户 / 余额，仅对支持只读余额接口的厂商） |
+| 通用 SMTP 邮箱（`mail_smtp`） | 1.2.0 | `inbox`（查看收件箱）；`read_mail`（看正文）；`send_mail`（发送邮件，写操作） |
+
+### 3.9 地图（3 个插件 / 21 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| 高德地图（`map_amap`） | 1.2.1 | `geocode`（地理编码）；`regeo`（逆地理编码）；`district`（行政区划）；`weather`（实况天气）；`forecast`（预报天气）；`ip`（IP 定位）；`distance`（距离测量） |
+| 百度地图（`map_baidu`） | 1.1.1 | `geocode`（地理编码）；`regeo`（逆地理编码）；`place`（地点检索）；`ip`（IP 定位）；`weather`（实况天气）；`forecast`（预报天气） |
+| 腾讯地图（`map_tencent`） | 1.1.1 | `geocode`（地理编码）；`regeo`（逆地址解析）；`place`（地点搜索）；`district`（行政区划）；`distance`（距离计算）；`ip`（IP 定位）；`weather`（实况天气）；`forecast`（预报天气） |
+
+### 3.10 网盘（1 个插件 / 5 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| 百度网盘（`netdisk_baidu`） | 1.1.1 | `uinfo`（账号信息）；`list_files`（文件列表）；`search`（文件搜索）；`file_meta`（文件详情）；`download`（下载文件） |
+
+### 3.11 证书与密钥（2 个插件 / 4 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| Apple APNs（`pki_apns`） | 1.0.0 | `key_info`（密钥信息，本地）；`jwt_preview`（JWT 预览，本地，需 team_id） |
+| 微信支付商户（`pki_wechat_pay`） | 1.0.0 | `cert_info`（证书信息，本地）；`get_platform_certs`（获取平台证书，联网只读，需 serial_no） |
+
+### 3.12 主机管理（4 个插件 / 5 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| FTP（`remote_ftp`） | 1.2.0 | `list_dir`（目录浏览）；`download`（下载文件） |
+| RDP（`remote_rdp`） | 1.1.1 | 无操作（原因见「总结」） |
+| SSH（`remote_ssh`） | 1.0.0 | `console`（SSH 控制台）；`files`（文件管理） |
+| Telnet（`remote_telnet`） | 1.2.0 | `banner`（Banner） |
+
+### 3.13 对象存储（2 个插件 / 8 条操作）
+
+| 插件（credential_type） | 版本 | 操作 id（中文名） |
+|---|---|---|
+| 匿名对象存储（`storage_anon`） | 1.0.12 | `list_objects`（匿名浏览对象）；`download_object`（匿名下载对象）；`download_prefix`（匿名打包下载（zip））；`write_probe`（匿名写探测，写操作） |
+| S3 兼容存储（`storage_s3`） | 1.0.10 | `list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
+
+## 四、新增服务详情
+
+### 4.1 百度智能云千帆 v2（`api_baidu_ai` 1.2.0，`bce_v3` 扩展）
+
+- **新增字段**：`auth_mode` 增加选项 `bce_v3`（千帆 v2 API Key）；`bce_v3_token`（password，sensitive，`show_if auth_mode=bce_v3`，形如 `bce-v3/ALTAK-...`）；`base_url` 增加「千帆 v2 · `https://qianfan.baidubce.com`」预设，留空时按密钥种类自动选默认域名。
+- **验证端点**：`GET {base}/v2/models`，请求头 `Authorization: Bearer <bce_v3_token>`。
+- **判定口径**：HTTP 200 且 `data` 为列表 → valid；401 → invalid；403 仅当响应明确含鉴权失败短语（如 `InvalidAccessKeyId`、`invalid access key`、`invalid credential`、`signature mismatch`）才 invalid，其余 403（如 `AccessDenied`）→ error（不判 valid、不判 restricted，也不给 account_info）——千帆 `/v2/models` 对无效/缺失 Bearer 同样返回 403 `AccessDenied`，故 403 本身不构成鉴权证据；429 / 5xx / 其他状态 → error；200 但解析不出模型列表 → error（不判绿）。
+- **操作**：`list_models`（模型列表，只读）；老平台模式仍保留 `probe_permissions`、`list_face_groups`、`list_face_users`、`refresh_access_token`。
+- **测试情况**：离线单测 `tests/test_baidu_ai_bce_v3.py`（约 21 项，FakeClient 不联网）。live 实测 2 把真实 bce-v3 Key：一把 valid（`list_models` 返回 30 个模型），一把 error（403 `AccessDenied`，无法判定鉴权），均未被误判为 invalid。
+
+### 4.2 Langfuse（`api_langfuse` 1.0.1）
+
+- **字段**：`host`（url，默认 `https://cloud.langfuse.com`，预设欧洲 / 美国 / 日本 Cloud，可填自建实例根地址）；`public_key`（text，必填，`pk-lf-...`）；`secret_key`（password，必填，sensitive，`sk-lf-...`）；`notes`。
+- **鉴权**：HTTP Basic，用户名 Public Key、密码 Secret Key。
+- **验证端点**：`GET {host}/api/public/projects`。
+- **判定口径**：200 且响应是 JSON 对象、`data` 为列表 → valid（可展示项目名）；401 → invalid；403 先要求可解析的非空 JSON 错误体：是 → restricted（已认证但无权访问该项目），空体 / HTML / 非 JSON → error（可能被 WAF/门户拦截）；404 → error（地址错误或未启用 Public API）；200 但非 Langfuse 格式 → error（防止 SPA catch-all 的 200 HTML 造成假绿）；其他 → error。操作层与 verify 同口径。
+- **操作**：`list_projects`（`/api/public/projects`）、`list_observations`（`/api/public/v2/observations`）、`list_scores`（`/api/public/v3/scores`），全部只读。
+- **测试情况**：离线单测 `tests/test_langfuse_plugin.py`（约 27 项）。live 实测：真实 pk/sk 判 valid（项目 `customer-service-test`），三个操作均返回 200；错误 Secret Key live 判 invalid（HTTP 401）。
+
+### 4.3 TikHub（`api_tikhub` 1.0.0）
+
+- **字段**：`base_url`（url，默认 `https://api.tikhub.io`）；`api_key`（password，必填，sensitive）；`notes`。
+- **验证端点**：`GET /api/v1/tikhub/user/get_user_info`，请求头 `Authorization: Bearer <api_key>`。
+- **判定口径**：HTTP 200 且业务码 `code == 200` → valid（附带余额 USD / 邮箱）；401/403 先要求可解析的非空 JSON 错误体（空体 / HTML / 非 JSON → error，可能被 WAF/门户拦截）；JSON 中权限 / 作用域措辞 → restricted，明确指向 API Key 无效 / 过期 → invalid，其余 → error（不再无证据兜底 restricted）；**402 或响应明确提示余额不足 / 欠费 → valid**（欠费不等于凭据失效，原因写入 message）；其他 → error。操作层与 verify 同口径。
+- **操作**：`user_info`（当前用户信息，同一端点）；`video_detail`（作品详情，按作品 ID 走 `/api/v1/tiktok/app/v3/fetch_one_video`，按分享链接走 `.../fetch_one_video_by_share_url`）。两者均只读，但按调用计费。
+- **测试情况**：离线单测 `tests/test_tikhub_plugin.py`（约 43 项）。live 实测无效 Key：verify 判 invalid（HTTP 401），`user_info` 操作返回「鉴权失败：API Key 无效」。有效 Key 未反复 live 调用（按调用计费），以单测 + 官方契约核对；`video_detail` 官方明确按次扣费，未做 live。
+
+### 4.4 微信支付商户证书（`pki_wechat_pay` 1.0.0，新增「证书与密钥」类别）
+
+- **字段**：`mch_id`（text，必填，商户号）；`serial_no`（text，可选，证书序列号）；`apiclient_key_pem`（password，必填，sensitive，商户私钥）；`apiclient_cert_pem`（password，可选，sensitive，商户证书）；`apiclient_cert_p12`（password，可选，sensitive，PKCS#12 的 base64）；`p12_password`（password，可选，sensitive，留空用商户号尝试）；`api_v3_key`（password，可选，sensitive，仅用于解密平台证书）；`notes`。
+- **验证方式**：**纯本地**。解析 RSA 私钥，可选解析 X.509 证书 / PKCS#12；核对公私钥模数是否匹配、证书序列号是否一致、证书有效期。不发网络请求。
+- **判定口径**：私钥与证书匹配且证书在有效期内 → valid；证书已过期或尚未生效 → **invalid**；只提供私钥、未提供证书 → **restricted**（密钥结构有效，但无法核验商户身份）；公私钥不匹配 / 序列号不一致 / 解析失败 → invalid；缺少 `cryptography` → error。
+- **操作**：`cert_info`（证书信息，本地，绝不回显私钥）；`get_platform_certs`（获取平台证书，`GET https://api.mch.weixin.qq.com/v3/certificates`，按 APIv3 `WECHATPAY2-SHA256-RSA2048` 规则签名，需 `serial_no`，用 `api_v3_key` 解密）。
+- **测试情况**：离线单测 `tests/test_wechat_pay_plugin.py`（约 28 项）。本地实测真实商户私钥样本（样本集中共 7 套，脚本抽验前 2 套）：均判 restricted（RSA 2048 位解析成功、未提供证书），`cert_info` 正常且不回显私钥；未填序列号时 `get_platform_certs` 返回明确错误。证书过期 / 不匹配分支由单测覆盖。
+
+### 4.5 Apple APNs（`pki_apns` 1.0.0）
+
+- **字段**：`key_id`（text，必填，`AuthKey_<KEYID>.p8` 文件名中的 Key ID）；`team_id`（text，可选，JWT 的 `iss`）；`bundle_id`（text，可选，仅展示）；`auth_key_p8`（password，必填，sensitive，PEM 私钥全文）；`environment`（select，`production` / `development`，仅展示）；`notes`。`batch_verify=true`。
+- **验证方式**：**纯本地、不联网**（`USES_PROXY = False`，不调用 `make_client`）。还原被单行框压扁的 PEM（多行 / 压成一行 / 字面 `\n` / CRLF），解析私钥，要求 EC P-256（`prime256v1` / `secp256r1`，256 位），并用该私钥本地试签一次 ES256 再验签。
+- **判定口径**：P-256 且 ES256 试签通过 → valid；非 EC / 曲线不对 / PEM 不完整 / 无法签名 → invalid；缺少 `cryptography` → error。全程不向 APNs 发请求，更不发送推送。
+- **操作**：`key_info`（密钥信息，本地：曲线、位长、kid、能否组 JWT）；`jwt_preview`（JWT 预览，本地生成 ES256 JWT，展示 header / payload / 签名长度，token 掩码，需填 `team_id`）。
+- **测试情况**：离线单测 `tests/test_apns_plugin.py`（约 20 项）。本地冒烟：现场生成 P-256 密钥判 valid；**封死 socket 后仍判 valid**（证明不联网）；加密 PEM、P-384、RSA、公钥等判 invalid；verify 与 JWT 展示均未泄露私钥。
+
+## 五、特殊说明
+
+1. **Firecrawl v1 → v2**：官方已下线整套 v1（`/v1/*` 返回 410 `ENDPOINT_REMOVED`）。插件的验证与 `scrape` / `map` / `search` 全部改走 `/v2/...`；额度查询先试 `/v2/team/credit-usage`（camelCase `remainingCredits` / `planCredits`），取不到再回退 v1 的 snake_case，都取不到就不显示。v2 的 `map.links` 是对象数组、`search.data` 是 `{web: [...]}` 信封。
+2. **Langfuse traces → v2 observations / scores v3**：Langfuse Cloud 已移除旧的 traces / scores 读取端点（访问返回 HTTP 410）。插件改用 `GET /api/public/v2/observations` 与 `GET /api/public/v3/scores`；自建实例若返回 404，会按端点提示改用 v1 的 `/api/public/observations` 等兼容接口。
+3. **TikHub 402 欠费判 valid**：402 或响应正文明确提示余额不足 / 欠费时，状态仍为 **valid**，message 写明「凭证有效，但账户余额不足（欠费）」；欠费不是凭据失效。只有响应明确指向 Key 无效 / 过期才判 invalid。
+4. **微信支付证书**：证书过期（或尚未生效）→ **invalid**（证书本身不可用）；只提供私钥、未提供证书 → **restricted**（结构有效、身份未核验）；公私钥不匹配 / 序列号不一致 → invalid。
+5. **APNs 纯本地校验**：不联网、不发送推送；`environment` 与 `bundle_id` 仅用于展示，不参与远端校验。
+6. **QQ 频道机器人官方主机**：验证与频道接口以 `https://api.bot.qq.com` 为主（`POST /app/getAppAccessToken`、`GET /users/@me/guilds` 等）；仅当官方主机不可达（网络异常、404/405）时才回退旧域名 `api.sgroup.qq.com` / `bots.qq.com`。
+
+## 六、已知限制
+
+1. **部分服务未做在线实测**：OKX、Binance、HuggingFace、GCP 等因本机出网限制（网络不可达 / 无可用代理）未做在线实测，结论以离线单测 + 官方接口契约核对为准；其余标注「环境不通」的插件同理。
+2. **发送类与写操作未做 live**：`send_mail`、`webhook_send`（钉钉 / 企业微信）、QQ `send_message`、Discord `send_message`、短信实际发送、DNS 新增 / 修改、Cloudflare `set_dns_record`、`storage_anon.write_probe` 等均未对真实目标执行，避免产生真实消息、修改远端数据或费用。写操作均带 `write: true` 与二次确认。
+3. **TikHub 按调用计费**：`user_info` / `video_detail` 每次调用都会发起请求，`video_detail` 官方明确按次扣费；有效 Key 未反复 live 调用，避免消耗额度。
+4. **统计口径**：224 条操作声明包含互斥模式（百度 AI 新旧平台、钉钉 / 企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态），同一凭据实际可用的操作是该插件的子集。
+5. **本文不含任何密钥 / 真实凭据**；live 测试仅记录判定结果，不记录凭据值。

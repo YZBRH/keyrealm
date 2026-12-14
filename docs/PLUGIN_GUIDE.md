@@ -261,7 +261,7 @@ plugins/
 >    （alpha 不动）——否则缩到 16px 时透明区的黑 RGB 会被插值污染，在深色底上留一圈深灰边
 >    （图标本身的深色可见度另由 `backend/icon_ink.py` 判定）。
 > 4. **位图长边压在 128px 以内**——渲染位最大 22px，640×640 纯属浪费（当初 20 张 640² 缩到 128² 后，
->    冷启动分析总耗时从 232 ms 降至 66 ms；**当前 64 插件 / 61 张 logo 实测约 76 ms**）。
+>    冷启动分析总耗时从 232 ms 降至 66 ms；**当前 76 插件 / 69 张 logo 实测约 76 ms**）。
 >    位图一律缩到 **128×128**（LANCZOS，保 alpha）；
 >    例外是原生就小的图（如 `qq_bot` 官方 favicon 只有 62×62 且无更高清源，原样保留，不做假放大）。
 
@@ -609,11 +609,34 @@ def quota_probe(data: dict):
 「用哪个代理」是**每个凭据的通用设置**，默认所有插件都会出现该选项——判据是插件**默认走代理**
 （对应 `backend/plugin_manager.plugin_uses_proxy()`，默认 `True`）。
 
-确实**完全不走网络**的插件在模块级显式声明即可把它从界面上隐去（目前仓库里已没有这类插件）：
+确实**完全不走网络**的插件在模块级显式声明即可把它从界面上隐去（如 `plugins/pki/apns`——本地解析 `.p8`、试签 ES256，全程不联网）：
 
 ```python
 USES_PROXY = False   # 本插件无出网请求，代理选项没有意义
 ```
+
+插件里只有**部分能力**纯本地时，另有两个模块级标记，让匿名模式不误拦这些调用（联网操作仍照常受约束）：
+
+```python
+LOCAL_VERIFY = True            # verify() 纯本地，不发请求
+LOCAL_ACTIONS = {"cert_info"}  # 这些 action 纯本地
+```
+
+例：`wechat_pay` 的 `verify` / `cert_info`（解析私钥与证书）与 `telegram_apihash` 的 `session_info`（本地解码会话串）。
+
+若 `verify` 是否联网**取决于凭据数据**（如 `telegram_apihash`：只填会话串时纯本地，带 `api_id`/`api_hash` 时会联网），
+再定义一个模块级函数按本次数据动态判定：
+
+```python
+def local_verify(data) -> bool:
+    """本次 verify 是否完全本地；返回 True 才让匿名模式放行。"""
+```
+
+- 返回 `True` 表示本次 `verify` 完全本地、匿名模式放行；返回 `False` 按「会联网」处理。
+- 判定过程中抛异常同样按「会联网」处理（失败关闭，绝不误放行）。
+- 优先级：`USES_PROXY = False`（整个插件无出网，直接短路）→ `LOCAL_VERIFY = True`（`verify` 恒为本地）
+  → 前两者都不成立时才调用 `local_verify(data)`；它只影响 `verify`，不改变 action 的判定。
+- 适用场景：仅当 `verify` 的联网与否随数据变化时使用；若 `verify` 恒为本地，直接写 `LOCAL_VERIFY = True` 即可。
 
 > **`smtplib` / `imaplib` 类插件不适用这条**：它们不能走 HTTP 代理，但可以走 **SOCKS / HTTP CONNECT
 > 隧道**，所以照样支持「使用代理」。做法见 §2.6。
@@ -1095,8 +1118,10 @@ codebuddy（腾讯 CodeBuddy 客户端登录态）。
 > ——**1.0 之前不考虑向下兼容（含旧版本数据库）**，旧的 `llm_glm_anthropic` /
 > `llm_anthropic_compatible` 类型不再有对应插件，那类凭据直接在界面上删掉、按新插件重建即可。
 
-**api/ 类别（8 个）**：firecrawl（网页抓取）、tavily（搜索）、metaso（秘塔 AI 搜索）、fofa（FOFA 网络空间测绘）、
-coze（字节扣子）、dify（Dify 应用 / 工作流）、google_api_credentials（Google API，一对 key/secret）、baidu_ai（百度 AI 开放平台，credential_type=`api_baidu_ai`；支持 AK/SK 与直填 access_token）。
+**api/ 类别（10 个）**：firecrawl（网页抓取）、tavily（搜索）、metaso（秘塔 AI 搜索）、fofa（FOFA 网络空间测绘）、
+coze（字节扣子）、dify（Dify 应用 / 工作流）、langfuse（Langfuse Public API）、tikhub（TikHub 社媒数据 API）、
+google_api_credentials（Google API，一对 key/secret）、baidu_ai（百度 AI 开放平台，credential_type=`api_baidu_ai`；
+支持 AK/SK、直填 access_token 与千帆 v2 的 bce-v3 API Key）。
 
 **dns/ 类别（3 个）**：dnspod、duckdns、godaddy。
 
@@ -1162,7 +1187,7 @@ tencent（腾讯位置服务 WebService Key，选填 SK 密钥 —— Key 开了
 无需额外参数、也不消耗配额型服务，顺带回填所在省市。
 把 Key 放进 **URL 查询串**是这三家的接口形制，故异常文本必须走 §3.1.7 的输出净化。
 
-**exchange/ 类别（2 个）**：okx、binance。
+**exchange/ 类别（3 个）**：okx、binance、guosen（国信证券 Skill 网关 / 开放 API）。
 
 **mail/ 类别（2 个）**：smtp（通用 SMTP，覆盖 Gmail / QQ / 163 / 126 等）、
 gateway（短信网关 / 接码服务商——字段按各厂商叫法通用化，`app_key` / `app_secret` 装不下的一律塞
@@ -1177,6 +1202,24 @@ smtp 的 TLS 版本**交给框架的「TLS 版本」策略**（`plugin_sdk.ssl_c
 安全级别，否则旧套件协商不出来。降级会让授权码走在更弱的信道上，故须确认服务器可信再改。
 SMTP 与 IMAP 两条路径共用同一策略。
 
+**pki/ 类别（2 个）**：wechat_pay（微信支付商户——商户号 + 商户私钥 `apiclient_key`、商户证书
+`apiclient_cert` 或 PKCS#12；本地核对公私钥模数、证书序列号与有效期，可选按 APIv3 的
+`WECHATPAY2-SHA256-RSA2048` 规则签名、只读获取平台证书）、apns（Apple APNs 令牌鉴权 AuthKey
+`.p8`——本地解析 EC P-256 私钥并试签 ES256 JWT，全程不联网、不发送推送）。除 wechat_pay 的
+「获取平台证书」外，二者都不发起网络请求。
+
+**remote/ 类别（4 个）**：ssh（SSH 密码 / 私钥，私钥可选口令；私钥验证默认走 PK_OK 静默校验、
+不完成登录，服务器不支持时回退正常认证，可开 `known_hosts` 严格校验主机密钥）、
+ftp（FTP / FTPS，TLS 方式可选 none / 显式 AUTH TLS / 隐式 990，支持匿名登录与被动模式；
+可浏览目录、下载文件）、telnet（Telnet 实际登录校验，可另查登录前 Banner）、
+rdp（RDP 用 CredSSP/NLA 校验用户名 / 密码 / 域，默认**不**回退完整登录，
+可在凭据中显式开启「允许回退完整登录」）。
+SSH 另提供 **SSH 控制台**（`console`，交互式命令会话，默认静默非 PTY）与
+**SFTP 文件管理**（`files`，浏览 / 预览 / 编辑文本 / 上传 / 下载 / 重命名 / 删除，只认证不启动 shell）；
+FTP 操作为目录浏览（`list_dir`）与下载（`download`，带进度、可取消）；
+Telnet 操作为读取 Banner（`banner`，不登录）；RDP 不定义 `actions()`，只做凭据验证。
+SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些登录校验都会在目标侧留下认证记录。
+
 > 说明：标记 `batch_verify: false`（只能手动单个验证）的共**五个**：
 > `dns/duckdns` 的校验本身是写操作（先写入 `1.1.1.1` 确认生效再还原原值）；
 > `im/telegram_apihash` 与 `mail/gateway`（`credential_type` 仍为历史的 `sms_gateway`）则是判定常为
@@ -1185,7 +1228,7 @@ SMTP 与 IMAP 两条路径共用同一策略。
 > 批量并发取 token 会互相作废、还可能打断同一账号下其它正在运行的系统
 > （插件本身走 `stable_token` + `force_refresh=false`，只在账号当前没有可用 token 时才新签发）。
 
-> 本节共 **64 个**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
+> 本节共 **76 个**、**13 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
 > 「插件管理」里的**禁用**即可（状态记在 `plugins/.state.json`，见 §1.1），无需删除目录——
 > 禁用后其功能选项在界面置灰、批量验证自动跳过，其凭据**状态显示为「插件禁用」（派生，重新启用
 > 即回弹）、且不许再给它添加凭据**，而编辑 / 删除与已有数据照常保留。
@@ -1280,6 +1323,8 @@ SMTP 与 IMAP 两条路径共用同一策略。
   > 写新云插件时**不要**凭印象重写签名——各家的签名器自成一份模块，细节见本节末尾附录。
   - cloudflare —— **域名（站点）列表 → 行内「解析」下钻到解析记录 → 行内「修改」**，以及行内「新增」
     （同一个表单，留空 `record_id` 即新增）
+  - gcp —— 项目列表 · 存储桶列表 · 云主机列表 · 服务账号列表（均为只读，按所选项目查询）；
+    firebase —— 获取详细信息 · 应用列表
 - **storage**：s3（**任意 S3 兼容对象存储**）—— `list_buckets`（桶列表）→ 行内「预览」下钻 `list_objects`
   （文件夹 / 文件分行，可继续进入前缀）；文件行「下载」（`save_to` 单对象）、文件夹行「打包下载」
   （zip，上限 1000 个 / 512 MiB，超出如实报错而非静默截断）。端点自填（支持 `host:port`），
@@ -1297,34 +1342,48 @@ SMTP 与 IMAP 两条路径共用同一策略。
   腾讯若 Key 开了 **签名校验**，在凭据里补上 **SK** 即可，插件自动按各自官方规则签名。
   > 坐标顺序三家不同：高德 `location` 是「**经度,纬度**」，百度与腾讯是「**纬度,经度**」。
 - **dev**：github —— 账号信息（含 `X-OAuth-Scopes` 权限）· **仓库列表 → 行内「打包下载」（`save_to`，弹另存为）**
-  与行内「详情」下钻；huggingface / wandb —— 查看账号信息
+  与行内「详情」下钻；huggingface —— 账号信息 · 我的模型 / 数据集 / Spaces · 模型搜索；
+  wandb —— 账号信息 · 项目列表；npm —— 当前用户 · 访问令牌列表 · 用户资料
 - **im**：feishu —— 应用信息与权限 · 机器人信息 · 用户详情（按 `open_id` 或邮箱）· 群组 · 知识库 · 云文档；
+  dingtalk（应用：获取调用凭据 · 部门列表 · 成员列表；Webhook：发送文本消息（写））；
   wecom（应用：获取调用凭据 · 部门列表 · 成员列表 · 客户联系成员 · 成员外部联系人；
   Webhook：发送文本消息（写））；
   wechat_mp（公众号）—— 获取调用凭据 · 关注者列表 · 接口调用配额；
   wechat_miniprogram（小程序）—— 获取调用凭据 · 小程序基础信息 · 接口调用配额；
-  telegram（机器人信息、发送消息（写））· discord（Webhook 信息）·
+  qq_bot —— 频道列表 → 行内「子频道」下钻 · 发送频道消息（写）；
+  telegram —— 机器人信息 · Webhook 信息 · 发送消息（写）；telegram_apihash —— 查看会话信息；
+  discord —— Webhook 信息 · 发送消息（写）·
   wechat_ilink —— 拉取消息（`list`，短轮询）→ 行内「下载」下钻到附件下载（图片 / 语音 / 文件 / 视频，
   CDN 密文本地 AES 解密后经 `save_to` 写盘）
-- **exchange**：okx（账户余额）· binance（账户信息、交易所时间）· guosen（Skill 网关 / 开放 API 两类密钥校验，无操作）
-- **api**：coze（工作区列表）· tavily（执行搜索）· firecrawl（抓取网页）·
+- **exchange**：okx（账户余额 · 持仓 · 未成交订单 · 账户配置）· binance（账户信息 · 现货余额 · 未成交订单 · 交易所时间）· guosen（实时行情 · 涨跌幅排名）
+- **api**：coze（工作区列表 · Bot 列表 → 行内「详情」下钻）· tavily（执行搜索 · 网页抽取 · 站点地图）·
+  firecrawl（抓取网页 · 站点地图 · 搜索）· fofa（账号信息 · 资产搜索）·
+  langfuse（项目列表 · 最近观测数据 · scores 列表）· tikhub（当前用户信息 · 作品详情）·
   metaso（搜索（`list`，行内「阅读」下钻）· 网页解析）·
-  baidu_ai（百度 AI 开放平台：权限枚举 · 人脸库分组 / 成员（`list`，只读）· 用 AK/SK 换取 access_token（`form`，写回本凭据））·
+  baidu_ai（百度 AI 开放平台：权限枚举 · 人脸库分组 / 成员（`list`，只读）· 千帆 v2 模型列表 · 用 AK/SK 换取 access_token（`form`，写回本凭据））·
   dify（应用信息 · 应用参数 · 对话（`chat`，流式）· 运行工作流（`write`）——key 是**应用级**的，
   能看到什么由该应用的 `mode` 决定：`capabilities()` 按 `/info` 的 mode 显隐，
   workflow 应用不出现「对话」、普通对话应用不出现「运行工作流」）
-- **mail**：smtp —— 收件箱（`list`，可填拉取封数/文件夹/IMAP 主机与端口）→ 行内「看正文」下钻
+- **mail**：smtp —— 收件箱（`list`，可填拉取封数/文件夹/IMAP 主机与端口）→ 行内「看正文」下钻，
+  以及发送邮件（`send_mail`，`write`，提交前二次确认）；gateway —— 查看账户 / 余额
   > **网易 163 / 126 要求客户端在登录后、`EXAMINE`/`SELECT` 之前先按 RFC 2971 发 `ID` 声明身份**，
   > 否则 `select` 会回 `Unsafe Login. Please contact kefu@188.com`。实现见 `_send_imap_id()`：
   > 用 `conn.xatom("ID", ...)`（CPython 的 `imaplib.Commands` 里**没有** `ID`，直接
   > `_simple_command` 在 AUTH 态会抛 `command ID illegal in state AUTH`），
   > 且**尽力而为、失败放过**（服务器 CAPABILITY 里没有 `ID` 就跳过，发送异常一律吞掉——不引入新失败点）。
   > 在 163 与 126 邮箱上验证过：不发 `ID` 必现该错，发出后正常打开 INBOX。
+- **pki**：wechat_pay —— 证书信息（本地解析私钥 / 证书 / PKCS#12 是否配套、是否过期）·
+  获取平台证书（`get_platform_certs`，按 APIv3 签名只读联网）；apns —— 密钥信息（本地解析
+  EC P-256 私钥并试签 ES256）· JWT 预览（`jwt_preview`，只用本地私钥签发、不发送推送）
+- **remote**：ftp —— 目录浏览（`list_dir`）· 下载文件（`download`，`save_to`，带进度、可取消）·
+  telnet —— Banner（`banner`）· ssh —— SSH 控制台（`console`）与文件管理（`files`）
 
-> 以上按**声明了操作（`actions()`）**的插件列举。以下 9 个**未定义 `actions()`**、
-> 目前只做凭据验证：`api/fofa`、`mail/gateway`、`api/google_api_credentials`（原 `api/app_secret`）、
-> `cloud/gcp`、`dev/npm`、`im/dingtalk`、`im/qq_bot`、`im/telegram_apihash`、`im/wecom`
-> （dingtalk / wecom 拆分自原 `im/webhook`）。
+> 以上按**声明了操作（`actions()`）**的插件列举。以下 2 个**未定义 `actions()`**、
+> 目前只做凭据验证：`api/google_api_credentials`（原 `api/app_secret`）与 `remote/rdp`。
+> 前者只校验收到的应用级密钥对（Google API Key / OAuth Client Secret），验证用的只读接口不返回
+> 可浏览的资源；后者只做 CredSSP/NLA 登录校验（默认**不**回退完整登录，显式开启
+> 「允许回退完整登录」后才在服务器不支持 NLA 时回退一次完整 RDP 登录并立即断开），
+> 不建立桌面会话，故不提供列表 / 表单操作。
 
 > **按权限显隐**：aliyun / tencentcloud / aws / huaweicloud / firebase / dify / feishu / github
 > **以及新增的 jdcloud / ucloud / baiducloud / volcengine / ctyun** 实现了

@@ -39,7 +39,7 @@ Keyrealm-CLI plugins / plugin enable|disable
 Keyrealm-CLI proxy list|add|update|rm|use|test
 Keyrealm-CLI tls show / tls set 1.2
 Keyrealm-CLI export backup.json / import backup.json
-Keyrealm-CLI dedupe [--keep ID --remove ID]
+Keyrealm-CLI dedupe [--keep ID --remove ID[,ID]|--remove ID --remove ID]
 Keyrealm-CLI logs [--limit N] [--level L] [--search Q]
 Keyrealm-CLI data-dir show|set|clear
 Keyrealm-CLI mcp status|start|token|permissions|permission

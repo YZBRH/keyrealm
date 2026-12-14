@@ -10,19 +10,258 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **百度 AI · 千帆 v2**：`baidu_ai` 新增 `bce-v3` API Key 模式（单 Bearer 直连
+  `qianfan.baidubce.com`），用只读的 `GET /v2/models` 验证并列出模型。
+- **Langfuse**：新增 Public API 凭据插件（`host` + Public / Secret Key，HTTP Basic 鉴权），
+  验证走 `/api/public/projects`（要求 200 响应确为 Public API 的 JSON 形状），并提供项目列表、
+  最近观测数据（`v2/observations`）与 scores 列表（`v3/scores`），错误正文回显的 Basic 令牌与
+  Public / Secret Key 统一脱敏。
+- **TikHub**：新增社媒数据 API Key 插件，验证 `GET /api/v1/tikhub/user/get_user_info`，
+  并提供当前用户信息与单个 TikTok 作品详情（按调用计费）；401/403 无明确 Key 无效证据时
+  判 `restricted` / `error`，避免把限流、权限或网关错误当成密钥失效。
+- **微信支付商户证书**：新增 `pki/wechat_pay`，本地核对商户私钥 / 证书 / PKCS#12 的配套关系、
+  证书序列号与有效期，可选按 APIv3 规则签名只读获取平台证书。
+- **Apple APNs AuthKey**：新增 `pki/apns`，本地解析 `.p8` EC P-256 私钥并试签 ES256 JWT，
+  全程不联网、不发送推送。
+- **操作补齐**：为一批插件新增只读 / 写入操作（逐项见插件指南「内置简易操作一览」）：
+  - api：FOFA（账号信息、资产搜索）、Coze（工作区、Bot 列表 / 详情）、
+    Firecrawl（抓取、站点地图、搜索）、Tavily（搜索、网页抽取、站点地图）；
+  - cloud：GCP（项目、存储桶、云主机、服务账号列表）；
+  - dev：npm（当前用户、访问令牌列表、用户资料）、HuggingFace（账号信息、我的模型 / 数据集 /
+    Spaces、模型搜索）、Weights & Biases（账号信息、项目列表）；
+  - im：钉钉（调用凭据、部门 / 成员列表、Webhook 发消息）、QQ 频道机器人（频道 / 子频道、发送消息）、
+    Telegram（机器人信息、Webhook 信息、发送消息）、Telegram API ID/Hash（会话信息）、
+    Discord（Webhook 信息、发送消息）；
+  - exchange：OKX（余额、持仓、未成交订单、账户配置）、Binance（账户信息、现货余额、
+    未成交订单、交易所时间）、国信证券（实时行情、涨跌幅排名）；
+  - remote：FTP（目录浏览、文件下载；FTPS 数据通道加密、控制与数据连接均经代理）、Telnet（Banner）；
+  - mail：SMTP（收件箱、正文、发送邮件）、短信网关（账户 / 余额）。
+
 ### 变更
 
+- **Firecrawl 改用 v2 端点**：官方已下线整套 v1（`/v1/*` 返回 410），验证与抓取 / 站点地图 /
+  搜索全部走 `/v2/...`，并适配 v2 的字段结构。
+- **凭据表固定列**：凭据名称列与操作列在窄屏横向滚动时固定（左右吸附），不再裁掉名称或
+  验证 / 删除按钮；锁定列不参与表头拖拽。
 - **启动器路径落盘**：启动器把自身真实路径写入数据目录的 `.launcher-path`；启动器被改名后，
   应用内更新与自启仍能找到正确入口（某些启动方式不会传递环境变量）。
+- **单实例锁测试 / 部署钩子**：新增环境变量 `KEYREALM_INSTANCE_LOCK`（绝对路径）显式指定锁
+  身份——POSIX 下即锁文件路径，Windows 下据此派生独立互斥体名。未设置时行为完全不变；测试
+  可据此把锁挪到临时目录，不再创建 / 改写真实安装目录下的 `data/.instance.lock`。
+- **启动器更新锁跟随该变量**：启动器安装期间占用的更新锁与后端应用锁使用同一覆盖规则
+  （POSIX 同一锁文件、Windows 同一派生互斥体名）；未设置或非绝对路径时保持原状。
+- **CLI 去重 `--remove` 支持逗号分隔**：`--keep A --remove B,C` 与 `--remove B --remove C`
+  等价。每个参数先按 ID / 名称整串精确匹配，命中就只用它（名称本身含逗号也不会被拆开）；
+  整串未命中且含逗号时才按逗号拆分。空项报错。
 
 ### 修复
 
+- **OKX / Coze / Tavily / Binance 验证假绿**：HTTP 状态优先，非 2xx 一律不判有效；200 但业务码
+  报鉴权失败时判 `invalid`（其它业务错误判 `error`），响应形状不对（HTML / 空对象 / 陌生字段）
+  时判 `error`；Binance 另按业务码区分：`-2015/-1022/-1102` 判 `restricted`（密钥可能无效、
+  未启用现货或 IP 未白名单），只有真正 401 且无业务码才判 `invalid`（裸 403 仍判 `error`，
+  可能是 WAF / 代理拦截）；列表操作同样不再把异常响应当空结果。
+- **LLM 协议层与同类验证假绿 / 假红**：共用的 `llm_protocols` 模型列表 / 对话 / Responses
+  探针改为先判 HTTP 状态——5xx 一律判 `error`，不再被欠费 / 订阅关键字引向 `valid` 或
+  `invalid`；200 必须带预期成功结构（模型列表 `data`/`models`、对话 `choices`/`content`、
+  Responses `output`/`object=response`/`resp_` 身份），HTML、空对象或业务错误信封判 `error`；
+  裸 401/403 仅在正文给出机器可读的凭据无效证据（`invalid_api_key` / `invalid_client` /
+  `invalid_token` 等）时判 `invalid`，否则判 `error`（WAF / 代理 / 上游故障同样会回这两个码；
+  泛化的 `unauthorized` / `unauthenticated` / `authentication failed` / `invalid credentials`
+  等自然语言文案不算证据）；业务码只接受整数 `0`，布尔 / 浮点不再当作成功。OpenRouter
+  `/auth/key`、文心 OAuth、Gemini `/models`、CodeBuddy 额度接口按同一口径收紧：各自要求
+  2xx + 预期结构，401/403 仅在响应体给出明确凭据无效证据时判 `invalid`（文心只认 OAuth
+  错误码或点名凭据的固定短语；Gemini 要求 `API_KEY_INVALID` / `UNAUTHENTICATED` 等机器码
+  或点名 Key 的固定文案；OpenRouter `/auth/key` 200 只接受带身份/用量字段的 `data` 对象或
+  非空对象列表，空列表 / 非对象元素 / 缺字段均判 `error`；空 error 对象与
+  泛化文案一律 `error`）；CodeBuddy 裸 401 不再覆盖本地 JWT 结论，返回 401/403 时提示保留
+  实际状态码，JSON 响应按解析后的字符串递归匹配证据（Unicode 转义文案不再漏判），非 JSON
+  响应只认 `invalid_token` / `token_expired` 等机器码形状标记，HTML / WAF 页里的
+  `invalid token` / `token expired` 自然语言短语不再误判为 `invalid`。
+- **地图与百度网盘验证假绿 / 假红**：高德、百度地图、腾讯位置服务改为 HTTP 2xx 优先，再按
+  契约校验业务码——非 2xx 一律不判成功（5xx 恒 `error`，4xx 仅在响应体给出明确 invalid
+  证据时才 `invalid`，裸 401/403 判 `error`），业务码只接受契约内形状（高德字符串 `"1"`，
+  百度 / 腾讯整数 `0`），布尔 / 浮点 / 整数 `1` 等异常形状视为「无法确认」。百度网盘先判
+  2xx 再读业务信封，非 2xx 即使正文伪造 `{"errno": 0}` 也不采信。
+  涉及版本：`llm_anthropic` 1.0.3、`llm_ark` 1.1.4、`llm_codebuddy` 1.0.5、`llm_dashscope`
+  1.1.3、`llm_deepseek` 1.0.4、`llm_gemini` 1.1.4、`llm_glm` 1.3.5、`llm_huawei_maas`
+  1.0.3、`llm_litellm` 1.0.4、`llm_mimo` 1.1.3、`llm_minimax` 1.1.3、`llm_moonshot`
+  1.0.4、`llm_newapi` 1.1.3、`llm_nvidia` 1.1.3、`llm_openai` 1.0.4、
+  `llm_openai_compatible` 1.2.4、`llm_openrouter` 1.0.7、`llm_sensenova` 1.0.3、
+  `llm_siliconflow` 1.0.3、`llm_wenxin` 1.1.4、`map_amap` 1.2.1、`map_baidu` 1.1.1、
+  `map_tencent` 1.1.1、`netdisk_baidu` 1.1.1。
+- **钉钉 Webhook 验证**：`verify` 也改为 HTTP 状态优先，非 2xx 即使 `errcode=0` 也判 `error`。
+- **业务码布尔值误判**：飞书 / 企业微信 / 钉钉 / QQ 频道机器人的业务码只接受整数，布尔
+  `false` / `true` 不再当作成功码；非 2xx 或响应缺少 token 的一律不判有效。飞书 / 钉钉的错误
+  消息对 `access_token` 脱敏；钉钉旧版 `gettoken` 的布尔码与新版端点的布尔 `errcode` 同样不再
+  判有效。
+- **短信网关验证**：Engagelab / Infobip / nxcloud / buka 等的 200 响应必须能解析出预期结构；
+  非 JSON、业务错误体或非 2xx 不再判有效 / 返回成功。
+- **短信网关 Basic 令牌脱敏**：Engagelab 的 `Basic base64(apiKey:apiSecret)` 若被上游错误正文
+  回显，verify 与账户查询会把派生令牌原样带进提示；现与标识 / 密钥一起替换为 `***`。
+- **CLI `verify --all` 尊重禁用插件**：此前遍历全部凭据，对禁用插件逐条写入 `error` 并退出码 1；
+  现与界面批量验证同口径（`batchable_types`），跳过禁用插件及 `batch_verify=false` 插件对应的
+  凭据，不修改这些凭据状态、不计失败、退出码 0；全部被跳过时输出明确提示，单条 `verify` 行为不变。
+- **CLI 备份导入**：解密失败等整份导入失败时保留并展示底层原因，不再输出「新增 None 条」。
+- **CLI 去重合并误删**：`dedupe --remove` 遇到名称本身含逗号且重名时，整串解析报出的
+  「对应多条凭据」歧义被误当成未命中并拆成逗号，删除了同名的无关凭据；现歧义原样报错并
+  提示改用 ID，只有整串确实未命中时才按逗号拆分。
+- **凭据表单弹窗**：修复 `el-dialog` 根元素不带 scoped 属性导致 `max-height` 不生效的问题；
+  小窗口下弹窗内容内部滚动，底部「取消 / 保存」始终可见。
+- **匿名模式本地操作**：纯本地插件（APNs）与插件的本地操作 / 本地 verify（微信支付证书信息、
+  Telegram 会话解析）在匿名模式下放行；真正联网的路径仍照常拦截。
+- **百度 AI access_token 验证**：200 但响应缺少 `error_code`（空对象 / 门户页）时判 `error`，
+  不再 fail-open 成有效。
+- **钉钉 5xx 误判 invalid**：换取 token 的 5xx 即使响应体带 `message` / `errmsg` 也只判 `error`。
 - **macOS 托盘刷新**：pywebview 的 JS API 在工作线程执行，托盘状态刷新改为主线程投递，
   避免 AppKit 的非主线程 UI 操作。
 - **macOS 启动失败弹窗**：`osascript` 改用 argv 传递消息，中文、换行与引号不再触发
   AppleScript 语法错误。
 - **POSIX 单实例锁**：只有 `EAGAIN` / `EWOULDBLOCK` 才算「已有实例」；目录不可写、文件系统
   不支持等错误改为放行，避免只读安装位置无法启动。
+- **敏感值预览掩码缓存**：掩码缓存的键未包含「展示敏感值预览」开关状态，切换开关后仍复用
+  上一次的掩码（关闭预览后列表继续显示旧的部分值）；缓存键现纳入预览开关，切换即重新计算。
+- **凭据列表掩码性能**：掩码缓存命中路径此前仍为每条凭据读取一次「展示敏感值预览」设置，
+  2000 条列表会产生大量小查询；现每次列表只读一次并作为缓存键的一部分，展示行为不变。
+- **对象 key 的 `.` / `..` 段编码**：S3 / 匿名桶 / 各家云对象的下载与写入探测请求按路径段
+  百分号编码（`%2E` / `%2E%2E`），避免 httpx 或中间层把 `a/../b` 折叠成 `/b`，导致请求落到
+  别的对象或签名 path 与实际请求不一致；前缀打包同样逐对象使用编码后的 key，所有对象都因
+  路径不安全被跳过时返回「没有可安全写入的对象」，不再退化成泛化的「打包失败（RuntimeError）」。
+- **微信配额 200 异常形状**：公众号 / 小程序的 `quota` 为 `null`、字符串、空对象或没有数值
+  字段时判为失败（「响应不是预期的配额数据」），不再在 2xx 下返回一屏「—」；配额字段直接
+  位于正文顶层且为数值时仍正常展示。
+- **前缀打包下载（download_prefix）**：六个实现改为在父线程创建并复用同一个 client，凭据指定的
+  代理 / TLS 只在父线程解析一次，修复下载线程自建 client 时丢代理或匿名模式下直接报错；
+  输出里的「实际写入字节数」只统计真正写入 zip 的对象，被跳过的对象不再计入；zip 条目路径
+  含反斜杠 `\` 的 key 直接拒绝（不再把 `\` 归一化成 `/`，避免 `a\b.txt` 与 `a/b.txt` 在 zip
+  内同名），并拒绝空段、`.` / `..` 穿越以及含 Windows 盘符 / 冒号（`C:`、`C:evil`）的段；
+  匿名桶写入探测接受「2xx + `ETag` + 空正文」（真实 S3 / MinIO 的 PUT Object 响应），
+  同时继续排除 HTML / 门户页（`storage_s3` 1.0.9、`storage_anon` 1.0.11、`cloud_aliyun`
+  1.1.6、`cloud_aws` 1.0.6、`cloud_huaweicloud` 1.0.6、`cloud_tencentcloud` 1.1.6）。
+- **S3 / 匿名桶对象 key 的前导 `/`**：对象 URL 不再用 `lstrip("/")` 去掉前导斜杠；
+  `/a/b.txt` 与 `a/b.txt` 是两个不同对象，保留首段空串按字面请求，避免下载 / 写入探测落到
+  另一个对象；根地址 / 虚拟主机模式下请求行实测保持 `//a.txt`，不被折叠成 `/a.txt`
+  （storage_s3 1.0.9、storage_anon 1.0.11、cloud_aliyun 1.1.6、cloud_aws 1.0.6、
+  cloud_tencentcloud 1.1.6、cloud_huaweicloud 1.0.6）。
+- **GoDaddy 新增 / 修改解析误判失败**：`record-add`（PATCH）与 `record-replace`（PUT）的官方
+  成功响应为空正文（204 No Content，部分响应列 200 Empty），此前 `resp.json()` 解析失败被判
+  「响应不是预期的 JSON」，用户重试 PATCH 会重复追加记录；现 2xx + 空正文判成功，2xx + 非空正文
+  仍按记录数组 / 单条记录对象校验，HTML / 门户页与业务错误对象继续失败。
+- **GoDaddy `api_key` 存量明文**：`api_key` 标为敏感字段后，旧版写入 `data_plain` 的该字段
+  不会自动迁移，列表与 MCP 仍回显明文；解锁后的数据升级现按当前插件 schema 清理存量凭据
+  `data_plain` 中的敏感字段（值仍在密文，验证 / 编辑不受影响，无需重新编辑）。
+- **禁用插件的存量明文**：敏感字段清理此前跳过 `enabled=0` 的插件，但其 `fields_schema`
+  仍由插件同步写入且可信，导致禁用插件的存量 `api_key` 继续留在 `data_plain` 并被列表 / MCP
+  回显；现只要有插件记录与可读 schema 就清理，仅在记录缺失或没有 schema 时跳过。
+- **GoDaddy 写操作成功判定（1.0.5）**：`record-add` / `record-replace` 的 2xx 非空回包此前
+  只要含任一记录字段（`type` / `name` / `data` / `ttl`）即判成功，错误信封
+  （如 `{"code":401,"message":"Unauthorized","data":null}`、带 `name` 的业务错误对象、
+  `success:false` 的对象）会被误报为写入成功；现要求对象同时具备 `type` / `name` / `data`、
+  `type` / `name` 为非空字符串且不含 `code` / `message`、`success` 不为 `false`，
+  错误信封与空 / 空白主机名一律失败，合法记录对象 / 记录数组与 2xx 空正文仍判成功。
+- **CLI `action` 结构化列表输出**：插件 `list` 操作返回的 `columns` 是对象数组
+  （`{"key","label",...}`，如 S3 / 匿名桶 / APNs），CLI 人类可读输出把它当作行键，
+  抛 `TypeError: unhashable type: 'dict'`；现按 `key` 取值、`label` 展示表头，
+  `--json` 输出保持不变。
+- **天翼云签名模块导出**：`eop_signer.__all__` 引用了不存在的 `probe`（实际为
+  `sign_probe`），`from eop_signer import *` 会 `AttributeError`；按模块实际导出修正
+  （ctyun 1.0.2）。
+- **火山方舟类型注解**：`quota_probe` 的返回注解引用未导入的 `Optional`，
+  补齐 `from typing import Optional`（ark 1.1.4）。
+- **测试 teardown 伪报错**：全局路径复原只把系统临时目录视为测试沙箱，仓库 `ROOT/tmp`
+  下沙箱在前一模块快照中被误当仓库默认值，组合运行 pytest 时报 teardown ERROR；现统一
+  归一化系统临时目录与 `ROOT/tmp` 两类沙箱。
+- **前端文档计数**：插件管理页示意与类别折叠说明中的插件总数、LLM 子插件数过时，
+  更新为 76 个插件 / 20 个 LLM 插件。
+- **代理连通性测试无限挂起**：代理只 accept TCP、却始终不回 SOCKS 握手时，`proxy test`
+  （CLI / 界面同一路径）会一直等握手、进程无法退出；现每组探测（直连 / 代理）有 30 秒硬
+  截止，超时返回结构完整的「探测超时」结果（三项均 `ok=False`）。探测改为可取消的异步
+  任务：到点取消未完成请求并关闭连接，线程与 socket 回到基线，不再阻塞进程退出，也不会在
+  反复测试时累积资源。
+- **CLI `update` 校验失败丢失原因**：与 `add` 对齐，把 `validation_failed` 的 `details`
+  拼进错误信息（未声明字段、名称超长等具体原因可见），不再只显示 `validation_failed`。
+- **CLI `proxy rm` 被引用时必然失败**：删除被凭据 / 默认设置引用的代理需要用主密钥重置引用，
+  但该命令未先解锁，即使提供了密码也报「保险库已锁定」；现与其它写命令一致先解锁，删除语义
+  与确认提示不变。
+- **RDP 文档与实现矛盾**：插件指南中「服务器不支持 NLA 时回退完整登录」的表述与实现 /
+  `allow_full_login` 默认 `false` 不符；统一为「默认只做 CredSSP/NLA 登录校验、不回退，
+  显式开启后才回退一次并立即断开」，同步修正 `plugin.py` 模块说明（RDP 1.1.1）。
+- **CLI 去重歧义误判**：`dedupe --remove` 的「整串歧义不拆分」判定此前按错误文案子串
+  （「多条凭据」「请改用 ID」）匹配，名称本身含这些短语时，整串未命中的普通错误也会被当成
+  歧义而跳过逗号拆分；现改用专用异常类型区分，文案与退出码不变。
+- **S3 / 匿名桶打包前缀提示**：`download_prefix` 表单此前复用对象浏览的「留空为桶根」提示，
+  但空前缀会被明确拒绝；现「前缀（文件夹）」独立为必填字段，提示填写如 `dir/` 的文件夹前缀
+  且不支持打包整个桶，`run_action` 的拒绝文案与之一致（s3 1.0.9、anon 1.0.11）。
+- **S3 / 匿名桶打包前缀按路径段匹配**：前缀没有尾 `/` 时（如 `dir`），此前用
+  `startswith(prefix)` 截 key，会把 `dirty/a.txt` 截成 `ty/a.txt`；现先归一化为带尾 `/`
+  的前缀，只去掉 `dir/` 部分（或恰好等于 `dir` 的对象本身），不匹配时保留完整 key
+  （s3 1.0.9、anon 1.0.11）。
+- **云厂商打包前缀按路径段匹配**：阿里云 / AWS / 腾讯云 / 华为云的 `download_prefix` 此前同样用
+  `startswith(prefix)` 截 key，`prefix=dir` 会把 `dirty/b.txt` 截成 `ty/b.txt`、把 `dira.txt`
+  截成 `a.txt`，还可能让不同对象在 zip 里重名；现与 S3 / 匿名桶一致，只去掉 `dir/` 这一段
+  （或恰好等于 `dir` 的对象本身），不匹配时保留完整 key
+  （aliyun 1.1.6、aws 1.0.6、tencentcloud 1.1.6、huaweicloud 1.0.6）。
+- **匿名桶验证把 WAF / 代理页当「桶存在」**：此前任意 HTTP 403 都判 `invalid`「桶存在但未开放
+  匿名列举」，HTML / 空正文也会命中；现仅当响应体是 S3 XML `<Error>` 且错误码为
+  `AccessDenied` / `AllAccessDisabled` 时才判 `invalid`，其它 403 判 `error`「无法确认
+  （可能是 WAF / 代理）」；200 `ListBucketResult` 判定不变；5xx / 401 等非 403 状态即使正文
+  是 `AccessDenied` XML 也只判 `error`，不再被 XML 错误码改写成「桶存在但私有」（anon 1.0.11）。
+- **企业微信 Webhook 响应判定**：HTTP 200 时区分三种「无法确认」——响应不是可解析的 JSON
+  （HTML / 空正文）、合法 JSON 但缺少 `errcode`、`errcode` 类型不可接受（布尔 / 浮点 /
+  `null` 等）；缺业务码时不再笼统提示「不是可解析的 JSON」，改为提示「缺少 errcode 业务码」
+  并附脱敏截断的原始正文，状态仍为 error（wecom 1.1.3）。
+- **AWS / 阿里云 / 腾讯云「打包下载」前缀未标必填**：三家的 `download_prefix` 表单前缀此前
+  不标 `required`、沿用「如 dir/sub/」占位，与 `list_objects` 的「可留空」提示混淆，但后端
+  实际拒绝空前缀；现与 S3 / 匿名桶口径一致，标记「前缀（文件夹）」为必填，提示明确
+  「填写要打包的文件夹前缀（如 dir/；不支持留空打包整个桶）」（aws 1.0.6、aliyun 1.1.6、
+  tencentcloud 1.1.6）。
+- **S3 / 匿名桶下载对象失败被吞**：`download_object` 在非 200 时直接读取流式响应的
+  `text` 而没先 `read()`，httpx 抛 `ResponseNotRead`，异常被边界兜成「执行异常：
+  ResponseNotRead」，真实的 404 / 403 错误码与消息丢失；现先读取错误体再解析（读不出来
+  退回 HTTP 状态码），返回「请求失败：NoSuchKey / AccessDenied / HTTP 404」等明确失败，
+  成功下载仍保持流式、不预读错误体（s3 1.0.9、anon 1.0.11）。
+- **华为云打包前缀字段缺提示**：`download_prefix` 的「前缀（文件夹）」此前缺 `hint`、
+  占位为「如 dir/sub/」，与其余五家不一致；现与 S3 / 匿名桶 / AWS / 阿里云 / 腾讯云一致
+  （必填、占位「如 dir/」、提示不支持留空打包整个桶），六家表单字段逐项一致
+  （huaweicloud 1.0.6）。
+- **打包下载 zip 条目空段重名**：六个 `download_prefix` 的 `_zip_entry_name` 此前对相对路径做
+  `lstrip("/")`，会把连续斜杠产生的前导空段吞掉（`dir//dup.txt` 与 `dir/dup.txt` 变成同名
+  条目、`dir///a.txt` 变成 `a.txt`）；现不再吞并空段，交由既有空段校验拒绝并跳过，根前缀
+  `/` 仍只去掉一层前导斜杠（`/a` → `a`）；zip-slip / 盘符 / `.` / `..` 规则不变
+  （s3 1.0.9、anon 1.0.11、aliyun 1.1.6、aws 1.0.6、tencentcloud 1.1.6、huaweicloud 1.0.6）。
+- **对象 key 首尾空白被裁剪**：六个对象存储实现（S3 兼容 / 匿名桶 / 阿里云 / AWS / 腾讯云 /
+  华为云）此前在 XML 解析 `<Key>` 与读取 `key` / `prefix` 参数时 `.strip()`，导致列表显示的
+  ` a.txt ` 被写成 `a.txt`、下载请求落到 `/a.txt`、打包 zip 条目名也被裁掉空格；现 `<Key>`
+  与 `<Prefix>` 保留原文（XML 实体仍解码但不 trim），`key` / `prefix` 参数只把空字符串当
+  缺失、保留前导 `/`、连续斜杠与 `.`/`..` 编码，下载 URL 中的空格编码为 `%20`
+  （`/%20a.txt%20`），zip 条目保留 key 首尾空格；空 key 仍报「缺少对象 Key」，既有 zip
+  安全规则不变（s3 1.0.10、anon 1.0.12、aliyun 1.1.7、aws 1.0.7、tencentcloud 1.1.7、
+  huaweicloud 1.0.7）。
+- **CLI 分组重名报错**：`group add` 或 `group update --name` 使用已存在的分组名时，此前直接
+  透传 SQLite `IntegrityError: UNIQUE constraint failed: groups.name`；现 API 层先检查同名
+  （并发仍由唯一约束兜底）并返回「分组名称已存在」，CLI 以可读错误退出 1。
+- **CLI `export` 写入失败**：目标路径不可写（目录被同名文件占用、权限不足等）时此前抛底层
+  异常 / traceback；现捕获 `OSError` 转为「写入失败：<原因>」并以退出码 1 结束，`--path -`
+  与成功路径不变。
+- **LLM 探针凭据无效证据漏判**：`llm_protocols` 与 OpenRouter `/auth/key` 判断 401/403 时，
+  此前只扫少数固定错误字段，顶层字符串 `error`（如 `{"error":"invalid_api_key"}`）与嵌套
+  list/dict 里的机器码会被漏掉；现递归收集 JSON 中所有字符串值做明确标记匹配，泛化的
+  `unauthorized` 等自然语言仍不判 `invalid`。OpenRouter 403 与 401 同口径（带明确
+  `invalid_api_key` / `invalid_token` / `No auth credentials found` 才判无效），余额查询改为
+  跟随凭据 Base URL 拼接 `/credits`，自定义中转地址不再把 Key 发往官方 `openrouter.ai`。
+- **`--scope credentials` 加密备份无法跨保险库还原**：此前只有 `scope=all` 的备份带
+  `vault.salt` / `verify_token`，仅导出凭据的加密备份在新库用 `--orig-password` 导入时
+  派生不出源 key；现加密导出（无论 scope）都带这两项 KDF 材料，正确原主密码可跨库导入，
+  错误密码仍报主密码不匹配；明文导出与 `scope=all` 的文档结构不变。
+- **短信网关判定加固**：Engagelab 的 `errcode` 必须是整数 `0`（`false` / `0.0` / 缺失 /
+  非零均判 `error`，200 仍须带模板列表结构，verify 与 account_info 同口径）；laaffic / buka
+  先判 HTTP 状态与 JSON 形状，5xx、200 非 JSON / HTML 不再因 `status=-2` 或正文里的
+  `Authentication error` 被判 valid/invalid，401/403 仅 JSON 明确证据才判 invalid，laaffic
+  `status=-2` 仅在 2xx JSON 契约下判 valid；CM 仅在 2xx（或 401）按 `status=9` 判 invalid，
+  500 正文即使 `status=9` 也判 error；Ultramsg 200 必须是非空 dict 且含预期状态字段
+  （`status` / `instance` 等），`{}` / `[]` / 缺字段判 error（sms_gateway 1.1.2）。
 
 ## [1.7.0] - 2026-12-12
 

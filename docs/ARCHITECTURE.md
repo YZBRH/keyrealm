@@ -185,8 +185,8 @@ plugins/
 │   │   ├── manifest.json
 │   │   └── plugin.py
 │   ├── deepseek/
-│   └── …                     # 共 18 个 LLM 子插件
-├── api/                      # API 服务类别：firecrawl / tavily / metaso / fofa / coze / dify / google_api_credentials / baidu_ai（百度 AI 开放平台，共 8 个）
+│   └── …                     # 共 20 个 LLM 子插件
+├── api/                      # API 服务类别：firecrawl / tavily / metaso / fofa / coze / dify / google_api_credentials / baidu_ai（百度 AI 开放平台，含千帆 v2）/ langfuse / tikhub（共 10 个）
 ├── dns/                      # 域名解析：dnspod / duckdns / godaddy
 ├── dev/                      # 开发者平台：github / huggingface / wandb / npm
 ├── im/                       # 即时通讯：feishu / dingtalk / wecom / telegram / telegram_apihash / discord / qq_bot / wechat_ilink / wechat_mp / wechat_miniprogram（dingtalk、wecom 为「应用 / Webhook 双形态」）
@@ -195,17 +195,19 @@ plugins/
 ├── exchange/                 # 交易所：okx / binance / guosen（Skill 网关与开放 API 两类密钥）
 ├── storage/                  # 对象存储：s3（任意 S3 兼容 / MinIO）/ anon（匿名桶探测）（另含 storage_s3v4.py、storage_common.py 类别共享模块）
 ├── netdisk/                  # 网盘：baidu（百度网盘 access_token，只读查询）
+├── pki/                      # 证书与密钥：wechat_pay（微信支付商户证书）/ apns（Apple APNs AuthKey）
+├── remote/                   # 主机管理：ssh / telnet / rdp / ftp（另含 remote_common.py 类别共享模块）
 └── mail/                     # 邮箱 / 短信：smtp（通用 SMTP）/ gateway（短信网关 / 接码服务商）
 ```
 
 > `mail/gateway` 是短信网关 / 接码服务商（一个插件内按 manifest 的 `vendor` 分派校验），它调用的就是普通
-> HTTPS API，与 api/ 其余服务同形，故并入 api/ 而不单开类别——新建类别**不再**需要连带克隆一份
-> `*_common.py`（通用工具已上收 `backend/plugin_sdk.py`），但单开一类的归类代价仍大于收益。
+> HTTPS API；放在 `mail/` 与 SMTP 同类别，不再单开类别。
 
-> 十个类别共 66 个子插件：llm 20 / api 9 / im 10 / cloud 11 / storage 2 / dns 4 / dev 4 / map 3 / exchange 2 / mail 1。
+> 十三个类别共 76 个子插件：llm 20 / api 10 / im 10 / cloud 12 / storage 2 / dns 3 / dev 4 / map 3 /
+> exchange 3 / mail 2 / netdisk 1 / pki 2 / remote 4。
 > 类别目录**不再强制**带共享模块——通用原语已上收 `backend/plugin_sdk.py`（框架暴露给插件的唯一接口层）；
 > 只有类别确有「类别特有」工具时才建一个（现仅 `llm/llm_common.py`、`mail/mail_common.py`、
-> `storage/storage_common.py + storage/storage_s3v4.py` 三例；**类别级共享模块必须带类别前缀**，
+> `storage/storage_common.py + storage/storage_s3v4.py`、`remote/remote_common.py` 四例；**类别级共享模块必须带类别前缀**，
 > 否则同名模块会在 `sys.modules` 里互相顶掉且不报错）。
 > **协议级模块**另立：`cloud/google_sa.py`（把服务账号的邮箱 + 私钥签成 RS256 JWT 换 token，
 > gcp / firebase 共用）与 `llm/llm_protocols.py`。这些都不是子插件。
