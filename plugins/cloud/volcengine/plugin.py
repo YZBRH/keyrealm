@@ -192,6 +192,11 @@ def _request(client, ak: str, sk: str, action: str, *, sts: str = "", version: s
     ``payload`` 为 ``None`` 时 ``error`` 已是给人看的中文（且已脱敏）。网关报错时不抛
     异常，而是把 ``Code`` / ``Message`` 取出来交给调用方——调用方多半要把它当表格里的
     一行显示，而不是当异常。
+
+    **HTTP 状态闸门：非 2xx 的响应体一律不可信。** 403 / 5xx 常来自 WAF 或反向代理，
+    响应体里可能塞着伪造的 ``ResponseMetadata`` / ``Result``（Regions / Zones / Instances /
+    Images / User / AccessKeyMetadata）。所以先判状态码，只有 2xx 才继续解析信封；这样
+    伪造的业务体不会被当成账号事实展示。
     """
     method, url, headers, body = signer.sign(
         action, ak=ak, sk=sk, version=version, params=params or {},
@@ -199,6 +204,18 @@ def _request(client, ak: str, sk: str, action: str, *, sts: str = "", version: s
     )
     resp = client.request(method, url, headers=headers, content=body)
     payload = safe_json(resp)
+
+    # 先判 HTTP 2xx：非 2xx 直接判失败，绝不把响应体当业务数据解析。
+    if not (200 <= resp.status_code < 300):
+        error = _error_of(payload)
+        code = _text(error.get("Code"))
+        if code:
+            detail = _redact(_text(error.get("Message")), ak, sk, sts)
+            return None, f"HTTP {resp.status_code} {code}：{detail}".rstrip("：")
+        if resp.status_code >= 500:
+            return None, f"上游服务异常（HTTP {resp.status_code}），响应不可信，无法解析"
+        return None, f"HTTP {resp.status_code}：请求被拒绝，响应不可信，无法解析"
+
     if payload is None:
         return None, f"响应不是 JSON（HTTP {resp.status_code}）"
 
@@ -436,6 +453,10 @@ def _classify(resp, ak: str, sk: str, sts: str = "") -> tuple[str, str]:
     verdict = _text(base.get("verdict"))
     if verdict not in _KNOWN_VERDICTS:
         return "error", f"未识别的判定结果（{verdict or '空'}）"
+
+    # 5xx 是网关/上游故障：不做任何「有效但受限」的降级，响应体 Code 不代表凭据状态
+    if resp.status_code >= 500:
+        return "error", _redact(_text(base.get("message")), ak, sk, sts)
 
     if verdict == "error":
         code, code_n, detail = _gateway_error(resp)

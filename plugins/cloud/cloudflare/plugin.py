@@ -15,12 +15,22 @@
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Optional
 
 from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
 
 # Cloudflare API 基地址
 API_BASE = "https://api.cloudflare.com/client/v4"
+
+# ``errors[].code`` 中明确表示「凭据无效 / 认证失败」的业务码（不是权限不足）：
+#   1000  Invalid API Token
+#   10000 Authentication error
+#   6003  Invalid request headers（认证头缺失或格式错误）
+#   9103  Unknown X-Auth-Key or X-Auth-Email
+# 只有这些码（或 success:false 的可解析 JSON）才允许判 invalid；其余 401/403 归为
+# 无法确认（WAF / 反向代理常见的空体或 HTML 响应）。
+_INVALID_CREDENTIAL_CODES = frozenset({"1000", "10000", "6003", "9103"})
 
 
 def _field(data: dict, key: str) -> str:
@@ -36,6 +46,27 @@ def _unconfirmed(status: int, snippet: str) -> VerifyResult:
     if snippet:
         message = f"{message}: {snippet}"
     return VerifyResult(status="error", message=message)
+
+
+def _error_codes(payload: dict) -> set:
+    """提取响应 ``errors[].code``（统一转成字符串），用于识别明确的凭据错误码。"""
+    codes = set()
+    errors = payload.get("errors")
+    if isinstance(errors, list):
+        for item in errors:
+            if isinstance(item, dict) and item.get("code") is not None:
+                codes.add(str(item["code"]).strip())
+    return codes
+
+
+def _invalid(payload: dict) -> VerifyResult:
+    """可解析 JSON 明确否定凭据时构造 invalid 结果。"""
+    errors = payload.get("errors")
+    detail = ""
+    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+        detail = str(errors[0].get("message") or "").strip()
+    message = "凭证无效" if not detail else f"凭证无效: {detail}"
+    return VerifyResult(status="invalid", message=message)
 
 
 def _use_global(data: dict) -> Optional[bool]:
@@ -110,11 +141,21 @@ def verify(data):
         resp = client.get(url, headers=headers)
 
     status = resp.status_code
-    payload = safe_json(resp) or {}
-    success = payload.get("success")
-    result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    payload = safe_json(resp)
+    parsed = payload is not None
+    if parsed:
+        success = payload.get("success")
+        result = payload.get("result") if isinstance(payload.get("result"), dict) else {}
+    else:
+        success = None
+        result = {}
 
-    if success is True:
+    # 5xx 是网关/上游故障：success:false / 401 / 403 都不据此判 invalid
+    if status >= 500:
+        return _unconfirmed(status, body_snippet(resp))
+
+    # success:true 必须同时是 2xx 且 result 为可解析对象；200 HTML / {} 不可信
+    if success is True and 200 <= status < 300 and result:
         # token 模式下只回 token 的 id：Token 是否有效已经由列表的「状态」列表达，
         # 附加信息里再重复一遍 status 属于冗余，故不再输出 token_status。
         info: dict[str, Any] = {}
@@ -128,14 +169,13 @@ def verify(data):
                 info["user_id"] = result["id"]
         return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
 
-    # 认证失败：success=false（通常 HTTP 401/403）
-    if success is False or status in (401, 403):
-        errors = payload.get("errors")
-        detail = ""
-        if isinstance(errors, list) and errors and isinstance(errors[0], dict):
-            detail = errors[0].get("message") or ""
-        message = "凭证无效" if not detail else f"凭证无效: {detail}"
-        return VerifyResult(status="invalid", message=message)
+    # 只有可解析 JSON 才谈得上「凭据无效」：
+    # - success:false 是业务层明确否定；
+    # - 或命中明确表示凭据无效 / 认证失败的业务码。
+    # 空体 / HTML 的 401/403 通常来自 WAF / 反向代理，不能据此否定凭据。
+    if parsed:
+        if success is False or _error_codes(payload) & _INVALID_CREDENTIAL_CODES:
+            return _invalid(payload)
 
     return _unconfirmed(status, body_snippet(resp))
 
@@ -195,6 +235,21 @@ def _is_zone_id(value: str) -> bool:
     return len(value) == 32 and all(c in "0123456789abcdefABCDEF" for c in value)
 
 
+# 记录 ID 会原样拼进 URL 路径：只允许安全字符，避免 ``/``、``..``、``?`` 等
+# 改写请求路径或注入查询串。
+_RECORD_ID_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _valid_record_id(record_id: str) -> bool:
+    """判断记录 ID 是否能安全地作为一个 URL 路径段。"""
+    return bool(_RECORD_ID_RE.fullmatch(record_id))
+
+
+def _ok_status(status: int) -> bool:
+    """只有 2xx 才允许把响应体当作业务结果。"""
+    return 200 <= status < 300
+
+
 def _ttl(value: str) -> int:
     """TTL 解析：1=自动；非法值或越界回落到 1（自动）。"""
     try:
@@ -209,6 +264,9 @@ def _resolve_zone(client, headers: dict, zone: str) -> tuple[str, str]:
     if _is_zone_id(zone):
         return zone, ""
     resp = client.get(f"{API_BASE}/zones", headers=headers, params={"name": zone, "per_page": 1})
+    # 先判 HTTP 状态：非 2xx 时即使正文 success:true / result 完整也不可信。
+    if not _ok_status(resp.status_code):
+        raise _ActionError(f"查询站点失败：{_api_error(safe_json(resp) or {}, resp.status_code)}")
     payload = safe_json(resp) or {}
     if payload.get("success") is not True:
         raise _ActionError(f"查询站点失败：{_api_error(payload, resp.status_code)}")
@@ -219,6 +277,10 @@ def _resolve_zone(client, headers: dict, zone: str) -> tuple[str, str]:
     zone_id = str(item.get("id") or "")
     if not zone_id:
         raise _ActionError(f"未找到站点：{zone}")
+    # zone_id 会原样拼进后续请求 URL 路径：上游返回非法值时立即中止，
+    # 不把任意字符串带进请求路径。
+    if not _is_zone_id(zone_id):
+        raise _ActionError("站点响应中的 Zone ID 格式异常（应为 32 位十六进制），已中止请求")
     return zone_id, str(item.get("name") or zone)
 
 
@@ -332,6 +394,8 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
         if action_id == "list_zones":
             with make_client() as client:
                 resp = client.get(f"{API_BASE}/zones", headers=headers, params={"per_page": 50})
+            if not _ok_status(resp.status_code):
+                raise _ActionError(_api_error(safe_json(resp) or {}, resp.status_code))
             payload = safe_json(resp) or {}
             if payload.get("success") is not True:
                 raise _ActionError(_api_error(payload, resp.status_code))
@@ -353,6 +417,14 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
             if not zone_input:
                 return {"ok": False, "error": "请填写站点名称或 Zone ID（或从站点列表行内的「解析」进入）"}
 
+            # record_id 会拼进 PUT 路径：先校验，非法时连站点解析请求都不发。
+            record_id = _field(params, "record_id") if action_id == "set_dns_record" else ""
+            if record_id and not _valid_record_id(record_id):
+                return {
+                    "ok": False,
+                    "error": "记录 ID 含非法字符，仅允许字母、数字、下划线与连字符",
+                }
+
             with make_client() as client:
                 zone_id, zone_name = _resolve_zone(client, headers, zone_input)
 
@@ -362,6 +434,8 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
                         headers=headers,
                         params={"per_page": 100},
                     )
+                    if not _ok_status(resp.status_code):
+                        raise _ActionError(_api_error(safe_json(resp) or {}, resp.status_code))
                     payload = safe_json(resp) or {}
                     if payload.get("success") is not True:
                         raise _ActionError(_api_error(payload, resp.status_code))
@@ -415,6 +489,11 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
                         json=body,
                     )
                     verb = "新增"
+                # 写操作同样先看 HTTP 状态：非 2xx 一律失败，正文 success:true 不作数。
+                if not _ok_status(resp.status_code):
+                    raise _ActionError(
+                        f"{verb}DNS 记录失败：{_api_error(safe_json(resp) or {}, resp.status_code)}"
+                    )
                 payload = safe_json(resp) or {}
                 if payload.get("success") is not True:
                     raise _ActionError(f"{verb}DNS 记录失败：{_api_error(payload, resp.status_code)}")

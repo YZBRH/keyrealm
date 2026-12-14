@@ -76,6 +76,16 @@ def child_text(node, local: str) -> str:
     return ""
 
 
+def child_raw_text(node, local: str) -> str:
+    """取直接子元素文本但**不裁剪**首尾空白：对象 key / 前缀是字面量，首尾空格属于名称。"""
+    if node is None:
+        return ""
+    for child in list(node):
+        if local_name(child.tag) == local:
+            return child.text or ""
+    return ""
+
+
 def xml_text(node, local: str) -> str:
     found = xml_findall(node, local)
     return (found[0].text or "").strip() if found else ""

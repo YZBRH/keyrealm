@@ -35,6 +35,16 @@ GRANT_TYPE = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 SA_FIELDS = ("client_email", "private_key", "private_key_id", "project_id")
 REQUIRED_FIELDS = (("client_email", "服务账号邮箱"), ("private_key", "私钥（PEM）"))
 
+# GCP / Firebase 的项目 ID 会被直接拼进 URL 路径。只放行字母数字、点、连字符与
+# 下划线（GCP 的域限定 ID 还允许冒号），并禁止 ``..`` 路径穿越；``/``、``?``、``#``
+# 等一律拒绝。GCP 的操作参数与 Firebase 的项目探测共用这一份白名单。
+PROJECT_ID_RE = re.compile(r"^(?!.*\.\.)[a-z0-9][a-z0-9._:\-]{0,62}$")
+
+
+def is_valid_project_id(value) -> bool:
+    """项目 ID 能否安全拼进 URL 路径（GCP / Firebase 共用同一白名单）。"""
+    return bool(PROJECT_ID_RE.match(str(value or "").strip()))
+
 
 class GoogleSAError(Exception):
     """本地错误（JSON 不合法、缺依赖等），``str(exc)`` 可直接展示给用户。"""
@@ -209,3 +219,31 @@ def get_json(url: str, token: str) -> tuple[int, dict]:
     except (ValueError, httpx.HTTPError):
         payload = {}
     return resp.status_code, payload if isinstance(payload, dict) else {}
+
+
+def get_json_strict(url: str, token: str) -> tuple[int, dict, bool]:
+    """带 Bearer 的只读 GET，额外返回「正文是否为 JSON 对象」。
+
+    ``get_json`` 会把 HTML / 空正文等非 JSON 响应折成 ``{}``，调用方无法区分
+    「合法空对象」与「WAF / 登录门户页」。本函数保留这个区分：第三个返回值为
+    ``False`` 时载荷一律是 ``{}``，调用方不要再把它当成业务上的空结果。
+    网络异常仍由调用方兜底。
+    """
+    with make_client() as client:
+        resp = client.get(url, headers=bearer(token))
+    headers = getattr(resp, "headers", None)
+    ctype = ""
+    if headers is not None:
+        try:
+            ctype = str(headers.get("content-type") or "").lower()
+        except Exception:  # noqa: BLE001 - 非映射 headers 不影响 JSON 解析判断
+            ctype = ""
+    try:
+        payload = resp.json()
+    except (ValueError, httpx.HTTPError):
+        payload = None
+    is_json = isinstance(payload, dict)
+    if is_json and ("html" in ctype or ctype.startswith("text/plain")):
+        # 门户 / WAF 页即使被客户端吞成空对象，也不能当成合法的空结果
+        is_json = False
+    return resp.status_code, payload if is_json else {}, is_json

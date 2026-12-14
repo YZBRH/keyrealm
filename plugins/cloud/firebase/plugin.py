@@ -40,6 +40,8 @@ from google_sa import (
     GoogleSAError,
     classify_token_error,
     get_json,
+    get_json_strict,
+    is_valid_project_id,
     normalize_sa,
     token_error_detail,
     token_for,
@@ -122,6 +124,9 @@ def _probe_project(sa: dict, token: str) -> tuple[dict, str]:
     project_id = str(sa.get("project_id") or "").strip()
     if not project_id:
         return {}, "（未填 project_id，未探测 Firebase 项目）"
+    if not is_valid_project_id(project_id):
+        # 本地就能判死：别把 ``/``、``?``、``#`` 或 ``..`` 拼进请求路径
+        return {}, "（项目 ID 格式不合法，未探测 Firebase 项目）"
     try:
         status, payload = get_json(FIREBASE_URL.format(project_id=project_id), token)
     except Exception as exc:  # noqa: BLE001 - 补充探测失败不影响有效性结论
@@ -321,14 +326,25 @@ def _run_list_apps(sa: dict, token: str) -> dict:
     if not project_id:
         # 这一步不联网就能判死，直接给可执行的动作，别让用户猜为什么空表
         return {"ok": False, "error": "请在凭据里填写「项目 ID」后再列应用"}
+    if not is_valid_project_id(project_id):
+        return {"ok": False, "error": f"项目 ID 格式不合法：{project_id}"}
 
     rows = []
     denied = 0
     for platform, collection in APP_LIST_ENDPOINTS:
-        status, payload = get_json(
+        status, payload, is_json = get_json_strict(
             APPS_URL.format(project_id=project_id, collection=collection), token
         )
         if status == 200:
+            if not is_json:
+                # 200 但不是 JSON 对象：门户 / WAF 拦截页的典型形态，绝不能当成「无应用」
+                return {
+                    "ok": False,
+                    "error": (
+                        "Firebase 返回了非 JSON 响应（HTTP 200），"
+                        "可能被 WAF 或登录门户拦截，无法确认应用列表"
+                    ),
+                }
             for item in first_list(payload, "apps") or []:
                 if isinstance(item, dict):
                     rows.append(_app_row(item, platform))
@@ -366,6 +382,9 @@ def capabilities(data: dict) -> dict:
         # 没填项目 ID 时「应用列表」必然报错（插件自己也会给出明确提示），
         # 而「详细信息」只靠身份信息就能出表 ⇒ 只放行后者
         return {"available": ["details"], "note": "未填项目 ID，「应用列表」不可用"}
+    if not is_valid_project_id(project_id):
+        # 非法项目 ID 同样不联网：应用列表必然失败，详细信息不受影响
+        return {"available": ["details"], "note": "项目 ID 格式不合法，「应用列表」不可用"}
 
     try:
         status, payload, snippet = token_for(sa)

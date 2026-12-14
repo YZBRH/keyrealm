@@ -27,9 +27,13 @@
 - ``list_regions``  地域（资源池）列表 —— 该账号可见的资源池 ID / 名称 / 所属省份 /
   类型 / 可用区。凭据里填了「资源池 ID」时只显示匹配的那一条。
 
-判定口径（与框架其它插件一致）：只有**明确**指向「AK 不存在（10002）/ 签名校验失败
-（10003）」才判 ``invalid``；账号被禁用、服务未开通、IP 白名单、配额用尽这类
-「密钥本身没问题、只是用不了」的情况判 ``restricted``（有效但受限）。
+判定口径（与框架其它插件一致）：
+- 只有**明确**指向「AK 不存在（10002）/ 签名校验失败（10003）」的可解析错误体才判
+  ``invalid``；
+- 只有可解析错误体里出现明确 ``AccessDenied`` / 权限错误码时才判 ``restricted``
+  （账号禁用、服务未开通、IP 白名单等）；
+- 裸 HTTP 401/403（空体 / HTML / 无可解析的天翼云错误体）无法排除 WAF / 代理拦截，
+  判 ``error``，不猜成 ``restricted``；5xx 同样判 ``error``。
 
 参考文档：https://www.ctyun.cn/document/10026730/10040588
 参考文档：https://www.esurfingcloud.com/document/zh-cn/10027004/10028368
@@ -40,6 +44,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import xml.etree.ElementTree as ET
 
 from backend.plugin_sdk import (
     VerifyResult,
@@ -65,7 +70,30 @@ LIST_REGIONS_PATH = "/v4/region/list-regions"
 _INVALID_EOP_CODES = {"10002", "10003"}
 
 #: 同上，但用实测回包里的原话兜底（网关有时只把码塞在 message 里）
-_INVALID_HINTS = ("invalid app id", "cannot find consumer", "signature verify", "签名校验")
+_INVALID_HINTS = (
+    "invalid app id", "cannot find consumer", "signature verify",
+    "signaturedoesnotmatch", "invalidaccesskey", "invalid access key", "签名校验",
+)
+
+#: 可解析错误体里明确指向**权限 / 访问被拒**的错误码或短语（→ ``restricted``）。
+#: 只有结构化错误信封（JSON dict / 错误 XML）才参与匹配：裸 401/403、空体或 HTML
+#: 门户页/代理拦截页一律不猜，交给 ``_classify`` 判 ``error``。
+_PERMISSION_CODES = {
+    "ACCESSDENIED", "ACCESSDENIEDEXCEPTION", "FORBIDDEN", "UNAUTHORIZEDOPERATION",
+    "NOPERMISSION", "PERMISSIONDENIED", "OPERATIONDENIED",
+}
+_PERMISSION_HINTS = (
+    "access denied", "accessdenied", "forbidden", "no permission",
+    "permission denied", "unauthorized operation", "无权", "权限不足", "未授权", "禁止访问",
+)
+
+#: XML 错误信封允许的根元素（本地名，小写）。HTML 门户页即使能按 XML 解析，
+#: 根元素也不是这些名字，不得被当成厂商错误体。
+_XML_ERROR_ROOTS = {"error", "errors", "response", "eoperror"}
+
+#: 参与「错误码」匹配的字段名（小写）。
+_CODE_FIELDS = {"code", "errorcode", "eoperrcode", "error", "statuscode"}
+
 
 #: ``signer.interpret()`` 的三态 → 框架的判定口径。**必须显式重映射**：
 #: interpret 说的是 ``ok`` / ``bad_cred`` / ``error``，框架的 ``status`` 认的是
@@ -132,6 +160,61 @@ def _parse_json_body(body_text: str):
     return parsed if isinstance(parsed, dict) else None
 
 
+def _parse_error_payload(body_text: str) -> dict | None:
+    """把 401/403 的响应体解析成「字段名 → 文本」映射；不是结构化错误体时返回 None。
+
+    只认两类：
+      * JSON 顶层 dict（EOP 网关的真实形态）；
+      * 根元素属于 ``_XML_ERROR_ROOTS`` 的 XML 错误信封。
+
+    空体、纯文本、HTML 门户页 / 代理拦截页一律返回 None。**这一点是本轮修复的核心**：
+    之前 ``interpret()`` 把任何 401/403 都当 ``bad_cred``，插件层再折叠成 ``restricted``，
+    于是 WAF 回的空体/HTML 也被当成「凭据有效但受限」；现在只有可解析的厂商错误体
+    才能支撑 ``invalid`` / ``restricted`` 结论。
+    """
+    text = (body_text or "").strip()
+    if not text:
+        return None
+    payload = _parse_json_body(text)
+    if isinstance(payload, dict):
+        return payload
+    try:
+        root = ET.fromstring(text)
+    except (ET.ParseError, ValueError, TypeError):
+        return None
+    fields: dict[str, str] = {}
+    for elem in root.iter():
+        name = elem.tag.rsplit("}", 1)[-1]
+        value = (elem.text or "").strip()
+        if name and value and name not in fields:
+            fields[name] = value
+    root_name = root.tag.rsplit("}", 1)[-1].lower()
+    if root_name not in _XML_ERROR_ROOTS and not (
+        {name.lower() for name in fields} & {"code", "errorcode", "eoperrcode", "message"}
+    ):
+        return None
+    return fields
+
+
+def _payload_codes(payload: dict) -> set[str]:
+    """从错误体里收集错误码（归一化：去下划线、大写、剥掉 ``CTAPI`` 前缀）。"""
+    codes: set[str] = set()
+    for key, value in (payload or {}).items():
+        if str(key).lower() not in _CODE_FIELDS:
+            continue
+        text = str(value or "").strip().upper().replace("_", "").replace("-", "")
+        if not text:
+            continue
+        codes.add(text)
+        codes.add(text.replace("CTAPI", "").strip())
+    return codes
+
+
+def _payload_blob(payload: dict) -> str:
+    """错误体所有字段值拼成一段小写文本，用于匹配厂商原话。"""
+    return " ".join(str(value) for value in (payload or {}).values()).lower()
+
+
 def _probe(ak: str, sk: str):
     """发一次只读的 list-regions 请求，返回 httpx 响应。
 
@@ -146,36 +229,56 @@ def _probe(ak: str, sk: str):
 # ── 判定（interpret 之上再分一层）────────────────────────
 
 def _credential_fault(status_code: int, body_text: str) -> bool:
-    """该 401/403 是否**明确**指向 AK/签名本身（→ ``invalid``）。
+    """响应是否**明确**指向 AK/签名本身（→ ``invalid``）。
 
     证据来源与 ``signer.interpret()`` 一致：EOP 鉴权错误码 10002 / 10003，以及实测回包里
-    ``Invalid APP ID`` / ``cannot find consumer`` 这类原话。
+    ``Invalid APP ID`` / ``cannot find consumer`` 这类原话。**但必须先能解析成厂商错误体**
+    （JSON dict / 错误 XML）：裸 401/403 的空体或 HTML 是 WAF / 代理，不能据此判死。
 
     为什么要单独判一次：``interpret()`` 把**任何** 401/403 都归为 ``bad_cred``——对
     「AK 不存在 / 签名错」是对的，但会把「账号被禁用 / 服务未开通 / IP 白名单」这类
     **密钥本身没问题、只是用不了**的情况也判死。框架的口径要求前者 ``invalid``、
     后者 ``restricted``，所以这里补上这层区分。
     """
-    if status_code not in (401, 403):
+    if status_code >= 500:
         return False
-    payload = _parse_json_body(body_text)
-    if isinstance(payload, dict):
-        codes = set()
-        for key in ("eopErrCode", "errorCode", "error", "code", "statusCode"):
-            value = str(payload.get(key) or "").strip().upper().replace("_", "")
-            # statusCode 形如 "CTAPI_10002"，剥掉厂商前缀后才是错误码
-            codes.add(value)
-            codes.add(value.replace("CTAPI", "").strip())
-        if codes & _INVALID_EOP_CODES:
-            return True
-    blob = (body_text or "").lower()
+    payload = _parse_error_payload(body_text)
+    if payload is None:
+        return False
+    if _payload_codes(payload) & _INVALID_EOP_CODES:
+        return True
+    blob = _payload_blob(payload)
     return any(hint in blob for hint in _INVALID_HINTS)
+
+
+def _permission_fault(status_code: int, body_text: str) -> bool:
+    """响应是否**明确**指向权限 / 访问被拒（→ ``restricted``）。
+
+    与 ``_credential_fault`` 对称：只有可解析的厂商错误体里出现 ``AccessDenied`` /
+    ``Forbidden`` / ``UnauthorizedOperation`` 这类明确权限错误码或原话才算数。
+    裸 401/403（空体 / HTML / 纯文本）不能证明「密钥有效但受限」，返回 False。
+    """
+    if status_code >= 500:
+        return False
+    payload = _parse_error_payload(body_text)
+    if payload is None:
+        return False
+    if _payload_codes(payload) & _PERMISSION_CODES:
+        return True
+    blob = _payload_blob(payload)
+    return any(hint in blob for hint in _PERMISSION_HINTS)
 
 
 def _classify(status_code: int, body_text: str, ak: str, sk: str) -> tuple[str, str]:
     """把一次探针响应判成框架口径的 ``(status, message)``，消息已脱敏。
 
     ``status`` ∈ ``valid`` / ``invalid`` / ``restricted`` / ``error``。
+
+    判定顺序（Round 46 收紧）：
+      1. 5xx → ``error``（服务端 / 网关故障，不能据此判凭据）；
+      2. 明确 AK/SK 无效证据（可解析错误体 + 10002/10003 等）→ ``invalid``；
+      3. 可解析错误体 + 明确权限错误码 → ``restricted``；
+      4. 其余 401/403（空体 / HTML / 无厂商错误码）→ ``error``（WAF / 代理无法确认）。
     """
     verdict = signer.interpret(status_code, body_text)
     raw = str(verdict.get("verdict") or "")
@@ -187,12 +290,21 @@ def _classify(status_code: int, body_text: str, ak: str, sk: str) -> tuple[str, 
         # 字面量（如 ok / bad_cred）当成框架 status 漏出去 —— 那会让前端整行显示错色。
         message = f"未识别的判定结果（{raw or '空'}）：{message}"
 
-    if raw == "bad_cred" and not _credential_fault(status_code, body_text):
-        # 被拒但没有「AK 不存在 / 签名错」的明确证据 ⇒ 密钥可能有效，只是用不了。
-        # 必须换掉 interpret 的措辞：它那句「AK/SK 无效或签名不匹配」是给 bad_cred 写的，
-        # 挂在 restricted 上会自相矛盾，用户按「密钥坏了」去排查就找错方向了。
-        return "restricted", f"凭据被网关拒绝，但未指向 AK/SK 本身（账号禁用 / 服务未开通 /" \
-                             f"权限不足 / IP 白名单均有可能）：{message}"
+    if status_code >= 500:
+        # 5xx 优先：即使错误体里带了 10002/10003，也不能判 invalid。
+        return "error", f"网关 / 服务端错误（HTTP {status_code}），无法判定凭据状态：{message}"
+
+    if raw == "bad_cred":
+        if _credential_fault(status_code, body_text):
+            return "invalid", message
+        if _permission_fault(status_code, body_text):
+            return "restricted", f"凭据可解析且明确指向权限 / 访问被拒：{message}"
+        # 裸 401/403（空体 / HTML / 无可解析的天翼云错误体）更像 WAF / 代理拦截，
+        # 不能证明凭据本身有任何问题，也不能证明它有效——如实报 error。
+        return "error", (
+            f"网关返回 HTTP {status_code}，但响应体为空 / HTML / 不是可解析的天翼云错误格式，"
+            "可能是 WAF 或代理拦截，无法确认凭据状态"
+        )
     return status, message
 
 

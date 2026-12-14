@@ -159,6 +159,24 @@ def _error_node(payload) -> dict:
     return node if isinstance(node, dict) else {}
 
 
+def _response_ok(resp, payload) -> bool:
+    """响应能否把 ``result`` 当业务事实解析：**仅 HTTP 200 且无 ``error`` 对象**。
+
+    403 / 5xx 常由 WAF 或反向代理返回，响应体可能被替换成伪造的 ``result``
+    （例如 ``userAccessKeys``）。此时照常解析就会把伪造数据当成账号事实，所以把
+    「状态码 + 错误体」这道闸门收成一个函数，供 whoami 与各列表操作共用。
+
+    另外 ``result`` 本身必须是对象：200 HTML / ``{}`` / 只有 ``requestId`` 的响应
+    都不带 ``result``，不能据此返回「成功空表」。
+    """
+    return (
+        resp.status_code == 200
+        and isinstance(payload, dict)
+        and not _error_node(payload)
+        and isinstance(payload.get("result"), dict)
+    )
+
+
 def _error_code(resp) -> str:
     """取上游错误码原文（判断分档用，不脱敏也无妨——码本身不含密钥）。"""
     return str(_error_node(safe_json(resp)).get("code") or "").strip()
@@ -308,12 +326,18 @@ def _list_result(resp, ak: str, sk: str, result_key: str, columns, empty_text: s
     payload = safe_json(resp)
     if payload is None:
         return {"ok": False, "error": f"响应无法解析 (HTTP {resp.status_code})"}
-    if resp.status_code != 200 or _error_node(payload):
+    if not _response_ok(resp, payload):
         return {"ok": False, "error": _failure(resp, ak, sk)}
     result = payload.get("result")
     result = result if isinstance(result, dict) else {}
     items = result.get(result_key)
-    items = [item for item in items if isinstance(item, dict)] if isinstance(items, list) else []
+    if not isinstance(items, list):
+        # result 存在但缺预期键 → 不是「空列表」，而是响应形状不对
+        return {
+            "ok": False,
+            "error": f"响应缺少 result.{result_key} 列表 (HTTP {resp.status_code})",
+        }
+    items = [item for item in items if isinstance(item, dict)]
     try:
         total = int(result.get("totalCount"))
     except (TypeError, ValueError):
@@ -349,7 +373,12 @@ def _access_key_rows(items: list, ak: str) -> list:
 
 
 def _run_whoami(ak: str, sk: str) -> dict:
-    """身份概览：AccessKey 记录 + 逐服务只读连通性（各接口独立只读调用）。"""
+    """身份概览：AccessKey 记录 + 逐服务只读连通性（各接口独立只读调用）。
+
+    **身份接口非 2xx 时整块判失败**：403 / 5xx 常来自 WAF 或反向代理，响应体里的
+    ``result.userAccessKeys`` 可能是伪造的。这种响应既不能当账号事实解析，也不能据此
+    输出「当前凭据在列表内」之类的结论，故直接返回 ``ok: False``，不再猜。
+    """
     rows: list[dict] = [{"item": "当前 AccessKey", "value": mask_secret(ak)}]
 
     with make_client(request_timeout=_PROBE_TIMEOUT) as client:
@@ -361,20 +390,32 @@ def _run_whoami(ak: str, sk: str) -> dict:
 
         if resp is not None:
             verdict = signer.interpret(resp.status_code, resp.text)
+            payload = safe_json(resp)
+            if not _response_ok(resp, payload):
+                # 非 2xx（含 403/500）或带 error 对象：result 不可信，绝不当账号事实解析。
+                detail = _redact(str(verdict.get("message") or ""), ak, sk)
+                return {
+                    "ok": False,
+                    "error": f"身份接口请求失败 (HTTP {resp.status_code})：{detail}".rstrip("："),
+                }
             rows.append({"item": "身份接口",
                          "value": f"HTTP {resp.status_code} · {verdict.get('message') or ''}"})
-            payload = safe_json(resp)
             result = payload.get("result") if isinstance(payload, dict) else None
             items = result.get("userAccessKeys") if isinstance(result, dict) else None
-            if isinstance(items, list):
-                enabled = sum(1 for item in items
-                              if isinstance(item, dict) and str(item.get("state")) == "1")
-                rows.append({"item": "主账号 AccessKey",
-                             "value": f"{len(items)} 个（启用 {enabled}，其余禁用或已删除）"})
-                rows.append({"item": "当前凭据在列表内",
-                             "value": "是" if any(str(item.get("accessKey")) == ak
-                                                  for item in items if isinstance(item, dict))
-                             else "否（可能是子用户或该 AK 已删除）"})
+            if not isinstance(items, list):
+                # result 缺预期键 → 不能输出「成功」的身份概览（更不能据此谈权限）
+                return {
+                    "ok": False,
+                    "error": f"身份响应缺少 result.userAccessKeys 列表 (HTTP {resp.status_code})",
+                }
+            enabled = sum(1 for item in items
+                          if isinstance(item, dict) and str(item.get("state")) == "1")
+            rows.append({"item": "主账号 AccessKey",
+                         "value": f"{len(items)} 个（启用 {enabled}，其余禁用或已删除）"})
+            rows.append({"item": "当前凭据在列表内",
+                         "value": "是" if any(str(item.get("accessKey")) == ak
+                                              for item in items if isinstance(item, dict))
+                         else "否（可能是子用户或该 AK 已删除）"})
 
         # 逐服务连通性：与 capabilities() 同源，这里摊开成给人看的文本
         rights = []

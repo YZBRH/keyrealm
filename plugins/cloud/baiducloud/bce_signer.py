@@ -414,15 +414,43 @@ _CODE_HINTS = {
 }
 
 
+def _looks_structured(body_text: str) -> bool:
+    """2xx 成功响应必须携带 IAM / BOS 的业务字段，而不是任意 JSON。
+
+    - IAM 列举接口：``users`` / ``groups`` / ``roles`` / ``policies`` 列表；
+    - BOS 桶列表：``owner`` 或 ``buckets``；
+    - BOS XML：``ListAllMyBucketsResult`` / ``ListBucketResult`` 根节点。
+
+    ``{}``、只有 ``requestId`` 的空壳、空响应、HTML 错误页都不算成功。
+    """
+    text = (body_text or "").strip()
+    if not text:
+        return False
+    try:
+        doc = json.loads(text)
+    except (ValueError, TypeError):
+        doc = None
+    if isinstance(doc, dict) and doc:
+        return any(
+            key in doc for key in ("users", "groups", "roles", "policies", "owner", "buckets")
+        )
+    try:
+        root = ET.fromstring(text)
+    except ET.ParseError:
+        return False
+    tag = str(getattr(root, "tag", "")).rsplit("}", 1)[-1]
+    return tag in {"ListAllMyBucketsResult", "ListBucketResult"}
+
+
 def interpret(status_code: int, body_text: str, content_type: str = "") -> Dict[str, str]:
     """把探测响应映射成 ``{"verdict", "message"}``。
 
     verdict 取值：
 
-    - ``valid``      : HTTP 200
+    - ``valid``      : HTTP 2xx 且带了结构化的业务回包（JSON 对象 / XML 根节点）
     - ``invalid``    : ``InvalidAccessKeyId`` / ``SignatureDoesNotMatch``
     - ``restricted`` : ``AccessDenied``（AK 有效但无该资源权限）
-    - ``error``      : 其余（含 RequestExpired、网络/网关错误、无法解析的错误体）
+    - ``error``      : 其余（含 5xx、RequestExpired、网关错误、200 但空响应/HTML）
 
     说明：状态码不足以判定，必须解析响应体的 Code。以下均为**实探测得**的现状：
 
@@ -433,21 +461,29 @@ def interpret(status_code: int, body_text: str, content_type: str = "") -> Dict[
 
     即：403 与 400 的分界在真实服务上并不严格遵循通用文档；``RequestExpired``(400) 是
     历史错误码，新服务端已改用 ``RequestTimeTooSkewed``(403)。故本函数一律以 Code 为准。
+    但 **5xx 优先判 error**：网关故障时响应体可能被中间设备替换，Code 不可信。
     """
     code, message = _extract_code_message(body_text or "", content_type or "")
 
-    if status_code == 200:
-        verdict = "valid"
-        detail = "探针请求成功（AK/SK 有效）"
+    if status_code >= 500:
+        # 5xx 一律 error：响应体里的 Code 不改变结论
+        verdict = "error"
+        detail = "上游服务异常（HTTP %s），无法判定凭证状态" % status_code
     elif code in _INVALID_CODES:
         verdict = "invalid"
         detail = _CODE_HINTS.get(code, "")
     elif code == "AccessDenied":
         verdict = "restricted"
         detail = _CODE_HINTS["AccessDenied"]
+    elif 200 <= status_code < 300 and _looks_structured(body_text or ""):
+        # 2xx 且没有业务错误码、回包结构可解析，才算成功
+        verdict = "valid"
+        detail = "探针请求成功（AK/SK 有效）"
     else:
         verdict = "error"
         detail = _CODE_HINTS.get(code or "", "")
+        if not detail and 200 <= status_code < 300:
+            detail = "HTTP %s 但响应体为空或无法解析" % status_code
 
     bits = []
     if code:
@@ -537,7 +573,16 @@ def _self_test() -> int:
           sign_authorization("my_ak", "my_sk", **hist_wire), _EXPECT_HIST)
 
     # 5) interpret 归类
-    check("interpret(200)", interpret(200, "")["verdict"], "valid")
+    check("interpret(200 结构化)",
+          interpret(200, '{"users":[{"name":"demo"}]}')["verdict"], "valid")
+    check("interpret(200 空体)", interpret(200, "")["verdict"], "error")
+    check("interpret(200 无业务字段)", interpret(200, '{"requestId":"x"}')["verdict"], "error")
+    check("interpret(200 HTML)", interpret(200, "<html>gateway</html>")["verdict"], "error")
+    check("interpret(200 业务错误码)",
+          interpret(200, '{"code":"InvalidAccessKeyId","message":"missing"}')["verdict"],
+          "invalid")
+    check("interpret(500 InvalidAccessKeyId)",
+          interpret(500, '{"code":"InvalidAccessKeyId","message":"x"}')["verdict"], "error")
     check("interpret(IAM InvalidAccessKeyId/403)",
           interpret(403, '{"code":"InvalidAccessKeyId","message":"The Access Key ID you provided does not exist in our records.","requestId":"x"}')["verdict"],
           "invalid")

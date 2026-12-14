@@ -33,16 +33,18 @@ import tempfile
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 from backend.plugin_sdk import VerifyResult, log, make_client, mask_secret
 
 import storage_s3v4 as s3v4
 from storage_common import (
     Cancelled,
+    child_raw_text,
     child_text,
     download_with_progress,
     human_size,
+    local_name,
     redact,
     remove_quietly,
     truthy,
@@ -74,6 +76,10 @@ _INVALID_CODES = {
 }
 _DENIED_CODES = {"AccessDenied", "AllAccessDisabled", "AccountProblem"}
 
+# ListBuckets 的正常根元素是 ListAllMyBucketsResult；部分兼容实现会直接回
+# ListBucketResult。两者都是可识别的 S3 XML；HTML / 其它根一律视为不可信。
+_BUCKET_LIST_ROOTS = {"ListAllMyBucketsResult", "ListBucketResult"}
+
 REQUIRED = [
     ("endpoint", "服务端点"),
     ("access_key", "Access Key"),
@@ -85,6 +91,12 @@ REQUIRED = [
 
 def _field(data: dict, key: str) -> str:
     return str((data or {}).get(key) or "").strip()
+
+
+def _raw_field(data: dict, key: str) -> str:
+    """对象 key / 前缀取原值：只把空串当缺失，不裁剪首尾空白。"""
+    value = (data or {}).get(key)
+    return "" if value is None else str(value)
 
 
 def _short(text: Any, limit: int = 200) -> str:
@@ -121,10 +133,36 @@ def _host_port(ep: dict) -> str:
     return f"{ep['host']}:{ep['port']}" if ep.get("port") else ep["host"]
 
 
+def _quote_key(key: str) -> str:
+    """对象 key → URL 路径片段：按 ``/`` 分段、**单次** RFC3986 编码。
+
+    S3 的对象 key 是**字面量**：``/a/b.txt`` 与 ``a/b.txt`` 是两个不同对象，因此
+    这里**保留前导 ``/``**（首段为空串、编码后仍为空），不能当成「路径前缀」剥掉。
+    S3 的 SigV4 路径只编码一次；列表/枚举返回的是原始 key 文本，所以这里总是重新
+    编码。httpx 不会对已有的 ``%XX`` 二次编码，最终请求的 raw_path 与签名用的
+    path 逐字节一致（空格 / 中文 / ``#`` / ``?`` / ``%`` 都不会再被截断或改写）。
+
+    边界：恰好为 ``.`` / ``..`` 的独立路径段会把点编码成 ``%2E``。否则 httpx（以及
+    各层 URL 规范化）会把 ``a/../b`` 折叠成 ``/b``，使签名 path 与实际请求不一致。
+    普通段内的点（如 ``file.txt``、``a..b.txt``）保持原样。
+    """
+    parts = []
+    for segment in key.split("/"):
+        if segment in (".", ".."):
+            parts.append(segment.replace(".", "%2E"))
+        else:
+            parts.append(quote(segment, safe="-_.~"))
+    return "/".join(parts)
+
+
 def _target(ep: dict, data: dict, bucket: str, key: str = "") -> tuple[str, str]:
-    """返回 ``(host 头, path)``。**虚拟主机式**把桶放进 host，**路径式**放进 path。"""
+    """返回 ``(host 头, path)``。**虚拟主机式**把桶放进 host，**路径式**放进 path。
+
+    对象 key 统一在这里编码：签名与最终 URL 使用同一个已编码 path，避免「签的是
+    原始 key、发的是 httpx 重编码/截断后的 path」造成 SignatureDoesNotMatch。
+    """
     addressing = (_field(data, "addressing") or "path").lower()
-    key_path = "/" + key.lstrip("/") if key else "/"
+    key_path = "/" + _quote_key(key) if key else "/"
     if addressing == "virtual" and bucket:
         return f"{bucket}.{ep['host']}" + (f":{ep['port']}" if ep.get("port") else ""), key_path
     if bucket:
@@ -220,8 +258,18 @@ def _verify(data: dict) -> VerifyResult:
     except Exception as exc:  # noqa: BLE001 - 边界兜底
         return VerifyResult(status="error", message=f"连接失败：{type(exc).__name__}")
 
+    if resp.status_code >= 500:
+        return VerifyResult(status="error",
+                            message=f"服务端错误（HTTP {resp.status_code}），无法判定凭据")
     if resp.status_code == 200:
-        count = len(xml_findall(xml_root(resp.text), "Bucket"))
+        root = xml_root(resp.text or "")
+        if root is None or local_name(root.tag) not in _BUCKET_LIST_ROOTS:
+            return VerifyResult(
+                status="error",
+                message="HTTP 200 但回包不是预期的 S3 ListBuckets XML"
+                        "（可能是门户页或代理拦截），无法确认凭据",
+            )
+        count = len(xml_findall(root, "Bucket"))
         return VerifyResult(status="valid", message=f"连接成功（ListBuckets，{count} 个桶）",
                             account_info={"bucket_count": count})
     code, _message = xml_error(resp.text or "")
@@ -230,10 +278,19 @@ def _verify(data: dict) -> VerifyResult:
         extra = (f"（服务端要求区域 {want}，请把凭据里的「区域」改成 {want}）"
                  if want and want != _region(data) else "")
         return VerifyResult(status="invalid", message=f"凭据无效（{code}）{extra}")
-    # 签名通过但无列举桶权限 —— 凭据本身有效
-    if code in _DENIED_CODES or resp.status_code in (401, 403):
-        return VerifyResult(status="valid",
-                            message=f"凭据有效，但无列举桶权限（{code or resp.status_code}）")
+    # 签名通过但无列举桶权限 —— 只有 403 + XML 明确给出 AccessDenied 一类错误码时才认；
+    # 裸 401/403（HTML / WAF / 代理页）没有 XML 证据，不能据此判有效。
+    if resp.status_code == 403 and code in _DENIED_CODES:
+        return VerifyResult(
+            status="valid",
+            message=f"凭据有效，但无列举桶权限（{code}）",
+        )
+    if resp.status_code in (401, 403):
+        return VerifyResult(
+            status="error",
+            message=f"请求被拒绝（HTTP {resp.status_code}），响应无 S3 XML 证据"
+                    f"（可能是 WAF / 代理拦截），无法判定凭据",
+        )
     return VerifyResult(status="error",
                         message=redact(f"HTTP {resp.status_code}：{_short(resp.text)}", ak))
 
@@ -271,6 +328,12 @@ _OBJECT_ROW_ACTIONS = [
 
 _BUCKET_FIELD = {"key": "bucket", "label": "桶名", "required": True, "placeholder": "如 my-bucket"}
 _PREFIX_FIELD = {"key": "prefix", "label": "前缀", "placeholder": "留空为桶根目录，如 dir/"}
+# 「打包下载」必须明确前缀，避免误操作把整个桶打包（表单与 run_action 提示保持一致）。
+_DOWNLOAD_PREFIX_FIELD = {
+    "key": "prefix", "label": "前缀（文件夹）", "required": True,
+    "placeholder": "如 dir/",
+    "hint": "填写要打包的文件夹前缀（如 dir/；不支持留空打包整个桶）。",
+}
 _REGION_FIELD = {"key": "region", "label": "区域",
                  "placeholder": f"留空用凭据里的（默认 {DEFAULT_REGION}）"}
 
@@ -316,7 +379,7 @@ def actions(data: dict) -> list[dict]:
                 f"把该前缀下所有对象拉下来打成一个 zip（最多 {MAX_ZIP_OBJECTS} 个对象 / "
                 f"{human_size(MAX_ZIP_BYTES)}，超出会明确报错而不静默截断）"
             ),
-            "fields": [_BUCKET_FIELD, _PREFIX_FIELD, _REGION_FIELD],
+            "fields": [_BUCKET_FIELD, _DOWNLOAD_PREFIX_FIELD, _REGION_FIELD],
             "save_to": {"key": "path", "default_name": "$row.folderName"},
             "progress": True, "submit": "打包下载",
         },
@@ -374,6 +437,22 @@ def _object_row_folder(bucket: str, region: str, prefix: str) -> dict:
 
 # ── 列桶 / 列对象 ─────────────────────────────────────────
 
+def _expect_root(resp, expected, what: str):
+    """200 回包必须是预期的 S3 XML 根；返回 ``(root, 错误)``。
+
+    ``expected`` 可为单个根名或集合（兼容实现差异）；HTML / 非 XML / 其它根元素
+    （门户页、WAF 拦截）都不能当成「空结果」。
+    """
+    accepted = {expected} if isinstance(expected, str) else set(expected)
+    root = xml_root(resp.text)
+    if root is None or local_name(root.tag) not in accepted:
+        names = " / ".join(sorted(accepted))
+        return None, (
+            f"HTTP 200 但回包不是预期的 S3 {names} XML（{what}；"
+            "可能是门户页或代理拦截），无法确认结果")
+    return root, ""
+
+
 def _run_list_buckets(data: dict) -> dict:
     ep, error = _endpoint_info(data)
     if error:
@@ -385,8 +464,12 @@ def _run_list_buckets(data: dict) -> dict:
     if resp.status_code != 200:
         return {"ok": False, "error": _failure(resp, data)}
 
+    root, error = _expect_root(resp, _BUCKET_LIST_ROOTS, "ListBuckets")
+    if error:
+        return {"ok": False, "error": error}
+
     rows = []
-    for bucket in xml_findall(xml_root(resp.text), "Bucket"):
+    for bucket in xml_findall(root, "Bucket"):
         name = child_text(bucket, "Name")
         if not name:
             continue
@@ -407,7 +490,7 @@ def _run_list_objects(data: dict, params: dict) -> dict:
     if error:
         return {"ok": False, "error": error}
     region = _region(data, params)
-    prefix = _field(params, "prefix")
+    prefix = _raw_field(params, "prefix")
 
     query: dict[str, str] = {"list-type": "2", "delimiter": "/", "max-keys": str(_PAGE_SIZE)}
     if prefix:
@@ -418,14 +501,17 @@ def _run_list_objects(data: dict, params: dict) -> dict:
     if resp.status_code != 200:
         return {"ok": False, "error": _failure(resp, data)}
 
-    root = xml_root(resp.text)
+    root, error = _expect_root(resp, "ListBucketResult", "ListObjectsV2")
+    if error:
+        return {"ok": False, "error": error}
+
     rows: list[dict] = []
     for node in xml_findall(root, "CommonPrefixes"):
-        child = child_text(node, "Prefix")
+        child = child_raw_text(node, "Prefix")
         if child:
             rows.append(_object_row_folder(bucket, region, child))
     for content in xml_findall(root, "Contents"):
-        key = child_text(content, "Key")
+        key = child_raw_text(content, "Key")
         if not key or key.endswith("/"):
             continue
         rows.append(_object_row_file(bucket, region, key,
@@ -447,7 +533,7 @@ def _run_download_object(data: dict, params: dict, progress=None, should_cancel=
     bucket, error = _bucket_name(params)
     if error:
         return {"ok": False, "error": error}
-    key = _field(params, "key")
+    key = _raw_field(params, "key")
     if not key:
         return {"ok": False, "error": "缺少对象 Key"}
     path = _field(params, "path")
@@ -459,7 +545,12 @@ def _run_download_object(data: dict, params: dict, progress=None, should_cancel=
         url, headers = _signed_url(data, ep, bucket, key, None, region)
         with client.stream("GET", url, headers=headers) as resp:
             if resp.status_code != 200:
-                return {"ok": False, "error": _failure(resp, data)}
+                try:
+                    resp.read()       # 错误体很小，读出来好给出原因（流式响应未读时取 text 会抛 ResponseNotRead）
+                    error = _failure(resp, data)
+                except Exception:     # noqa: BLE001 - 错误体读不出来就退回状态码
+                    error = f"请求失败：HTTP {resp.status_code}"
+                return {"ok": False, "error": error}
             ok, message = download_with_progress(resp, path, key, progress, should_cancel)
     if not ok:
         return {"ok": False, "error": message}
@@ -481,9 +572,11 @@ def _list_all_objects(client, data: dict, ep: dict, bucket: str, region: str,
         resp = client.get(url, headers=headers)
         if resp.status_code != 200:
             return objects, False, _failure(resp, data)
-        root = xml_root(resp.text)
+        root, error = _expect_root(resp, "ListBucketResult", "ListObjectsV2")
+        if error:
+            return objects, False, error
         for content in xml_findall(root, "Contents"):
-            key = child_text(content, "Key")
+            key = child_raw_text(content, "Key")
             if not key or key.endswith("/"):
                 continue
             size_raw = child_text(content, "Size")
@@ -499,10 +592,31 @@ def _list_all_objects(client, data: dict, ep: dict, bucket: str, region: str,
 
 
 def _zip_entry_name(key: str, prefix: str) -> str | None:
-    rel = key[len(prefix):] if prefix and key.startswith(prefix) else key
-    rel = rel.lstrip("/")
+    """去掉前缀后的相对路径；不安全时返回 None。
+
+    含反斜杠 ``\\`` 的 key 直接拒绝：zip 规范用 ``/``，Windows 解压会把 ``\\`` 也当
+    分隔符，归一化后 ``a\\b.txt`` 会与 ``a/b.txt`` 在 zip 里同名。含 ``:`` 的段一律拒绝：
+    Windows 会把 ``C:`` / ``C:evil`` 当成盘符或 ADS（备用数据流），即便单独看像合法文件名，
+    写进 zip 后在 Windows 上解压也可能落到盘符外或附加流。
+    """
+    if "\\" in key:
+        return None
+    # 只按「路径段」去前缀：``dir`` 不应匹配 ``dirty/a.txt``，只匹配 ``dir/...``；
+    # 前缀不带尾 ``/`` 时先归一化。根前缀 ``/`` 只去掉一层前导斜杠（``/a`` → ``a``），
+    # 但不再 lstrip 吞掉连续空段：``dir//dup.txt`` 去掉 ``dir/`` 后剩余前导空段，
+    # 交给下面校验拒绝，避免与 ``dir/dup.txt`` 在 zip 里重名。
+    raw_prefix = str(prefix or "")
+    stem = raw_prefix.rstrip("/")
+    if stem and key.startswith(stem + "/"):
+        rel = key[len(stem) + 1:]
+    elif stem and key == stem:
+        rel = ""
+    elif not stem and raw_prefix:
+        rel = key[1:] if key.startswith("/") else key
+    else:
+        rel = key
     parts = rel.split("/")
-    if not rel or any(part in ("", ".", "..") for part in parts):
+    if not rel or any(part in ("", ".", "..") or ":" in part for part in parts):
         return None
     return rel
 
@@ -518,9 +632,11 @@ def _run_download_prefix(data: dict, params: dict, progress=None, should_cancel=
     path = _field(params, "path")
     if not path:
         return {"ok": False, "error": "未指定保存路径"}
-    prefix = _field(params, "prefix")
+    prefix = _raw_field(params, "prefix")
     if not prefix:
-        return {"ok": False, "error": "缺少前缀（文件夹），请在表单里填写，或从对象列表右键点击「打包下载」进入"}
+        return {"ok": False, "error": (
+            "缺少前缀（文件夹）：请填写要打包的文件夹前缀（如 dir/；不支持打包整个桶），"
+            "或从对象列表右键点击「打包下载」进入")}
     region = _region(data, params)
 
     with _client(data) as client:
@@ -546,6 +662,7 @@ def _run_download_prefix(data: dict, params: dict, progress=None, should_cancel=
         failed: list[str] = []
         skipped: list[str] = []
         written = 0
+        written_bytes = 0
         count = len(objects)
         done = 0
         if progress is not None:
@@ -592,6 +709,7 @@ def _run_download_prefix(data: dict, params: dict, progress=None, should_cancel=
                                 continue
                             archive.write(local, arcname=entry)
                             written += 1
+                            written_bytes += os.path.getsize(local)
                         except Exception as exc:  # noqa: BLE001
                             failed.append(f"{key} ({type(exc).__name__})")
                         finally:
@@ -600,6 +718,9 @@ def _run_download_prefix(data: dict, params: dict, progress=None, should_cancel=
                             except OSError:
                                 pass
             if written == 0:
+                if skipped and not failed:
+                    remove_quietly(part_path)
+                    return {"ok": False, "error": "没有可安全写入的对象（键名包含不安全的路径段）"}
                 raise RuntimeError("没有对象写入 zip")
             os.replace(part_path, path)
         except Cancelled:
@@ -612,7 +733,10 @@ def _run_download_prefix(data: dict, params: dict, progress=None, should_cancel=
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
-    lines = [f"已打包 {written} 个对象（{human_size(total)}）到 {path}", f"字节数（未压缩）：{total}"]
+    lines = [
+        f"已打包 {written} 个对象（{human_size(written_bytes)}）到 {path}",
+        f"实际写入字节数（未压缩）：{written_bytes}",
+    ]
     if failed:
         lines.append(f"失败 {len(failed)} 个：" + "；".join(failed[:5]) + ("…" if len(failed) > 5 else ""))
     if skipped:

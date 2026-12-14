@@ -1,9 +1,9 @@
 {
   "name": "GCP 服务账号",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "credential_type": "cloud_gcp",
   "author": "Keyrealm",
-  "description": "验证 GCP 服务账号有效性（JWT 断言换 token + Resource Manager 探测，只读）",
+  "description": "验证 GCP 服务账号有效性（JWT 断言换 token + Resource Manager 探测），并提供项目、存储桶、云主机、服务账号的只读查询",
   "icon": "logo.svg",
   "fields": [
     {
@@ -35,7 +35,7 @@
       "label": "项目 ID",
       "type": "text",
       "required": false,
-      "hint": "选填，JSON 里的 project_id；只用于补充探测项目信息，不参与有效性判定。"
+      "hint": "选填，JSON 里的 project_id；用于补充探测项目信息（不参与有效性判定），也作为操作查询的默认项目。"
     },
     {
       "key": "notes",

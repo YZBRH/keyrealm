@@ -36,6 +36,7 @@ from backend.plugin_sdk import VerifyResult, log, make_client
 import storage_s3v4 as s3v4
 from storage_common import (
     Cancelled,
+    child_raw_text,
     child_text,
     download_with_progress,
     human_size,
@@ -92,9 +93,28 @@ def _list_url(base: str, params: dict) -> str:
     return f"{base}/?{s3v4.canonical_query(params)}"
 
 
+def _quote_key(key: str) -> str:
+    """对象 key → URL 路径片段：按 ``/`` 分段、**单次** RFC3986 编码。
+
+    对象 key 是**字面量**：``/a/b.txt`` 与 ``a/b.txt`` 是两个不同对象，因此这里
+    **保留前导 ``/``**（首段为空串），不能当成「路径前缀」剥掉。
+
+    恰好为 ``.`` / ``..`` 的独立路径段把点编码成 ``%2E``，否则 URL 规范化会把
+    ``a/../b`` 折叠成 ``/b``，请求落到别的对象上。普通段内的点（``file.txt``、
+    ``a..b.txt``）保持原样。与 ``plugins/storage/s3`` 的同名函数保持一致。
+    """
+    parts = []
+    for segment in key.split("/"):
+        if segment in (".", ".."):
+            parts.append(segment.replace(".", "%2E"))
+        else:
+            parts.append(quote(segment, safe="-_.~"))
+    return "/".join(parts)
+
+
 def _object_url(base: str, key: str) -> str:
-    """对象的未签名 URL：key **只编码一次**，斜杠保留。"""
-    return f"{base}/{quote(key.lstrip('/'), safe='/-_.~')}"
+    """对象的未签名 URL：key **只编码一次**，斜杠保留，``.``/``..`` 段转义。"""
+    return f"{base}/{_quote_key(key)}"
 
 
 def _client(data: dict):
@@ -154,11 +174,22 @@ def verify(data) -> VerifyResult:
             "该地址返回的不是 S3 列举结果（像**站点页面 / 网关页**而非对象存储端点）："
             "请核对**端点与路径**——路径式是 https://<域>/<桶>，虚拟主机式是 https://<桶>.<域>；"
             "路径写错时服务端会把它当普通路径、返回站点页面。"))
-    code, _message = xml_error(resp.text or "")
-    if resp.status_code == 403 or code in _DENIED_CODES:
-        return VerifyResult(status="invalid", message=f"桶存在但未开放匿名列举（{code or 'HTTP 403'}）")
-    if resp.status_code == 404 or code in _NOT_FOUND_CODES:
-        return VerifyResult(status="invalid", message=f"桶不存在或地址有误（{code or 'HTTP 404'}）")
+    if resp.status_code == 403:
+        # 只有响应体是 S3 XML Error 且错误码明确表示拒绝匿名访问时，才是「桶存在但私有」
+        # 的证据；HTML / 空正文 / 其它错误码可能来自 WAF 或代理，不能据此断言桶存在。
+        code, _message = xml_error(resp.text or "")
+        if code in _DENIED_CODES:
+            return VerifyResult(status="invalid",
+                                message=f"桶存在但未开放匿名列举（{code}）")
+        return VerifyResult(status="error", message=(
+            "HTTP 403 但响应不是 S3 XML 拒绝证据（可能是 WAF / 代理拦截），无法确认桶状态"
+            + (f"（错误码 {code}）" if code else "")))
+    if resp.status_code == 404:
+        code, _message = xml_error(resp.text or "")
+        detail = code if code in _NOT_FOUND_CODES else "HTTP 404"
+        return VerifyResult(status="invalid", message=f"桶不存在或地址有误（{detail}）")
+    # 5xx / 401 / 其它状态一律按 HTTP 状态判 error：正文里的 XML 错误码不能改变结论
+    # （例如 500 + <Code>AccessDenied</Code> 不是「桶存在但私有」的证据）。
     return VerifyResult(status="error", message=f"未预期响应：HTTP {resp.status_code}：{_short(resp.text)}")
 
 
@@ -183,6 +214,12 @@ _OBJECT_ROW_ACTIONS = [
 ]
 
 _PREFIX_FIELD = {"key": "prefix", "label": "前缀", "placeholder": "留空为桶根目录，如 dir/"}
+# 「打包下载」必须明确前缀，避免误操作把整个桶打包（表单与 run_action 提示保持一致）。
+_DOWNLOAD_PREFIX_FIELD = {
+    "key": "prefix", "label": "前缀（文件夹）", "required": True,
+    "placeholder": "如 dir/",
+    "hint": "填写要打包的文件夹前缀（如 dir/；不支持留空打包整个桶）。",
+}
 
 
 def actions(data: dict) -> list[dict]:
@@ -215,7 +252,7 @@ def actions(data: dict) -> list[dict]:
                 f"把该前缀下的对象匿名拉取后打成一个 zip（最多 {MAX_ZIP_OBJECTS} 个 / "
                 f"{human_size(MAX_ZIP_BYTES)}，超出会明确报错而不静默截断）"
             ),
-            "fields": [_PREFIX_FIELD],
+            "fields": [_DOWNLOAD_PREFIX_FIELD],
             "save_to": {"key": "path", "default_name": "$row.folderName"},
             "progress": True, "submit": "打包下载",
         },
@@ -284,7 +321,7 @@ def _object_row_folder(prefix: str) -> dict:
 # ── 匿名列举 / 下载 ───────────────────────────────────────
 
 def _run_list_objects(base: str, data: dict, params: dict) -> dict:
-    prefix = str(params.get("prefix") or "").strip()
+    prefix = str(params.get("prefix") or "")
     query: dict[str, str] = {"list-type": "2", "delimiter": "/", "max-keys": str(_PAGE_SIZE)}
     if prefix:
         query["prefix"] = prefix
@@ -294,13 +331,18 @@ def _run_list_objects(base: str, data: dict, params: dict) -> dict:
         return {"ok": False, "error": _failure(resp)}
 
     root = xml_root(resp.text)
+    if root is None or _local(root) != "ListBucketResult":
+        # 200 但不是 S3 列举结果：门户页 / WAF / 网关页不能被当成「空桶」。
+        return {"ok": False, "error": (
+            "HTTP 200 但回包不是预期的 S3 ListObjectsV2 XML"
+            "（可能是门户页或代理拦截），无法确认列举结果")}
     rows: list[dict] = []
     for node in xml_findall(root, "CommonPrefixes"):
-        child = child_text(node, "Prefix")
+        child = child_raw_text(node, "Prefix")
         if child:
             rows.append(_object_row_folder(child))
     for content in xml_findall(root, "Contents"):
-        key = child_text(content, "Key")
+        key = child_raw_text(content, "Key")
         if not key or key.endswith("/"):
             continue
         rows.append(_object_row_file(key, child_text(content, "Size"),
@@ -313,7 +355,7 @@ def _run_list_objects(base: str, data: dict, params: dict) -> dict:
 
 
 def _run_download_object(base: str, data: dict, params: dict, progress=None, should_cancel=None) -> dict:
-    key = str(params.get("key") or "").strip()
+    key = str(params.get("key") or "")
     if not key:
         return {"ok": False, "error": "缺少对象 Key"}
     path = str(params.get("path") or "").strip()
@@ -323,7 +365,12 @@ def _run_download_object(base: str, data: dict, params: dict, progress=None, sho
     with _client(data) as client:
         with client.stream("GET", _object_url(base, key)) as resp:
             if resp.status_code != 200:
-                return {"ok": False, "error": _failure(resp)}
+                try:
+                    resp.read()       # 错误体很小，读出来好给出原因（流式响应未读时取 text 会抛 ResponseNotRead）
+                    error = _failure(resp)
+                except Exception:     # noqa: BLE001 - 错误体读不出来就退回状态码
+                    error = f"请求失败：HTTP {resp.status_code}"
+                return {"ok": False, "error": error}
             ok, message = download_with_progress(resp, path, key, progress, should_cancel)
     if not ok:
         return {"ok": False, "error": message}
@@ -343,8 +390,12 @@ def _list_all_objects(client, base: str, prefix: str, limit: int):
         if resp.status_code != 200:
             return objects, False, _failure(resp)
         root = xml_root(resp.text)
+        if root is None or _local(root) != "ListBucketResult":
+            return objects, False, (
+                "HTTP 200 但回包不是预期的 S3 ListObjectsV2 XML"
+                "（可能是门户页或代理拦截），无法确认对象列表")
         for content in xml_findall(root, "Contents"):
-            key = child_text(content, "Key")
+            key = child_raw_text(content, "Key")
             if not key or key.endswith("/"):
                 continue
             size_raw = child_text(content, "Size")
@@ -360,10 +411,31 @@ def _list_all_objects(client, base: str, prefix: str, limit: int):
 
 
 def _zip_entry_name(key: str, prefix: str) -> str | None:
-    rel = key[len(prefix):] if prefix and key.startswith(prefix) else key
-    rel = rel.lstrip("/")
+    """去掉前缀后的相对路径；不安全时返回 None。
+
+    含反斜杠 ``\\`` 的 key 直接拒绝：zip 规范用 ``/``，Windows 解压会把 ``\\`` 也当
+    分隔符，归一化后 ``a\\b.txt`` 会与 ``a/b.txt`` 在 zip 里同名。含 ``:`` 的段一律拒绝：
+    Windows 会把 ``C:`` / ``C:evil`` 当成盘符或 ADS（备用数据流），即便单独看像合法文件名，
+    写进 zip 后在 Windows 上解压也可能落到盘符外或附加流。
+    """
+    if "\\" in key:
+        return None
+    # 只按「路径段」去前缀：``dir`` 不应匹配 ``dirty/a.txt``，只匹配 ``dir/...``；
+    # 前缀不带尾 ``/`` 时先归一化。根前缀 ``/`` 只去掉一层前导斜杠（``/a`` → ``a``），
+    # 但不再 lstrip 吞掉连续空段：``dir//dup.txt`` 去掉 ``dir/`` 后剩余前导空段，
+    # 交给下面校验拒绝，避免与 ``dir/dup.txt`` 在 zip 里重名。
+    raw_prefix = str(prefix or "")
+    stem = raw_prefix.rstrip("/")
+    if stem and key.startswith(stem + "/"):
+        rel = key[len(stem) + 1:]
+    elif stem and key == stem:
+        rel = ""
+    elif not stem and raw_prefix:
+        rel = key[1:] if key.startswith("/") else key
+    else:
+        rel = key
     parts = rel.split("/")
-    if not rel or any(part in ("", ".", "..") for part in parts):
+    if not rel or any(part in ("", ".", "..") or ":" in part for part in parts):
         return None
     return rel
 
@@ -372,9 +444,11 @@ def _run_download_prefix(base: str, data: dict, params: dict, progress=None, sho
     path = str(params.get("path") or "").strip()
     if not path:
         return {"ok": False, "error": "未指定保存路径"}
-    prefix = str(params.get("prefix") or "").strip()
+    prefix = str(params.get("prefix") or "")
     if not prefix:
-        return {"ok": False, "error": "缺少前缀（文件夹），请在表单里填写，或从对象列表右键点击「打包下载」进入"}
+        return {"ok": False, "error": (
+            "缺少前缀（文件夹）：请填写要打包的文件夹前缀（如 dir/；不支持打包整个桶），"
+            "或从对象列表右键点击「打包下载」进入")}
 
     with _client(data) as client:
         objects, over_limit, list_error = _list_all_objects(client, base, prefix, MAX_ZIP_OBJECTS)
@@ -398,6 +472,7 @@ def _run_download_prefix(base: str, data: dict, params: dict, progress=None, sho
         failed: list[str] = []
         skipped: list[str] = []
         written = 0
+        written_bytes = 0
         count = len(objects)
         done = 0
         if progress is not None:
@@ -443,6 +518,7 @@ def _run_download_prefix(base: str, data: dict, params: dict, progress=None, sho
                                 continue
                             archive.write(local, arcname=entry)
                             written += 1
+                            written_bytes += os.path.getsize(local)
                         except Exception as exc:  # noqa: BLE001
                             failed.append(f"{key} ({type(exc).__name__})")
                         finally:
@@ -451,6 +527,9 @@ def _run_download_prefix(base: str, data: dict, params: dict, progress=None, sho
                             except OSError:
                                 pass
             if written == 0:
+                if skipped and not failed:
+                    remove_quietly(part_path)
+                    return {"ok": False, "error": "没有可安全写入的对象（键名包含不安全的路径段）"}
                 raise RuntimeError("没有对象写入 zip")
             os.replace(part_path, path)
         except Cancelled:
@@ -463,7 +542,10 @@ def _run_download_prefix(base: str, data: dict, params: dict, progress=None, sho
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
-    lines = [f"已打包 {written} 个对象（{human_size(total)}）到 {path}", f"字节数（未压缩）：{total}"]
+    lines = [
+        f"已打包 {written} 个对象（{human_size(written_bytes)}）到 {path}",
+        f"实际写入字节数（未压缩）：{written_bytes}",
+    ]
     if failed:
         lines.append(f"失败 {len(failed)} 个：" + "；".join(failed[:5]) + ("…" if len(failed) > 5 else ""))
     if skipped:
@@ -474,13 +556,78 @@ def _run_download_prefix(base: str, data: dict, params: dict, progress=None, sho
 
 # ── 匿名写探测 ────────────────────────────────────────────
 
+def _response_header(resp, name: str) -> str:
+    """大小写不敏感地取响应头（httpx.Headers 本身不区分大小写，普通 dict 需兜底）。"""
+    headers = getattr(resp, "headers", None) or {}
+    try:
+        value = headers.get(name)
+    except Exception:  # noqa: BLE001 - 无 headers 接口
+        return ""
+    if value is None:
+        try:
+            items = headers.items()
+        except Exception:  # noqa: BLE001
+            return ""
+        for key, val in items:
+            if str(key).lower() == name.lower():
+                value = val
+                break
+    return str(value or "").strip()
+
+
+# 成功 PUT 可能返回的 S3 结果根元素（PUT Object 通常无正文，部分兼容实现回 XML）
+_S3_WRITE_ROOTS = {
+    "PutObjectResult", "PostResponse", "CopyObjectResult",
+    "CompleteMultipartUploadResult", "InitiateMultipartUploadResult",
+}
+
+
+def _s3_write_confirmed(resp) -> bool:
+    """判断 2xx 的 PUT 是否具备 S3 写成功特征，而不是被 WAF / 门户页拦截。
+
+    成功判据（满足其一即可）：
+
+    1. 响应带 ``ETag``，且**不是**明显的 HTML / 门户页——真实 AWS S3 / MinIO
+       的 PUT Object 常回 200/204 + ``ETag`` + 空正文，且可能完全没有
+       ``Content-Type``，不能因为「没有 XML/octet-stream 形状」就否定；
+    2. 无 ``ETag``，但正文是可解析 XML 且根元素属于 S3 写结果
+       （部分兼容实现会回 ``PutObjectResult`` 等）。
+
+    **一律排除**：``Content-Type`` 含 ``html``、正文以 ``<!doctype html`` /
+    ``<html``（或 ``<body`` / ``<head``）开头、XML 根为 ``html`` 或 ``Error``。
+    无 ``ETag`` 且无 S3 写结果 XML 时按「无法确认」处理，不判可写。
+    """
+    content_type = _response_header(resp, "content-type").lower()
+    if "html" in content_type:
+        return False
+
+    body = (resp.text or "").lstrip().lower()
+    if (body.startswith("<!doctype html") or body.startswith("<html")
+            or body.startswith("<body") or body.startswith("<head")
+            or "<html" in body[:512]):
+        return False
+
+    root = xml_root(resp.text or "")
+    name = _local(root) if root is not None else ""
+    if name.lower() == "html" or name == "Error":
+        return False
+
+    # 真实 S3/MinIO：2xx + ETag（空正文、可能无 Content-Type）即可确认可写。
+    if _response_header(resp, "etag"):
+        return True
+
+    # 无 ETag 时只认明确的 S3 写结果 XML。
+    return name in _S3_WRITE_ROOTS
+
+
 def _run_write_probe(base: str, data: dict, params: dict) -> dict:
     """匿名 PUT 一个临时探针对象再 DELETE，判定该桶是否允许未签名写入。
 
-    顺序严格 **PUT →（2xx 才）DELETE**；DELETE 失败时**不算成功**，并把对象完整地址回给用户手动清理
-    ——绝不把「写成功删失败」当成成功，也不重试掩盖。
+    顺序严格 **PUT（2xx 且确认可写）→（确认可写才）DELETE**；2xx 但响应
+    不像 S3（HTML / 门户页、缺 ``ETag`` 且无 S3 写结果 XML）按「无法确认」
+    处理，不据此判可写，也不去 DELETE。DELETE 只用于清理，不单独作为可写证据。
     """
-    prefix = str(params.get("prefix") or "").strip().strip("/")
+    prefix = str(params.get("prefix") or "")
     key = f"{prefix + '/' if prefix else ''}{_PROBE_PREFIX}{uuid.uuid4().hex}"
     url = _object_url(base, key)
 
@@ -489,11 +636,17 @@ def _run_write_probe(base: str, data: dict, params: dict) -> dict:
             put = client.request("PUT", url, content=_PROBE_BODY)
         except Exception as exc:  # noqa: BLE001
             return {"ok": False, "error": f"写入请求失败：{type(exc).__name__}"}
-        if put.status_code not in (200, 201, 204):
+        if not (200 <= put.status_code < 300):
             return {"ok": False, "error": (
                 f"不支持匿名写入：PUT 被拒（HTTP {put.status_code}）"
                 f"{_error_suffix(put)}")}
-        # PUT 成功 → 立刻删除，避免留下残留
+        if not _s3_write_confirmed(put):
+            return {"ok": False, "error": (
+                f"无法确认匿名写入：PUT 返回 2xx（HTTP {put.status_code}），"
+                "但响应不具备 S3 特征（缺少 ETag，或内容类型/正文不是 S3 写结果），"
+                "可能是 WAF 或门户页拦截。"
+            )}
+        # 已由 S3 特征证明可写 → 立刻删除，避免留下残留
         try:
             delete = client.request("DELETE", url)
         except Exception as exc:  # noqa: BLE001

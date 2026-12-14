@@ -284,9 +284,24 @@ def interpret(status_code: int | None, body_text: str) -> dict:
     detail = error.get("Message") or ""
     code_n = error.get("CodeN")
 
+    # 5xx 一律 error：网关故障时响应体可能被中间设备替换，Code 不可信
+    if isinstance(status_code, int) and status_code >= 500:
+        tag = f"{code}" if code else "无业务码"
+        return {
+            "verdict": "error",
+            "message": f"上游服务异常（HTTP {status_code}，{tag}），无法判定凭证状态",
+        }
+
     if not code:
-        if status_code == 200 and data is not None:
-            return {"verdict": "valid", "message": "鉴权通过（200 且无 Error）"}
+        if isinstance(status_code, int) and 200 <= status_code < 300:
+            # 2xx 不等于成功：必须有 Result 业务对象（DescribeRegions 的地域列表就在这里），
+            # 200 HTML / {} 一律判「无法确认」。
+            if isinstance(data, dict) and isinstance(data.get("Result"), dict):
+                return {"verdict": "valid", "message": "鉴权通过（2xx 且 Result 可解析）"}
+            return {
+                "verdict": "error",
+                "message": f"HTTP {status_code} 但响应缺少 Result 业务对象，无法判定",
+            }
         if data is None:
             return {"verdict": "error", "message": f"响应非 JSON（HTTP {status_code}），无法判定"}
         return {"verdict": "error", "message": f"HTTP {status_code} 且无 Error 字段，无法判定"}

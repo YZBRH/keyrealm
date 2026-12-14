@@ -118,6 +118,12 @@ def _field(data: dict, key: str) -> str:
     return str(value).strip()
 
 
+def _raw_field(data: dict, key: str) -> str:
+    """对象 key / 前缀取原值：只把空串当缺失，不裁剪首尾空白。"""
+    value = (data or {}).get(key)
+    return "" if value is None else str(value)
+
+
 def _unconfirmed(status: int, snippet: str) -> VerifyResult:
     message = f"无法确认凭证状态 (HTTP {status})"
     if snippet:
@@ -315,9 +321,25 @@ def _cos_get(
     return client.get(url, **kwargs)
 
 
+def _quote_key(key: str) -> str:
+    """对象 key → 资源路径片段：按 ``/`` 分段、**单次** RFC3986 编码。
+
+    恰好为 ``.`` / ``..`` 的独立路径段把点编码成 ``%2E``，避免 httpx / URL 层把
+    ``a/../b`` 折叠成 ``/b``；COS 签名的 uri_pathname 与最终 URL 都用这一份编码结果，
+    两边逐字节一致。普通段内的点（``file.txt``、``a..b.txt``）保持原样。
+    """
+    parts = []
+    for segment in key.split("/"):
+        if segment in (".", ".."):
+            parts.append(segment.replace(".", "%2E"))
+        else:
+            parts.append(quote(segment, safe="-_.~"))
+    return "/".join(parts)
+
+
 def _cos_object_path(key: str) -> str:
     """对象在 COS 签名里的路径：``/`` + 百分号编码后的 key（保留 ``/`` 分隔）。"""
-    return quote("/" + key, safe="/-_.~")
+    return "/" + _quote_key(key)
 
 
 def _cos_region(location: str) -> str:
@@ -379,6 +401,17 @@ def _xml_text(elem, local_name: str) -> str:
     return ""
 
 
+def _xml_raw_text(elem, local_name: str) -> str:
+    """取某个后代元素的文本但**不裁剪**：对象 key / 前缀是字面量，首尾空格属于名称。"""
+    if elem is None:
+        return ""
+    target = local_name.lower()
+    for child in elem.iter():
+        if _local_name(child.tag).lower() == target:
+            return child.text or ""
+    return ""
+
+
 def _xml_error(text: str) -> tuple[str, str]:
     """COS 错误响应 <Error><Code/><Message/></Error> → (code, message)。"""
     root = _xml_root(text)
@@ -387,16 +420,50 @@ def _xml_error(text: str) -> tuple[str, str]:
     return _xml_text(root, "Code"), _xml_text(root, "Message")
 
 
+#: 合法「桶列表」XML 根节点。COS 是 ListAllMyBucketsResult；同时容忍
+#: ListBucketResult（兼容实现会回这个根名），但绝不接受 HTML / 空响应。
+_BUCKET_LIST_ROOTS = {"ListAllMyBucketsResult", "ListBucketResult"}
+
+
+def _xml_root_name(text: str) -> str:
+    """XML 根节点本地名；不是合法 XML 时返回空串。"""
+    root = _xml_root(text)
+    return _local_name(root.tag) if root is not None else ""
+
+
+def _tc3_shape_ok(action: str, response_body) -> bool:
+    """TC3 200 响应是否具备该 Action 的预期 JSON 形状。
+
+    合法空列表（``RegionSet: []`` / ``InstanceSet: []``）仍算成功，只要求容器存在。
+    """
+    if not isinstance(response_body, dict):
+        return False
+    if action == STS_ACTION:
+        return any(
+            str(response_body.get(key) or "").strip()
+            for key in ("AccountId", "Arn", "UserId", "PrincipalId")
+        )
+    if action == "DescribeRegions":
+        return isinstance(response_body.get("RegionSet"), list)
+    if action == "DescribeInstances":
+        return isinstance(response_body.get("InstanceSet"), list)
+    return False
+
+
 # ── 权限探测（只读；拿不准 → fail-open）─────────────────
 
-def _tc3_conclusion(resp) -> str:
+def _tc3_conclusion(resp, action: str = "") -> str:
     """把 TC3 响应归一成探测结论。"""
     body = safe_json(resp) or {}
     response_body = body.get("Response")
     response_body = response_body if isinstance(response_body, dict) else {}
     error = response_body.get("Error")
+    # 5xx 不参与凭据判定：网关故障时响应体可能被中间设备替换
+    if resp.status_code >= 500:
+        return _PROBE_UNKNOWN
     if resp.status_code == 200 and not isinstance(error, dict):
-        return _PROBE_OK
+        # 200 不等于成功：必须是该 Action 的预期形状（200 HTML / {} → unknown）
+        return _PROBE_OK if _tc3_shape_ok(action, response_body) else _PROBE_UNKNOWN
     if isinstance(error, dict):
         code = str(error.get("Code") or "")
         if code.startswith("AuthFailure") or "InvalidSecretId" in code:
@@ -419,7 +486,7 @@ def _tc3_probe(client, host, service, action, version, region, payload, ak, sk) 
         )
     except Exception:  # noqa: BLE001 - 探测失败不能让整个 capabilities 崩
         return _PROBE_UNKNOWN
-    return _tc3_conclusion(resp)
+    return _tc3_conclusion(resp, action)
 
 
 def _cos_probe_buckets(client, ak, sk) -> str:
@@ -428,8 +495,11 @@ def _cos_probe_buckets(client, ak, sk) -> str:
         resp = _cos_get(client, COS_GLOBAL_HOST, "/", {}, ak, sk, _PROBE_TIMEOUT)
     except Exception:  # noqa: BLE001
         return _PROBE_UNKNOWN
+    if resp.status_code >= 500:
+        return _PROBE_UNKNOWN
     if resp.status_code == 200:
-        return _PROBE_OK
+        # 200 不等于成功：必须是桶列表 XML 根节点，200 HTML / 空响应一律 unknown
+        return _PROBE_OK if _xml_root_name(resp.text) in _BUCKET_LIST_ROOTS else _PROBE_UNKNOWN
     code, _ = _xml_error(resp.text)
     if code in _COS_BAD_CRED_CODES:
         return _PROBE_BAD_CRED
@@ -577,6 +647,10 @@ def verify(data):
     if not isinstance(response_body, dict):
         response_body = {}
 
+    # 5xx 是网关/上游故障，响应体里的 Error 不能作为凭据结论（可能是 WAF/代理伪造）
+    if status >= 500:
+        return _unconfirmed(status, body_snippet(resp))
+
     # 腾讯云多数业务错误以 HTTP 200 + Response.Error 返回
     error = response_body.get("Error")
     if isinstance(error, dict):
@@ -588,18 +662,26 @@ def verify(data):
             return VerifyResult(status="invalid", message=f"凭证无效: {message}")
         return VerifyResult(status="error", message=f"无法确认凭证状态: {code or message}")
 
-    if status == 200:
+    if 200 <= status < 300:
+        # 2xx 不等于成功：必须有 GetCallerIdentity 的身份字段（AccountId / Arn / UserId /
+        # PrincipalId），200 HTML 或空 {} 一律判「无法确认」。
+        account_id = str(response_body.get("AccountId") or "").strip()
+        identity = any(
+            str(response_body.get(key) or "").strip()
+            for key in ("AccountId", "Arn", "UserId", "PrincipalId")
+        )
+        if not identity:
+            return _unconfirmed(status, body_snippet(resp))
         # 附加信息：账号 ID 说明「这是哪个账号」，再尽量补一项余额（前端按「余额 x CNY」展示）。
         # ARN / PrincipalId 属于「这个凭据是谁」，那是 whoami 动作的活（那里三项都在展示）。
-        account_id = response_body.get("AccountId")
         info: dict = {}
         if account_id:
             info["account_id"] = account_id
         info.update(_fetch_balance(secret_id, secret_key) or {})
         return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
 
-    if status in (401, 403):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+    # 4xx 只有在响应体给出明确业务码时才判 invalid（上面已处理）；裸 401/403 可能是
+    # WAF/代理的假红，不能据此断言凭据无效。
     return _unconfirmed(status, body_snippet(resp))
 
 
@@ -870,7 +952,11 @@ def actions(data: dict) -> list[dict]:
             ),
             "fields": [
                 _BUCKET_FIELD,
-                {"key": "prefix", "label": "前缀（文件夹）", "placeholder": "如 dir/sub/"},
+                {
+                    "key": "prefix", "label": "前缀（文件夹）", "required": True,
+                    "placeholder": "如 dir/",
+                    "hint": "填写要打包的文件夹前缀（如 dir/；不支持留空打包整个桶）。",
+                },
                 _REGION_FIELD,
             ],
             "save_to": {"key": "path", "default_name": "$row.folderName"},
@@ -946,6 +1032,12 @@ def _run_whoami(ak: str, sk: str) -> dict:
         response_body = response_body if isinstance(response_body, dict) else {}
         if resp.status_code != 200 or isinstance(response_body.get("Error"), dict):
             return {"ok": False, "error": _tc3_failure(resp, ak, sk)}
+        if not _tc3_shape_ok(STS_ACTION, response_body):
+            # 200 HTML / {} 没有身份字段：既不能展示身份，更不能据此虚构权限
+            return {
+                "ok": False,
+                "error": f"响应不是预期的身份 JSON（HTTP {resp.status_code}，缺少身份字段）",
+            }
 
         rows = [
             {"item": "账号 ID", "value": response_body.get("AccountId") or "—"},
@@ -987,7 +1079,8 @@ def _fetch_regions(client, ak: str, sk: str) -> tuple[list[dict], str]:
     if resp.status_code != 200 or isinstance(response_body.get("Error"), dict):
         return [], _tc3_failure(resp, ak, sk)
     items = response_body.get("RegionSet")
-    items = items if isinstance(items, list) else []
+    if not isinstance(items, list):
+        return [], f"响应不是预期的地域 JSON（HTTP {resp.status_code}，缺少 RegionSet）"
     return [item for item in items if isinstance(item, dict)], ""
 
 
@@ -1046,7 +1139,8 @@ def _instances_one(
         return [], 0, _tc3_failure(resp, ak, sk)
 
     instances = response_body.get("InstanceSet")
-    instances = instances if isinstance(instances, list) else []
+    if not isinstance(instances, list):
+        return [], 0, f"响应不是预期的实例 JSON（HTTP {resp.status_code}，缺少 InstanceSet）"
     rows = []
     for inst in instances:
         if not isinstance(inst, dict):
@@ -1156,6 +1250,12 @@ def _run_list_buckets(ak: str, sk: str) -> dict:
         resp = _cos_get(client, COS_GLOBAL_HOST, "/", {}, ak, sk)
     if resp.status_code != 200:
         return {"ok": False, "error": _cos_failure(resp, ak, sk)}
+    if _xml_root_name(resp.text) not in _BUCKET_LIST_ROOTS:
+        # 200 HTML / {} 不是桶列表：不能把「解析不到 Bucket」当成「账号没有桶」
+        return {
+            "ok": False,
+            "error": f"响应不是预期的桶列表 XML（HTTP {resp.status_code}）",
+        }
 
     rows = []
     for bucket in _xml_findall(resp.text, "Bucket"):
@@ -1188,7 +1288,7 @@ def _run_list_objects(ak: str, sk: str, params: dict) -> dict:
     bucket = target["bucket"]
     region = target["region"]
     host = target["host"]
-    prefix = _field(params, "prefix")
+    prefix = _raw_field(params, "prefix")
 
     query: dict[str, str] = {"list-type": "2", "delimiter": "/", "max-keys": str(_PAGE_SIZE)}
     if prefix:
@@ -1197,16 +1297,22 @@ def _run_list_objects(ak: str, sk: str, params: dict) -> dict:
         resp = _cos_get(client, host, "/", query, ak, sk)
     if resp.status_code != 200:
         return {"ok": False, "error": _cos_failure(resp, ak, sk)}
+    if _xml_root_name(resp.text) != "ListBucketResult":
+        # 200 HTML / 错误页不是对象列表，不能当成「空前缀」
+        return {
+            "ok": False,
+            "error": f"响应不是预期的对象列表 XML（HTTP {resp.status_code}）",
+        }
 
     root = _xml_root(resp.text)
     rows: list[dict] = []
     # CommonPrefixes 即「子目录」，排在文件前面
     for node in _xml_findall(root, "CommonPrefixes"):
-        child = _xml_text(node, "Prefix")
+        child = _xml_raw_text(node, "Prefix")
         if child:
             rows.append(_object_row_folder(bucket, region, child))
     for content in _xml_findall(root, "Contents"):
-        key = _xml_text(content, "Key")
+        key = _xml_raw_text(content, "Key")
         if not key or key.endswith("/"):     # 目录占位对象：已由 CommonPrefixes 表达
             continue
         rows.append(
@@ -1314,7 +1420,7 @@ def _run_download_object(
     target, error = _cos_target(params)
     if error:
         return {"ok": False, "error": error}
-    key = _field(params, "key")
+    key = _raw_field(params, "key")
     if not key:
         return {"ok": False, "error": "缺少对象 Key"}
     path = _field(params, "path")
@@ -1357,9 +1463,16 @@ def _list_all_objects(
         resp = _cos_get(client, host, "/", query, ak, sk)
         if resp.status_code != 200:
             return objects, False, _cos_failure(resp, ak, sk)
+        if _xml_root_name(resp.text) != "ListBucketResult":
+            # 200 HTML / 门户页 / 代理拦截页不是对象列表：必须明确报错，
+            # 不能折叠成「空前缀」，否则界面会误导成「没有可下载的对象」。
+            return objects, False, (
+                f"HTTP {resp.status_code} 但回包不是预期的对象列表 XML"
+                "（可能是门户页或代理拦截）"
+            )
         root = _xml_root(resp.text)
         for content in _xml_findall(root, "Contents"):
-            key = _xml_text(content, "Key")
+            key = _xml_raw_text(content, "Key")
             if not key or key.endswith("/"):
                 continue
             size_raw = _xml_text(content, "Size")
@@ -1376,11 +1489,30 @@ def _list_all_objects(
 
 
 def _zip_entry_name(key: str, prefix: str) -> str | None:
-    """zip 内的相对路径：去掉前缀、保留目录结构；路径不安全（.. / 绝对路径）时返回 None。"""
-    rel = key[len(prefix):] if prefix and key.startswith(prefix) else key
-    rel = rel.lstrip("/")
+    """zip 内的相对路径：去掉前缀、保留目录结构；路径不安全时返回 None。
+
+    zip 规范用 ``/`` 分隔，Windows 解压会把 ``\\`` 也当分隔符，归一化后 ``a\\b.txt``
+    会与 ``a/b.txt`` 重名，因此含 ``\\`` 的 key 一律拒绝；含 ``:`` 的段也一律拒绝：
+    Windows 会把 ``C:`` / ``C:evil`` 当成盘符或 ADS（备用数据流）。
+    """
+    # 只按「路径段」去前缀：``dir`` 不应匹配 ``dirty/a.txt``，只匹配 ``dir/...``；
+    # 前缀不带尾 ``/`` 时先归一化。根前缀 ``/`` 只去掉一层前导斜杠（``/a`` → ``a``），
+    # 但不再 lstrip 吞掉连续空段：``dir//dup.txt`` 去掉 ``dir/`` 后剩余前导空段，
+    # 交给下面校验拒绝，避免与 ``dir/dup.txt`` 在 zip 里重名。
+    if "\\" in key:
+        return None
+    raw_prefix = str(prefix or "")
+    stem = raw_prefix.rstrip("/")
+    if stem and key.startswith(stem + "/"):
+        rel = key[len(stem) + 1:]
+    elif stem and key == stem:
+        rel = ""
+    elif not stem and raw_prefix:
+        rel = key[1:] if key.startswith("/") else key
+    else:
+        rel = key
     parts = rel.split("/")
-    if not rel or any(part in ("", ".", "..") for part in parts):
+    if not rel or any(part in ("", ".", "..") or ":" in part for part in parts):
         return None
     return rel
 
@@ -1400,59 +1532,62 @@ def _run_download_prefix(
     path = _field(params, "path")
     if not path:
         return {"ok": False, "error": "未指定保存路径"}
-    prefix = _field(params, "prefix")
+    prefix = _raw_field(params, "prefix")
     if not prefix:
         return {"ok": False, "error": "缺少前缀（文件夹），请在表单里填写，或从对象列表右键点击「打包下载」进入"}
 
     host = target["host"]
 
+    # 整个操作共用一个 client：代理按线程隔离（thread-local ctx），worker 里各自
+    # make_client() 会丢掉本次凭据指定的代理 / TLS，匿名模式下还会直接报 RuntimeError。
     with make_client() as client:
         objects, over_limit, list_error = _list_all_objects(
             client, host, ak, sk, prefix, MAX_ZIP_OBJECTS
         )
-    if list_error:
-        return {"ok": False, "error": list_error}
-    if over_limit:
-        return {
-            "ok": False,
-            "error": (
-                f"「{prefix}」下的对象数超过打包上限（{MAX_ZIP_OBJECTS} 个），已枚举前 "
-                f"{MAX_ZIP_OBJECTS + 1} 个即停止。请换一个更小的前缀，或逐个下载。"
-            ),
-        }
-    if not objects:
-        return {"ok": False, "error": f"「{prefix}」下没有可下载的对象"}
+        if list_error:
+            return {"ok": False, "error": list_error}
+        if over_limit:
+            return {
+                "ok": False,
+                "error": (
+                    f"「{prefix}」下的对象数超过打包上限（{MAX_ZIP_OBJECTS} 个），已枚举前 "
+                    f"{MAX_ZIP_OBJECTS + 1} 个即停止。请换一个更小的前缀，或逐个下载。"
+                ),
+            }
+        if not objects:
+            return {"ok": False, "error": f"「{prefix}」下没有可下载的对象"}
 
-    total = sum(size for _, size in objects)
-    if total > MAX_ZIP_BYTES:
-        return {
-            "ok": False,
-            "error": (
-                f"「{prefix}」下共 {len(objects)} 个对象、{_human_size(total)}，"
-                f"超过单次打包上限 {_human_size(MAX_ZIP_BYTES)}。请换一个更小的前缀，或逐个下载。"
-            ),
-        }
+        total = sum(size for _, size in objects)
+        if total > MAX_ZIP_BYTES:
+            return {
+                "ok": False,
+                "error": (
+                    f"「{prefix}」下共 {len(objects)} 个对象、{_human_size(total)}，"
+                    f"超过单次打包上限 {_human_size(MAX_ZIP_BYTES)}。请换一个更小的前缀，或逐个下载。"
+                ),
+            }
 
-    tmpdir = tempfile.mkdtemp(prefix="vault_cos_zip_")
-    part_path = path + ".part"
-    failed: list[str] = []
-    skipped: list[str] = []
-    written = 0
-    count = len(objects)
-    done = 0
-    if progress is not None:
-        progress(0, count, f"开始打包 {count} 个对象")
+        tmpdir = tempfile.mkdtemp(prefix="vault_cos_zip_")
+        part_path = path + ".part"
+        failed: list[str] = []
+        skipped: list[str] = []
+        written = 0
+        written_bytes = 0
+        count = len(objects)
+        done = 0
+        if progress is not None:
+            progress(0, count, f"开始打包 {count} 个对象")
 
-    def _fetch(index: int, key: str) -> tuple[str, str, str]:
-        """把一个对象流式拉到本地临时文件，返回 (key, local_path, error)。"""
-        if should_cancel is not None and should_cancel():
-            raise _Cancelled              # 每个对象开始前查一次：取消后不再有新下载
-        local = os.path.join(tmpdir, f"{index}.bin")
-        try:
-            cos_path = _cos_object_path(key)
-            url = f"https://{host}{cos_path}"
-            headers = _cos_auth_headers(host, cos_path, None, ak, sk)
-            with make_client() as client:
+        def _fetch(index: int, key: str) -> tuple[str, str, str]:
+            """把一个对象流式拉到本地临时文件，返回 (key, local_path, error)。"""
+            if should_cancel is not None and should_cancel():
+                raise _Cancelled              # 每个对象开始前查一次：取消后不再有新下载
+            local = os.path.join(tmpdir, f"{index}.bin")
+            try:
+                cos_path = _cos_object_path(key)
+                url = f"https://{host}{cos_path}"
+                headers = _cos_auth_headers(host, cos_path, None, ak, sk)
+                # 复用父线程的 client：worker 里自建会丢掉本次凭据的代理 / TLS
                 with client.stream("GET", url, headers=headers) as resp:
                     if resp.status_code != 200:
                         return key, "", f"{key} (HTTP {resp.status_code})"
@@ -1462,56 +1597,64 @@ def _run_download_prefix(
                             if should_cancel is not None and should_cancel():
                                 raise _Cancelled
                             handle.write(chunk)
-        except _Cancelled:
-            raise          # 取消要往外传，不能被「单个对象失败」当成一个失败项吞掉
-        except Exception as exc:  # noqa: BLE001 - 单个对象失败不该毁掉整包
-            return key, "", f"{key} ({type(exc).__name__})"
-        return key, local, ""
+            except _Cancelled:
+                raise          # 取消要往外传，不能被「单个对象失败」当成一个失败项吞掉
+            except Exception as exc:  # noqa: BLE001 - 单个对象失败不该毁掉整包
+                return key, "", f"{key} ({type(exc).__name__})"
+            return key, local, ""
 
-    try:
-        with ThreadPoolExecutor(max_workers=_ZIP_WORKERS) as pool:
-            futures = [pool.submit(_fetch, i, key) for i, (key, _size) in enumerate(objects)]
-            with zipfile.ZipFile(part_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
-                for future in as_completed(futures):
-                    key, local, fetch_error = future.result()   # 取消会以 _Cancelled 抛出
-                    if should_cancel is not None and should_cancel():
-                        raise _Cancelled
-                    done += 1
-                    if progress is not None:
-                        # 上报「已处理对象数 / 对象总数」，text 带当前对象名
-                        # （失败与跳过的对象同样计入——它们也是「已经处理完」的）
-                        progress(done, count, f"{done}/{count} {key}")
-                    if fetch_error:
-                        failed.append(fetch_error)
-                        continue
-                    try:
-                        entry = _zip_entry_name(key, prefix)
-                        if entry is None:
-                            skipped.append(f"{key}（路径不安全）")
+        try:
+            with ThreadPoolExecutor(max_workers=_ZIP_WORKERS) as pool:
+                futures = [pool.submit(_fetch, i, key) for i, (key, _size) in enumerate(objects)]
+                with zipfile.ZipFile(part_path, "w", zipfile.ZIP_DEFLATED, allowZip64=True) as archive:
+                    for future in as_completed(futures):
+                        key, local, fetch_error = future.result()   # 取消会以 _Cancelled 抛出
+                        if should_cancel is not None and should_cancel():
+                            raise _Cancelled
+                        done += 1
+                        if progress is not None:
+                            # 上报「已处理对象数 / 对象总数」，text 带当前对象名
+                            # （失败与跳过的对象同样计入——它们也是「已经处理完」的）
+                            progress(done, count, f"{done}/{count} {key}")
+                        if fetch_error:
+                            failed.append(fetch_error)
                             continue
-                        archive.write(local, arcname=entry)
-                        written += 1
-                    except Exception as exc:  # noqa: BLE001
-                        failed.append(f"{key} ({type(exc).__name__})")
-                    finally:
                         try:
-                            os.remove(local)
-                        except OSError:
-                            pass
-        if written == 0:
-            raise RuntimeError("没有对象写入 zip")
-        os.replace(part_path, path)      # 同目录内的替换是原子的
-    except _Cancelled:                    # 取消：清干净半成品，目标路径始终没被写过
-        _remove_quietly(part_path)
-        return {"ok": False, "error": "打包已取消"}
-    except Exception as exc:  # noqa: BLE001 - 打包失败不留半成品
-        _remove_quietly(part_path)
-        detail = f"，失败 {len(failed)} 个" if failed else ""
-        return {"ok": False, "error": f"打包失败（{type(exc).__name__}{detail}）"}
-    finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+                            entry = _zip_entry_name(key, prefix)
+                            if entry is None:
+                                skipped.append(f"{key}（路径不安全）")
+                                continue
+                            archive.write(local, arcname=entry)
+                            written += 1
+                            # 只统计真正写入 zip 的字节数：跳过 / 失败的对象不能算进「已打包」
+                            written_bytes += os.path.getsize(local)
+                        except Exception as exc:  # noqa: BLE001
+                            failed.append(f"{key} ({type(exc).__name__})")
+                        finally:
+                            try:
+                                os.remove(local)
+                            except OSError:
+                                pass
+            if written == 0:
+                if skipped and not failed:
+                    _remove_quietly(part_path)
+                    return {"ok": False, "error": "没有可安全写入的对象（键名包含不安全的路径段）"}
+                raise RuntimeError("没有对象写入 zip")
+            os.replace(part_path, path)      # 同目录内的替换是原子的
+        except _Cancelled:                    # 取消：清干净半成品，目标路径始终没被写过
+            _remove_quietly(part_path)
+            return {"ok": False, "error": "打包已取消"}
+        except Exception as exc:  # noqa: BLE001 - 打包失败不留半成品
+            _remove_quietly(part_path)
+            detail = f"，失败 {len(failed)} 个" if failed else ""
+            return {"ok": False, "error": f"打包失败（{type(exc).__name__}{detail}）"}
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
-    lines = [f"已打包 {written} 个对象（{_human_size(total)}）到 {path}", f"字节数（未压缩）：{total}"]
+    lines = [
+        f"已打包 {written} 个对象（{_human_size(written_bytes)}）到 {path}",
+        f"实际写入字节数（未压缩）：{written_bytes}",
+    ]
     if failed:
         lines.append(f"失败 {len(failed)} 个：" + "；".join(failed[:5]) + ("…" if len(failed) > 5 else ""))
     if skipped:

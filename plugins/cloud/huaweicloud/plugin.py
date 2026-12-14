@@ -154,6 +154,12 @@ def _field(data: dict, key: str) -> str:
     return str(value).strip()
 
 
+def _raw_field(data: dict, key: str) -> str:
+    """对象 key / 前缀取原值：只把空串当缺失，不裁剪首尾空白。"""
+    value = (data or {}).get(key)
+    return "" if value is None else str(value)
+
+
 # ── AWS Signature Version 4（OBS 兼容）─────────────────────
 
 def _sign(key: bytes, message: str) -> bytes:
@@ -181,12 +187,28 @@ def _obs_canonical_query(query: dict | None) -> str:
     )
 
 
+def _quote_key(key: str) -> str:
+    """对象 key → 资源路径片段：按 ``/`` 分段、**单次** RFC3986 编码。
+
+    恰好为 ``.`` / ``..`` 的独立路径段把点编码成 ``%2E``，避免 httpx / URL 层把
+    ``a/../b`` 折叠成 ``/b``；OBS 的 CanonicalURI 与最终 URL 都用这一份编码结果，
+    两边逐字节一致。普通段内的点（``file.txt``、``a..b.txt``）保持原样。
+    """
+    parts = []
+    for segment in key.split("/"):
+        if segment in (".", ".."):
+            parts.append(segment.replace(".", "%2E"))
+        else:
+            parts.append(quote(segment, safe="-_.~"))
+    return "/".join(parts)
+
+
 def _obs_headers(
     method: str, host: str, path: str, query: dict | None, region: str, access_key: str, secret_key: str
 ) -> dict:
     """生成一次 OBS 请求的签名头（头名按字母序，与 SignedHeaders 一致）。
 
-    ``path`` 必须是**已百分号编码**的资源路径（对象 key 由调用方 ``quote(key, safe='/~')``）。
+    ``path`` 必须是**已百分号编码**的资源路径（对象 key 由调用方 ``_quote_key`` 编码）。
     与云 API 的 SDK 签名不同，OBS 的 CanonicalURI **不补尾斜杠**。
     """
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -364,12 +386,43 @@ def _xml_text(elem, local_name: str) -> str:
     return ""
 
 
+def _xml_raw_text(elem, local_name: str) -> str:
+    """取某个后代元素的文本但**不裁剪**：对象 key / 前缀是字面量，首尾空格属于名称。"""
+    if elem is None:
+        return ""
+    for child in elem.iter():
+        if _tag(child) == local_name:
+            return child.text or ""
+    return ""
+
+
 def _xml_error(text: str) -> tuple[str, str]:
     """OBS 错误响应 <Error><Code/><Message/></Error> → (code, message)。"""
     root = _xml_root(text)
     if root is None:
         return "", ""
     return _xml_text(root, "Code"), _xml_text(root, "Message")
+
+
+#: 合法「桶列表」XML 根节点。OBS 是 ListAllMyBucketsResult；同时容忍
+#: ListBucketResult（兼容实现会回这个根名），但绝不接受 HTML / 空响应。
+_BUCKET_LIST_ROOTS = {"ListAllMyBucketsResult", "ListBucketResult"}
+
+
+def _xml_root_name(text: str) -> str:
+    """XML 根节点本地名；不是合法 XML 时返回空串。"""
+    root = _xml_root(text)
+    return _tag(root) if root is not None else ""
+
+
+def _identity_shape_ok(payload) -> bool:
+    """STS caller-identity 是否带回身份字段（200 HTML / {} 不算）。"""
+    if not isinstance(payload, dict):
+        return False
+    return any(
+        str(payload.get(key) or "").strip()
+        for key in ("account_id", "principal_urn", "principal_id")
+    )
 
 
 def _parse_buckets(text: str) -> dict:
@@ -401,8 +454,12 @@ def _obs_probe_buckets(client, ak: str, sk: str, region: str) -> str:
                         timeout=_PROBE_TIMEOUT)
     except Exception:  # noqa: BLE001 - 探测失败不能让整个 capabilities 崩
         return _PROBE_UNKNOWN
+    if resp.status_code >= 500:
+        # 5xx 是网关/上游故障，不能据响应体里的 XML Code 判定凭据
+        return _PROBE_UNKNOWN
     if resp.status_code == 200:
-        return _PROBE_OK
+        # 200 不等于成功：必须是桶列表 XML 根节点，200 HTML / 空响应一律 unknown
+        return _PROBE_OK if _xml_root_name(resp.text) in _BUCKET_LIST_ROOTS else _PROBE_UNKNOWN
     code, _ = _xml_error(resp.text)
     if code in INVALID_CODES:
         return _PROBE_BAD_CRED
@@ -427,7 +484,12 @@ def _sts_probe(client, ak: str, sk: str, region: str) -> str:
     except Exception:  # noqa: BLE001
         return _PROBE_UNKNOWN
     if resp.status_code == 200:
-        return _PROBE_OK
+        # 200 不等于成功：必须带回身份字段（200 HTML / {} → unknown）
+        try:
+            payload = resp.json()
+        except Exception:  # noqa: BLE001
+            return _PROBE_UNKNOWN
+        return _PROBE_OK if _identity_shape_ok(payload) else _PROBE_UNKNOWN
     if resp.status_code == 401:
         return _PROBE_BAD_CRED     # SDK-HMAC 签名被拒 ⇒ 密钥本身不成立
     return _PROBE_UNKNOWN
@@ -450,7 +512,14 @@ def _ecs_probe_one(client, ak: str, sk: str, region: str, project_id: str) -> st
     except Exception:  # noqa: BLE001
         return _PROBE_UNKNOWN
     if resp.status_code == 200:
-        return _PROBE_OK
+        # 200 不等于成功：ECS 列表必须带回 servers 列表（200 HTML / {} → unknown）
+        try:
+            payload = resp.json()
+        except Exception:  # noqa: BLE001
+            return _PROBE_UNKNOWN
+        if isinstance(payload, dict) and isinstance(payload.get("servers"), list):
+            return _PROBE_OK
+        return _PROBE_UNKNOWN
     if resp.status_code == 401:
         return _PROBE_BAD_CRED     # 签名被拒 ⇒ 换区域也没用
     if resp.status_code == 403:
@@ -528,6 +597,8 @@ def _list_projects(client, ak: str, sk: str, timeout: float | None = None) -> tu
         payload = resp.json()
     except Exception:  # noqa: BLE001
         return {}, "项目列表响应不是 JSON"
+    if not isinstance(payload, dict) or not isinstance(payload.get("projects"), list):
+        return {}, f"项目列表响应不是预期 JSON（HTTP {resp.status_code}，缺少 projects）"
     mapping: dict[str, str] = {}
     for item in payload.get("projects") or []:
         if not isinstance(item, dict):
@@ -678,8 +749,23 @@ def _verify(access_key: str, secret_key: str, region: str) -> VerifyResult:
     with make_client() as client:
         resp = _obs_get(client, endpoint + "/", region, access_key, secret_key)
 
-    if resp.status_code == 200:
+    if resp.status_code >= 500:
+        # 5xx 是网关/上游故障：XML 里的 Code 不能改变结论
+        return VerifyResult(
+            status="error",
+            message=f"无法确认 AK/SK 状态 (HTTP {resp.status_code})：上游服务异常",
+        )
+
+    if 200 <= resp.status_code < 300:
         info = _parse_buckets(resp.text)
+        # 2xx 不等于成功：必须是 OBS ListAllMyBucketsResult（含 Owner/ID 或桶列表），
+        # 200 HTML / 空响应一律判「无法确认」。
+        if not info:
+            return VerifyResult(
+                status="error",
+                message=f"无法确认 AK/SK 状态 (HTTP {resp.status_code})："
+                        "响应不是 OBS ListAllMyBucketsResult",
+            )
         buckets = info.get("buckets") or []
         parts = [f"AK/SK 有效（{region}）"]
         if info.get("iam_user"):
@@ -940,7 +1026,9 @@ def actions(data: dict) -> list[dict]:
             ),
             "fields": [
                 _BUCKET_FIELD,
-                {"key": "prefix", "label": "前缀（文件夹）", "placeholder": "如 dir/sub/", "required": True},
+                {"key": "prefix", "label": "前缀（文件夹）", "required": True,
+                 "placeholder": "如 dir/",
+                 "hint": "填写要打包的文件夹前缀（如 dir/；不支持留空打包整个桶）。"},
                 _REGION_FIELD,
             ],
             "save_to": {"key": "path", "default_name": "$row.folderName"},
@@ -1015,6 +1103,12 @@ def _run_whoami(ak: str, sk: str, region: str, project_id: str) -> dict:
             payload = resp.json()
         except Exception:  # noqa: BLE001
             payload = {}
+        if not _identity_shape_ok(payload):
+            # 200 HTML / {} 没有身份字段：既不能展示身份，更不能据此虚构权限
+            return {
+                "ok": False,
+                "error": f"响应不是预期的身份 JSON（HTTP {resp.status_code}，缺少身份字段）",
+            }
         urn = str(payload.get("principal_urn") or "")
         rows = [
             {"item": "账号 ID", "value": payload.get("account_id") or "—"},
@@ -1054,7 +1148,11 @@ def _run_list_regions(ak: str, sk: str) -> dict:
     """
     projects: dict[str, str] = {}
     with make_client() as client:
-        projects, _error = _list_projects(client, ak, sk, _PROBE_TIMEOUT)
+        projects, error = _list_projects(client, ak, sk, _PROBE_TIMEOUT)
+    if error:
+        # 静态表只描述「华为云有哪些区域」，账号项目接口失败时无法标注可用性；
+        # 此时仍回 ok:true 会把「接口失败」伪装成「成功但没项目」。
+        return {"ok": False, "error": f"取项目列表失败：{error}"}
 
     rows = [
         {"RegionId": region, "LocalName": name, "ProjectId": projects.get(region, "")}
@@ -1108,6 +1206,8 @@ def _instances_one(
         payload = resp.json()
     except Exception:  # noqa: BLE001
         return [], 0, "响应不是 JSON"
+    if not isinstance(payload, dict) or not isinstance(payload.get("servers"), list):
+        return [], 0, f"响应不是预期的实例 JSON（HTTP {resp.status_code}，缺少 servers）"
 
     rows: list[dict] = []
     for server in payload.get("servers") or []:
@@ -1291,6 +1391,12 @@ def _run_list_buckets(ak: str, sk: str, region: str) -> dict:
         resp = _obs_get(client, f"https://obs.{region}.myhuaweicloud.com/", region, ak, sk)
         if resp.status_code != 200:
             return {"ok": False, "error": _obs_failure(resp, ak, sk)}
+        if _xml_root_name(resp.text) not in _BUCKET_LIST_ROOTS:
+            # 200 HTML / {} 不是桶列表：不能把「解析不到 Bucket」当成「账号没有桶」
+            return {
+                "ok": False,
+                "error": f"响应不是预期的桶列表 XML（HTTP {resp.status_code}）",
+            }
 
         rows = []
         names = []
@@ -1393,7 +1499,7 @@ def _run_list_objects(ak: str, sk: str, params: dict, default_region: str) -> di
     if error:
         return {"ok": False, "error": error}
     bucket, region = target["bucket"], target["region"]
-    prefix = _field(params, "prefix")
+    prefix = _raw_field(params, "prefix")
 
     query: dict[str, str] = {"list-type": "2", "delimiter": "/", "max-keys": str(_PAGE_SIZE)}
     if prefix:
@@ -1402,16 +1508,19 @@ def _run_list_objects(ak: str, sk: str, params: dict, default_region: str) -> di
         text, error = _bucket_read(client, bucket, region, ak, sk, params=query)
     if error:
         return {"ok": False, "error": error}
+    if _xml_root_name(text) != "ListBucketResult":
+        # 200 HTML / 错误页不是对象列表，不能当成「空前缀」
+        return {"ok": False, "error": "响应不是预期的对象列表 XML"}
 
     root = _xml_root(text)
     rows: list[dict] = []
     # CommonPrefixes 即「子目录」，排在文件前面
     for node in _xml_findall(root, "CommonPrefixes"):
-        child = _xml_text(node, "Prefix")
+        child = _xml_raw_text(node, "Prefix")
         if child:
             rows.append(_object_row_folder(bucket, region, child))
     for content in _xml_findall(root, "Contents"):
-        key = _xml_text(content, "Key")
+        key = _xml_raw_text(content, "Key")
         if not key or key.endswith("/"):     # 目录占位对象：已由 CommonPrefixes 表达
             continue
         rows.append(_object_row_file(
@@ -1509,7 +1618,7 @@ def _run_download_object(
     target, error = _obs_target(params, default_region)
     if error:
         return {"ok": False, "error": error}
-    key = _field(params, "key")
+    key = _raw_field(params, "key")
     if not key:
         return {"ok": False, "error": "缺少对象 Key"}
     path = _field(params, "path")
@@ -1517,7 +1626,7 @@ def _run_download_object(
         return {"ok": False, "error": "未指定保存路径"}
 
     bucket, region = target["bucket"], target["region"]
-    obj_path = "/" + quote(key, safe="/~")      # 对象 key 保留 / 作为路径分隔
+    obj_path = "/" + _quote_key(key)      # 对象 key 保留 / 作为路径分隔
     with make_client() as client:
         resp, error = _open_bucket_get(client, bucket, region, ak, sk, suffix=obj_path)
         if resp is None:
@@ -1553,9 +1662,15 @@ def _list_all_objects(
         text, error = _bucket_read(client, bucket, region, ak, sk, params=query)
         if error:
             return objects, False, error
+        if _xml_root_name(text) != "ListBucketResult":
+            # 200 HTML / 门户页 / 代理拦截页不是对象列表：必须明确报错，
+            # 不能折叠成「空前缀」，否则界面会误导成「没有可下载的对象」。
+            return objects, False, (
+                "HTTP 200 但回包不是预期的对象列表 XML（可能是门户页或代理拦截）"
+            )
         root = _xml_root(text)
         for content in _xml_findall(root, "Contents"):
-            key = _xml_text(content, "Key")
+            key = _xml_raw_text(content, "Key")
             if not key or key.endswith("/"):
                 continue
             size_raw = _xml_text(content, "Size")
@@ -1571,11 +1686,30 @@ def _list_all_objects(
 
 
 def _zip_entry_name(key: str, prefix: str) -> str | None:
-    """zip 内的相对路径：去掉前缀、保留目录结构；路径不安全（.. / 绝对路径）时返回 None。"""
-    rel = key[len(prefix):] if prefix and key.startswith(prefix) else key
-    rel = rel.lstrip("/")
+    """zip 内的相对路径：去掉前缀、保留目录结构；路径不安全时返回 None。
+
+    zip 规范用 ``/`` 分隔，Windows 解压会把 ``\\`` 也当分隔符，归一化后 ``a\\b.txt``
+    会与 ``a/b.txt`` 重名，因此含 ``\\`` 的 key 一律拒绝；含 ``:`` 的段也一律拒绝：
+    Windows 会把 ``C:`` / ``C:evil`` 当成盘符或 ADS（备用数据流）。
+    """
+    # 只按「路径段」去前缀：``dir`` 不应匹配 ``dirty/a.txt``，只匹配 ``dir/...``；
+    # 前缀不带尾 ``/`` 时先归一化。根前缀 ``/`` 只去掉一层前导斜杠（``/a`` → ``a``），
+    # 但不再 lstrip 吞掉连续空段：``dir//dup.txt`` 去掉 ``dir/`` 后剩余前导空段，
+    # 交给下面校验拒绝，避免与 ``dir/dup.txt`` 在 zip 里重名。
+    if "\\" in key:
+        return None
+    raw_prefix = str(prefix or "")
+    stem = raw_prefix.rstrip("/")
+    if stem and key.startswith(stem + "/"):
+        rel = key[len(stem) + 1:]
+    elif stem and key == stem:
+        rel = ""
+    elif not stem and raw_prefix:
+        rel = key[1:] if key.startswith("/") else key
+    else:
+        rel = key
     parts = rel.split("/")
-    if not rel or any(part in ("", ".", "..") for part in parts):
+    if not rel or any(part in ("", ".", "..") or ":" in part for part in parts):
         return None
     return rel
 
@@ -1594,7 +1728,7 @@ def _run_download_prefix(
     path = _field(params, "path")
     if not path:
         return {"ok": False, "error": "未指定保存路径"}
-    prefix = _field(params, "prefix")
+    prefix = _raw_field(params, "prefix")
     if not prefix:
         return {"ok": False, "error": "缺少前缀（文件夹），请在表单里填写，或从对象列表右键点击「打包下载」进入"}
 
@@ -1627,6 +1761,7 @@ def _run_download_prefix(
         failed: list[str] = []
         skipped: list[str] = []
         written = 0
+        written_bytes = 0
         count = len(objects)
         done = 0
         if progress is not None:
@@ -1638,7 +1773,7 @@ def _run_download_prefix(
                 raise _Cancelled              # 每个对象开始前查一次：取消后不再有新下载
             local = os.path.join(tmpdir, f"{index}.bin")
             try:
-                obj_path = "/" + quote(key, safe="/~")
+                obj_path = "/" + _quote_key(key)
                 # 复用父线程的 client：worker 里自建会丢掉本次凭据的代理
                 resp, error = _open_bucket_get(client, bucket, region, ak, sk, suffix=obj_path)
                 if resp is None:
@@ -1679,11 +1814,15 @@ def _run_download_prefix(
                                 continue
                             archive.write(local, arcname=entry)
                             written += 1
+                            written_bytes += os.path.getsize(local)
                         except Exception as exc:  # noqa: BLE001
                             failed.append(f"{key} ({type(exc).__name__})")
                         finally:
                             _remove_quietly(local)
             if written == 0:
+                if skipped and not failed:
+                    _remove_quietly(part_path)
+                    return {"ok": False, "error": "没有可安全写入的对象（键名包含不安全的路径段）"}
                 raise RuntimeError("没有对象写入 zip")
             os.replace(part_path, path)      # 同目录内的替换是原子的
         except _Cancelled:                    # 取消：清干净半成品，目标路径始终没被写过
@@ -1696,7 +1835,10 @@ def _run_download_prefix(
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
-    lines = [f"已打包 {written} 个对象（{_human_size(total)}）到 {path}", f"字节数（未压缩）：{total}"]
+    lines = [
+        f"已打包 {written} 个对象（{_human_size(written_bytes)}）到 {path}",
+        f"实际写入字节数（未压缩）：{written_bytes}",
+    ]
     if failed:
         lines.append(f"失败 {len(failed)} 个：" + "；".join(failed[:5]) + ("…" if len(failed) > 5 else ""))
     if skipped:

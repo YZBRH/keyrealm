@@ -1,6 +1,6 @@
 {
   "name": "AWS",
-  "version": "1.0.0",
+  "version": "1.0.7",
   "credential_type": "cloud_aws",
   "author": "Keyrealm",
   "description": "验证 AWS Access Key 有效性（STS GetCallerIdentity）",

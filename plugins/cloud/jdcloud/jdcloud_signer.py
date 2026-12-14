@@ -557,13 +557,12 @@ def interpret(status_code: int, body_text: str) -> Dict[str, str]:
     """判定探针结果。
 
     规则（按优先级）:
-      1) body 解析出 error 对象 → 走错误分类（无论 HTTP 状态；官方 SDK 也是靠 body 判错，
-         README 示例 `if resp.error is not None: print(resp.error.code, ...)`）。
-      2) 命中凭据类 token → invalid
-      3) 命中权限类 token → restricted
-      4) HTTP 200 → valid
-      5) HTTP 403 且无可识别 token → restricted（Forbidden 的状态级兜底）
-      6) 其它 → error
+      1) 5xx 一律 error（网关故障，响应体可能被替换，错误码不可信）。
+      2) 只有**可解析的 JD Cloud JSON 错误体**才做错误分类：
+         命中凭据类 token → invalid；命中权限类 token → restricted。
+      3) HTTP 200 且含 result 业务对象 → valid。
+      4) 其余（空体 / HTML 的 401/403，常见于 WAF / 反向代理；或其他未识别响应）
+         → error —— 没有可解析错误码就无法确认凭据状态，不能按 restricted/invalid 猜。
 
     返回 {"verdict": "valid"|"invalid"|"restricted"|"error", "message": str}
     """
@@ -573,6 +572,8 @@ def interpret(status_code: int, body_text: str) -> Dict[str, str]:
         [err.get("code", ""), err.get("message", ""), err.get("status", "")]
     ).lower()
     raw = body_text.lower()
+    # _extract_error 只在顶层是 JSON 对象时写入键；空 dict 也表示「可解析」
+    parsed = bool(err)
 
     def _hit(tokens) -> Optional[str]:
         for t in tokens:
@@ -582,45 +583,59 @@ def interpret(status_code: int, body_text: str) -> Dict[str, str]:
 
     has_error_obj = bool(err.get("code") or err.get("message"))
 
-    # 1) 错误对象优先分类
+    # 0) 5xx 一律 error：网关故障时响应体可能被中间设备替换，Code 不可信
+    if status_code >= 500:
+        code = err.get("code", "")
+        msg = err.get("message", "") or body_text.strip()[:300]
+        return {
+            "verdict": "error",
+            "message": "上游服务异常（HTTP %s），无法判定凭证状态: code=%s message=%s"
+            % (status_code, code, msg),
+        }
+
+    # 1) 4xx / 带 error 对象的响应：仅对可解析 JSON 做 token 分类。
+    #    空体或 HTML 没有 JD Cloud 错误码，可能来自 WAF / 代理，不能据此推断权限。
     if has_error_obj or status_code >= 400:
         code = err.get("code", "")
         msg = err.get("message", "") or body_text.strip()[:300]
 
-        tok = _hit(_INVALID_TOKENS)
-        if tok:
-            return {
-                "verdict": "invalid",
-                "message": "凭据无效（命中 %r）: code=%s message=%s" % (tok, code, msg),
-            }
+        if parsed:
+            tok = _hit(_INVALID_TOKENS)
+            if tok:
+                return {
+                    "verdict": "invalid",
+                    "message": "凭据无效（命中 %r）: code=%s message=%s" % (tok, code, msg),
+                }
 
-        tok = _hit(_RESTRICTED_TOKENS)
-        if tok:
-            return {
-                "verdict": "restricted",
-                "message": "凭据有效但权限不足（命中 %r）: code=%s message=%s" % (tok, code, msg),
-            }
+            tok = _hit(_RESTRICTED_TOKENS)
+            if tok:
+                return {
+                    "verdict": "restricted",
+                    "message": "凭据有效但权限不足（命中 %r）: code=%s message=%s" % (tok, code, msg),
+                }
 
-        # 状态级兜底
-        if status_code == 403:
-            return {
-                "verdict": "restricted",
-                "message": "HTTP 403 Forbidden（未识别错误码，按权限不足处理）: code=%s message=%s"
-                % (code, msg),
-            }
-        if status_code == 401 and not has_error_obj:
-            return {
-                "verdict": "error",
-                "message": "HTTP 401 但响应体无 JD Cloud 错误结构: %s" % body_text.strip()[:300],
-            }
+        reason = (
+            "未识别的错误码" if parsed else "响应体无可解析的 JD Cloud 错误结构（可能被 WAF/代理拦截）"
+        )
         return {
             "verdict": "error",
-            "message": "未识别的错误: http=%s code=%s message=%s" % (status_code, code, msg),
+            "message": "HTTP %s 无法确认凭证状态（%s）: code=%s message=%s"
+            % (status_code, reason, code, msg),
         }
 
-    # 4) 无 error 对象且状态非 4xx/5xx
-    if status_code == 200:
-        return {"verdict": "valid", "message": "HTTP 200，凭据有效"}
+    # 4) 无 error 对象且状态为 2xx：必须有 result 业务对象才判 valid
+    if 200 <= status_code < 300:
+        try:
+            doc = json.loads(body_text)
+        except (ValueError, TypeError):
+            doc = None
+        if isinstance(doc, dict) and isinstance(doc.get("result"), dict):
+            return {"verdict": "valid", "message": "HTTP 200，凭据有效"}
+        return {
+            "verdict": "error",
+            "message": "HTTP %s 但响应体缺少 result 业务对象，无法确认凭证状态: %s"
+            % (status_code, body_text.strip()[:300]),
+        }
     return {
         "verdict": "error",
         "message": "非预期状态码 %s: %s" % (status_code, body_text.strip()[:300]),
@@ -755,6 +770,9 @@ def _selftest() -> int:
     body_ok = json.dumps({"requestId": "req-1", "result": {"accessKeys": []}})
     cases = [
         ("200 result", 200, body_ok, "valid"),
+        # 200 但无业务回包形状 → 不能判有效
+        ("200 空体", 200, "", "error"),
+        ("200 无 result", 200, json.dumps({"requestId": "req-1"}), "error"),
         # 凭据无效（签名不匹配 / ACCESS_ERROR / InvalidAccessKey）
         ("401 SignatureDoesNotMatch", 401,
          json.dumps({"requestId": "req-2", "error": {"status": "401",
@@ -772,15 +790,25 @@ def _selftest() -> int:
          json.dumps({"error": {"message": "secret key is null [gw]",
                                "status": "HTTP_FORBIDDEN", "code": 403},
                      "requestId": "req-4b"}), "invalid"),
-        # 凭据有效但无权限
+        # 凭据有效但无权限（仅可解析 JSON 的明确权限错误码）
         ("403 AccessDenied", 403,
          json.dumps({"requestId": "req-5", "error": {"status": "403",
                     "code": "AccessDenied", "message": "无权限"}}), "restricted"),
-        ("403 bare", 403, "", "restricted"),
+        # 裸 403 / HTML 403 / JSON 里没有明确权限错误码：无法确认，按 error
+        ("403 bare", 403, "", "error"),
+        ("403 HTML", 403, "<html><title>403 Forbidden</title></html>", "error"),
+        ("403 JSON 未识别码", 403,
+         json.dumps({"requestId": "req-5b", "error": {"status": "403",
+                    "code": "Throttling", "message": "too many requests"}}), "error"),
+        ("401 HTML", 401, "<html>waf</html>", "error"),
         # 其它
         ("500 非识别", 500, json.dumps({"requestId": "req-6",
                                         "error": {"status": "500", "code": "InternalError",
                                                   "message": "boom"}}), "error"),
+        # 5xx 即使带鉴权错误码也不改变结论
+        ("500 带 AccessDenied", 500, json.dumps({"requestId": "req-7",
+                    "error": {"status": "500", "code": "AccessDenied",
+                              "message": "edge"}}), "error"),
         ("502 HTML", 502, "<html>bad gateway</html>", "error"),
     ]
     for label, st, bt, want in cases:

@@ -56,7 +56,6 @@ from typing import Any, Optional
 
 from backend.plugin_sdk import (
     VerifyResult,
-    first_list,
     guarded,
     log_debug,
     make_client,
@@ -375,8 +374,14 @@ def verify(data) -> VerifyResult:
                 return VerifyResult(status=verdict, message=message)
             return VerifyResult(status="error", message=message)
 
-        # 200：同一份响应体就是子用户列表，顺手拿来丰富展示，不额外发请求
-        users = first_list(safe_json(resp) or {}, "users")
+        # 200 不等于成功：IAM ListUsers 必须带回 {"users": [...]}；200 HTML / 空 {} 判无法确认
+        payload = safe_json(resp)
+        users = payload.get("users") if isinstance(payload, dict) else None
+        if not isinstance(users, list):
+            return VerifyResult(
+                status="error",
+                message="无法确认 AK/SK 状态 (HTTP 200)：响应不是 IAM 用户列表",
+            )
         names = [str(u.get("name")) for u in users
                  if isinstance(u, dict) and u.get("name")][:3]
         parts = ["AK/SK 有效（IAM 已通过签名校验）", f"可读 {len(users)} 个 IAM 子用户"]
@@ -529,7 +534,18 @@ def _run_list_iam(ak: str, sk: str, action_id: str, params: dict) -> dict:
     if resp.status_code != 200:
         return {"ok": False, "error": _failure(resp, ak, sk, "查询")}
 
-    items = first_list(safe_json(resp) or {}, list_key)
+    payload = safe_json(resp)
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "error": f"响应不是预期的 JSON（HTTP {resp.status_code}）",
+        }
+    items = payload.get(list_key)
+    if not isinstance(items, list):
+        return {
+            "ok": False,
+            "error": f"响应缺少 {list_key} 列表（HTTP {resp.status_code}）",
+        }
     if action_id == "list_users":
         rows = [_user_row(u) for u in items if isinstance(u, dict)]
     else:
@@ -555,10 +571,19 @@ def _run_list_buckets(ak: str, sk: str, region: str) -> dict:
     if resp.status_code != 200:
         return {"ok": False, "error": _failure(resp, ak, sk, "查询")}
 
-    payload = safe_json(resp) or {}
+    payload = safe_json(resp)
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "error": f"响应不是预期的 JSON（HTTP {resp.status_code}）",
+        }
     buckets = payload.get("buckets")
     if not isinstance(buckets, list):
-        buckets = first_list(payload, "buckets")
+        # 200 HTML / {} 不是桶列表：不能把「解析不到 buckets」当成「账号没有桶」
+        return {
+            "ok": False,
+            "error": f"响应缺少 buckets 列表（HTTP {resp.status_code}）",
+        }
 
     rows = []
     for bucket in buckets:
@@ -607,7 +632,17 @@ def _run_list_objects(ak: str, sk: str, params: dict, default_region: str) -> di
     if resp.status_code != 200:
         return {"ok": False, "error": _failure(resp, ak, sk, "查询")}
 
-    payload = safe_json(resp) or {}
+    payload = safe_json(resp)
+    if not isinstance(payload, dict) or not (
+        isinstance(payload.get("contents"), list)
+        or isinstance(payload.get("commonPrefixes"), list)
+        or "isTruncated" in payload
+    ):
+        # 200 HTML / {} 不是对象列表：不能把「解析不到内容和前缀」当成「空目录」
+        return {
+            "ok": False,
+            "error": f"响应不是预期的对象列表 JSON（HTTP {resp.status_code}）",
+        }
     rows: list[dict] = []
 
     # 文件夹行（commonPrefixes）：带 folderPath 供行内「进入」下钻

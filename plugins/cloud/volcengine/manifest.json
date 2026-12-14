@@ -1,6 +1,6 @@
 {
   "name": "火山引擎",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "credential_type": "cloud_volcengine",
   "author": "Keyrealm",
   "description": "验证火山引擎 AK/SK 有效性（ECS DescribeRegions，只读；可选 STS Session Token），并提供身份、地域、可用区、云服务器与镜像的只读查询操作",

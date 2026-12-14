@@ -233,6 +233,14 @@ def interpret(status_code: int, body_text) -> dict:
             body_text = str(body_text)
 
     text = (body_text or "").strip()
+
+    # 5xx 一律 error：网关故障时响应体可能被中间设备替换，RetCode 不可信
+    if isinstance(status_code, int) and status_code >= 500:
+        return {
+            "verdict": "error",
+            "message": f"上游服务异常（HTTP {status_code}），无法判定凭证状态",
+        }
+
     if not text:
         return {
             "verdict": "error",
@@ -253,12 +261,29 @@ def interpret(status_code: int, body_text) -> dict:
             "message": f"HTTP {status_code} 响应缺少 RetCode 字段: {text[:200]}",
         }
 
-    try:
-        ret = int(data["RetCode"])
-    except (TypeError, ValueError):
+    raw_ret = data["RetCode"]
+    # 布尔/浮点不能当整数业务码：Python 里 True/False 会 int() 成 1/0，
+    # 0.0 也会被当成成功码 0 —— 这会把 {"RetCode": false} 误判成有效凭据。
+    if isinstance(raw_ret, bool) or isinstance(raw_ret, float):
         return {
             "verdict": "error",
-            "message": f"RetCode 非整数: {data.get('RetCode')!r}",
+            "message": f"RetCode 类型非法（{type(raw_ret).__name__}）: {raw_ret!r}",
+        }
+    if isinstance(raw_ret, int):
+        ret = raw_ret
+    elif isinstance(raw_ret, str):
+        value = raw_ret.strip()
+        digits = value[1:] if value[:1] in ("+", "-") else value
+        if not digits.isdigit():
+            return {
+                "verdict": "error",
+                "message": f"RetCode 非整数: {raw_ret!r}",
+            }
+        ret = int(value)
+    else:
+        return {
+            "verdict": "error",
+            "message": f"RetCode 类型非法（{type(raw_ret).__name__}）: {raw_ret!r}",
         }
 
     msg = str(data.get("Message", "") or "").strip()
