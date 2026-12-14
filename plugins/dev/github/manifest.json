@@ -1,6 +1,6 @@
 {
   "name": "GitHub",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "credential_type": "dev_github",
   "author": "Keyrealm",
   "description": "验证 GitHub 令牌有效性",

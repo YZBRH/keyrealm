@@ -1,9 +1,9 @@
 {
   "name": "Weights & Biases",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "credential_type": "dev_wandb",
   "author": "Keyrealm",
-  "description": "验证 Weights & Biases API Key 有效性",
+  "description": "验证 Weights & Biases API Key 有效性，可查看账号与项目列表",
   "icon": "logo.svg",
   "fields": [
     {

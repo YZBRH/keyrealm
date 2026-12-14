@@ -1,6 +1,6 @@
 {
   "name": "高德地图",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "credential_type": "map_amap",
   "author": "Keyrealm",
   "description": "验证 高德地图 Key：Web 服务 Key 实调校验；JS API / iOS / Android / 小程序等平台按「Key 是否存在」判定",

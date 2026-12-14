@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import re
 import ssl
 import uuid
 from base64 import b64encode
@@ -51,6 +52,7 @@ KIND_LABELS = {
 
 DEFAULT_BASE_URL = "https://dgzt.guosen.com.cn/skills"
 QUOTE_PATH = "/gsnews/market/agentbot/queryHQInfo/1.0"
+RANK_PATH = "/gsnews/market/agentbot/queryMultiHQ/1.0"
 # 只读、固定的样例标的：用于确认 Key 可用，不涉及账户或交易数据。
 SAMPLE_CODE = "600519"
 SAMPLE_SET_CODE = "1"
@@ -134,17 +136,73 @@ def _legacy_client() -> httpx.Client:
     return httpx.Client(transport=transport, timeout=timeout(), follow_redirects=True)
 
 
-def _quote_params(data: dict) -> dict:
-    return {
-        "code": SAMPLE_CODE,
-        "setCode": SAMPLE_SET_CODE,
-        "target": "0",
+def _skill_params(data: dict, extra: dict) -> dict:
+    """网关公共参数 + 接口私有参数（apiKey 只出现在请求中，不进日志/提示）。"""
+    params = {
         "softName": str(data.get("soft_name") or "tx_skills").strip(),
         "apiKey": str(data.get("api_key") or "").strip(),
         "sysVer": "1.0",
         "skillName": "gs_stock_financial_query",
         "reqId": str(uuid.uuid4()),
     }
+    params.update(extra)
+    return params
+
+
+def _skill_get(data: dict, path: str, extra: dict):
+    """GET 一个 Skill 网关接口；调用方负责解析响应与判定错误码。"""
+    with _legacy_client() as client:
+        return client.get(_base_url(data) + path, params=_skill_params(data, extra))
+
+
+def _quote_params(data: dict) -> dict:
+    return _skill_params(data, {
+        "code": SAMPLE_CODE,
+        "setCode": SAMPLE_SET_CODE,
+        "target": "0",
+    })
+
+
+# 响应体里能明确指向「凭据本身无效」的字样；只有命中这些才把 401/403 判成 invalid。
+_CREDENTIAL_REJECT_RE = re.compile(
+    r"(invalid|unauthori[sz]ed|bad\s*api\s*key|api\s*key\s*(error|invalid)|"
+    r"无效|未授权|密钥.*(错误|无效|拒绝))",
+    re.IGNORECASE,
+)
+
+
+def _credential_rejected_evidence(code: str, message: str) -> bool:
+    """判断 401/403 响应体是否给出「凭据无效」的明确证据。
+
+    401/403 也可能只是权限不足或网关策略拦截（Key 未必无效），此时不能判 invalid。
+    """
+    if code in (CODE_BAD_KEY, "401", "403"):
+        return True
+    return bool(_CREDENTIAL_REJECT_RE.search(message or ""))
+
+
+def _http_status_error(resp, detail: str, subject: str) -> VerifyResult:
+    """非 2xx 的统一结论：任何非 2xx 都不判 valid。"""
+    status = resp.status_code
+    if status == 404:
+        return VerifyResult(
+            status="error",
+            message="网关接口不存在（HTTP 404）：请确认 Skill 网关地址是否正确",
+        )
+    if status == 429:
+        return VerifyResult(
+            status="error",
+            message="网关限流（HTTP 429）：请求过于频繁，请稍后重试",
+        )
+    if status >= 500:
+        return VerifyResult(
+            status="error",
+            message=f"网关服务端错误（HTTP {status}）：{detail}",
+        )
+    return VerifyResult(
+        status="error",
+        message=f"无法确认 {subject} 状态（HTTP {status}）：{detail}",
+    )
 
 
 def _verify_skill(data: dict, api_key: str) -> VerifyResult:
@@ -157,11 +215,35 @@ def _verify_skill(data: dict, api_key: str) -> VerifyResult:
     result = _result_of(payload)
     code = str(result.get("code", "")).strip()
     message = str(result.get("msg") or "").strip()
+    detail = message or body_snippet(resp)
 
-    if code == CODE_OK and isinstance(payload.get("object") or payload.get("data"), (dict, list)):
+    # HTTP 状态码优先：非 2xx 的响应体即使带 result.code==0 也不能说明 Key 有效。
+    if not (200 <= resp.status_code < 300):
+        if resp.status_code in (401, 403):
+            if _credential_rejected_evidence(code, message):
+                return VerifyResult(
+                    status="invalid",
+                    message=f"GS_API_KEY 无效或不被接受（HTTP {resp.status_code}）",
+                )
+            return VerifyResult(
+                status="error",
+                message=f"无法确认 GS_API_KEY 状态（HTTP {resp.status_code}）："
+                        f"可能是权限不足或网关策略拦截，{detail}",
+            )
+        return _http_status_error(resp, detail, "GS_API_KEY")
+
+    if code == CODE_OK:
+        body = payload.get("object")
+        if not isinstance(body, (dict, list)) or not body:
+            body = payload.get("data")
+        if isinstance(body, (dict, list)) and body:
+            return VerifyResult(
+                status="valid",
+                message=f"GS_API_KEY 有效（softName={soft_name}）",
+            )
         return VerifyResult(
-            status="valid",
-            message=f"GS_API_KEY 有效（softName={soft_name}）",
+            status="error",
+            message="网关返回成功状态但缺少 object/data 数据，未判定有效",
         )
     if code == CODE_BAD_KEY:
         return VerifyResult(status="invalid", message="GS_API_KEY 无效或格式不被接受")
@@ -172,9 +254,6 @@ def _verify_skill(data: dict, api_key: str) -> VerifyResult:
         )
     if code == CODE_NO_ROUTE:
         return VerifyResult(status="error", message=f"网关路由不可用：{message or code}")
-    if resp.status_code in (401, 403):
-        return VerifyResult(status="invalid", message=f"GS_API_KEY 被拒绝（HTTP {resp.status_code}）")
-    detail = message or body_snippet(resp)
     return VerifyResult(
         status="error",
         message=f"无法确认 GS_API_KEY 状态（HTTP {resp.status_code}"
@@ -314,3 +393,229 @@ def verify(data) -> VerifyResult:
     if not str(data.get("secret_key") or "").strip():
         return VerifyResult(status="invalid", message="Secret Key（SK）为空")
     return _verify_openapi(data, access_key)
+
+
+# ── 可选操作：Skill 网关只读行情查询 ─────────────────────
+
+# 行情代码只允许字母、数字与点，既覆盖 A 股 / 港股 / 美股代码，也避免把任意串带进上游
+_CODE_RE = re.compile(r"^[0-9A-Za-z.]{1,16}$")
+
+_SET_CODE_OPTIONS = [
+    {"value": "0", "label": "深圳"},
+    {"value": "1", "label": "上海"},
+    {"value": "2", "label": "北交所"},
+    {"value": "-1", "label": "港股"},
+    {"value": "74", "label": "美股"},
+]
+
+_SET_DOMAIN_OPTIONS = [
+    {"value": "6", "label": "沪深 A 股"},
+    {"value": "0", "label": "上证 A 股"},
+    {"value": "2", "label": "深证 A 股"},
+    {"value": "14", "label": "创业板"},
+    {"value": "14515", "label": "北交所"},
+    {"value": "11005", "label": "沪深 ETF"},
+]
+
+
+def _skill_action_error(payload: Any, resp) -> str:
+    """把网关错误压成一句人话（HTTP 状态码优先，其次才是业务码）。"""
+    result = _result_of(payload)
+    code = str(result.get("code", "")).strip()
+    message = str(result.get("msg") or "").strip()
+
+    # 非 2xx 一律失败：状态码优先，避免代理/网关拒绝时正文仍带 code 0。
+    if not (200 <= resp.status_code < 300):
+        if resp.status_code in (401, 403):
+            return f"GS_API_KEY 被拒绝（HTTP {resp.status_code}）"
+        if resp.status_code == 404:
+            return "网关接口不存在（HTTP 404）：请确认 Skill 网关地址是否正确"
+        if resp.status_code == 429:
+            return "网关限流（HTTP 429）：请求过于频繁，请稍后重试"
+        if resp.status_code >= 500:
+            return f"网关服务端错误（HTTP {resp.status_code}）：{body_snippet(resp)}"
+        return f"查询失败（HTTP {resp.status_code}）：{body_snippet(resp)}"
+
+    if code == CODE_BAD_KEY:
+        return "GS_API_KEY 无效或格式不被接受"
+    if code == CODE_BAD_PARAM:
+        return f"接入渠道 softName 未注册或参数不匹配：{message or code}"
+    if code == CODE_NO_ROUTE:
+        return f"网关路由不可用：{message or code}"
+    detail = message or body_snippet(resp)
+    return (
+        f"查询失败（HTTP {resp.status_code}"
+        + (f"，code {code}" if code else "")
+        + f"）：{detail}"
+    )
+
+
+def _skill_query(data: dict, path: str, extra: dict):
+    """调用网关只读接口，成功返回 (payload, None)，失败返回 (None, 错误文案)。"""
+    resp = _skill_get(data, path, extra)
+    payload = safe_json(resp) or {}
+    code = str(_result_of(payload).get("code", "")).strip()
+    # HTTP 状态码优先：任何非 2xx 都不是成功，哪怕正文里 code 写成 0。
+    if not (200 <= resp.status_code < 300):
+        return None, _skill_action_error(payload, resp)
+    if code != CODE_OK:
+        return None, _skill_action_error(payload, resp)
+    return payload, None
+
+
+def _quote_text(quote: dict) -> str:
+    """把单只证券的实时行情格式化为多行文本。"""
+
+    def text(key: str) -> str:
+        value = quote.get(key)
+        return "-" if value in (None, "") else str(value)
+
+    name = text("name") if text("name") != "-" else text("code")
+    return "\n".join([
+        f"{name}（{text('code')}）",
+        f"最新价：{text('now')}    涨跌：{text('priceChange')}（{text('priceChangePct')}%）",
+        f"昨收：{text('close')}    最高：{text('max')}    最低：{text('min')}",
+        f"成交量：{text('vol')}    成交额：{text('amount')}",
+        f"时间：{text('date')} {text('time')}",
+    ])
+
+
+def actions(data) -> list[dict]:
+    """Skill 网关凭据提供只读行情查询；开放 API 无通用只读接口，不提供操作。"""
+    data = data or {}
+    if _kind(data) != KIND_SKILL or not str(data.get("api_key") or "").strip():
+        return []
+    return [
+        {
+            "id": "quote",
+            "name": "查询实时行情",
+            "kind": "form",
+            "group": "行情",
+            "order": 10,
+            "submit": "查询",
+            "fields": [
+                {
+                    "key": "code",
+                    "label": "证券代码",
+                    "type": "text",
+                    "required": True,
+                    "placeholder": "如 600519、00700",
+                },
+                {
+                    "key": "set_code",
+                    "label": "市场",
+                    "type": "select",
+                    "default": "1",
+                    "options": _SET_CODE_OPTIONS,
+                },
+            ],
+        },
+        {
+            "id": "market_rank",
+            "name": "查看涨跌幅排名",
+            "kind": "list",
+            "group": "行情",
+            "order": 20,
+            "submit": "刷新",
+            "fields": [
+                {
+                    "key": "set_domain",
+                    "label": "范围",
+                    "type": "select",
+                    "default": "6",
+                    "options": _SET_DOMAIN_OPTIONS,
+                },
+                {
+                    "key": "sort_type",
+                    "label": "排序",
+                    "type": "select",
+                    "default": "1",
+                    "options": [
+                        {"value": "1", "label": "涨幅榜"},
+                        {"value": "2", "label": "跌幅榜"},
+                    ],
+                },
+                {
+                    "key": "want_num",
+                    "label": "返回数量",
+                    "type": "number",
+                    "default": 10,
+                    "required": False,
+                },
+            ],
+            "columns": [
+                {"key": "code", "label": "代码", "mono": True},
+                {"key": "name", "label": "名称"},
+                {"key": "now", "label": "最新价", "mono": True},
+                {"key": "priceChangePct", "label": "涨跌幅", "mono": True},
+                {"key": "amount", "label": "成交额", "mono": True},
+            ],
+            "empty_text": "没有返回排名数据",
+        },
+    ]
+
+
+def _rank_number(params: dict) -> int:
+    try:
+        value = int(params.get("want_num") or 10)
+    except (TypeError, ValueError):
+        value = 10
+    return max(1, min(80, value))
+
+
+def run_action(action_id: str, params: dict, data: dict) -> dict:
+    """执行 Skill 网关只读行情查询。不抛出异常、不回显密钥、错误不含 URL。"""
+    try:
+        if action_id not in ("quote", "market_rank"):
+            return {"ok": False, "error": "未知操作"}
+
+        data = data or {}
+        params = params or {}
+        if _kind(data) != KIND_SKILL:
+            return {"ok": False, "error": "该操作仅适用于 Skill 网关凭据"}
+        if not str(data.get("api_key") or "").strip():
+            return {"ok": False, "error": "缺少 GS_API_KEY"}
+
+        if action_id == "quote":
+            code = str(params.get("code") or "").strip()
+            if not _CODE_RE.match(code):
+                return {"ok": False, "error": "证券代码不合法（只允许字母、数字与点）"}
+            set_code = str(params.get("set_code") or "1").strip()
+            if set_code not in {option["value"] for option in _SET_CODE_OPTIONS}:
+                set_code = "1"
+            target = "3" if set_code in ("-1", "74") else "0"
+            payload, error = _skill_query(data, QUOTE_PATH, {
+                "code": code, "setCode": set_code, "target": target,
+            })
+            if error:
+                return {"ok": False, "error": error}
+            quote = payload.get("object")
+            if not isinstance(quote, dict) or not quote:
+                return {"ok": False, "error": "接口未返回行情数据"}
+            return {"ok": True, "output": _quote_text(quote)}
+
+        set_domain = str(params.get("set_domain") or "6").strip()
+        if set_domain not in {option["value"] for option in _SET_DOMAIN_OPTIONS}:
+            set_domain = "6"
+        sort_type = "2" if str(params.get("sort_type") or "1").strip() == "2" else "1"
+        payload, error = _skill_query(data, RANK_PATH, {
+            "setDomain": set_domain,
+            "wantNum": str(_rank_number(params)),
+            "sortType": sort_type,
+            "target": "0",
+        })
+        if error:
+            return {"ok": False, "error": error}
+        items = payload.get("data")
+        if not isinstance(items, list):
+            return {"ok": False, "error": "接口未返回排名数据"}
+        rows = [{
+            "code": str(row.get("code") or ""),
+            "name": str(row.get("name") or ""),
+            "now": str(row.get("now") or ""),
+            "priceChangePct": str(row.get("priceChangePct") or ""),
+            "amount": str(row.get("amount") or ""),
+        } for row in items if isinstance(row, dict)]
+        return {"ok": True, "rows": rows, "total": len(rows)}
+    except Exception as exc:  # noqa: BLE001 - 操作边界兜底
+        return {"ok": False, "error": f"执行异常：{type(exc).__name__}"}

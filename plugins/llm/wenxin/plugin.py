@@ -53,6 +53,41 @@ def validate(data: dict) -> list[str]:
     return errors
 
 
+# OAuth 2.0 里明确表示「客户端凭据无效」的错误码：只有这些才可判 invalid。
+_INVALID_CLIENT_ERRORS = frozenset({
+    "invalid_client",
+    "invalid_grant",
+    "invalid_credentials",
+    "invalid_token",
+    "unauthorized_client",
+})
+
+# 400/401/403 正文里**明确点名凭据**的固定短语（仅用于可解析的 JSON，避免 HTML WAF 页误伤）。
+# 不收泛化认证状态词 / 自然语言（unauthorized / authentication failed / invalid credentials /
+# 鉴权失败 等）：WAF、反向代理与通用网关都会这么写，裸 401/403 据此判 invalid 是假红。
+_INVALID_CLIENT_HINTS = (
+    "invalid client",
+    "invalid_client",
+    "invalid api key",
+    "invalid_api_key",
+    "invalid secret",
+    "invalid_credentials",
+)
+
+
+def _client_auth_evidence(payload) -> bool:
+    """响应体是否明确指向「API Key / Secret Key 无效」。"""
+    if not isinstance(payload, dict):
+        return False
+    code = str(payload.get("error") or "").strip().lower()
+    if code in _INVALID_CLIENT_ERRORS:
+        return True
+    parts = [str(payload.get(key) or "") for key in
+             ("error", "error_description", "message", "msg", "detail")]
+    text = " ".join(parts).lower()
+    return any(hint in text for hint in _INVALID_CLIENT_HINTS)
+
+
 def _probe(base_url: str, client_id: str, client_secret: str) -> VerifyResult:
     url = base_url.rstrip("/") + "/oauth/2.0/token"
     with make_client() as client:
@@ -67,19 +102,31 @@ def _probe(base_url: str, client_id: str, client_secret: str) -> VerifyResult:
         )
     status = resp.status_code
     payload = safe_json(resp)
-    if isinstance(payload, dict):
-        if payload.get("access_token"):
-            info: dict[str, Any] = {}
-            if payload.get("expires_in") is not None:
-                info["expires_in"] = payload["expires_in"]
-            return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
-        if payload.get("error"):
-            detail = payload.get("error_description") or payload.get("error")
-            return VerifyResult(status="invalid", message=f"凭证无效: {detail}")
-    if status in (401, 403):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
-    message = f"无法确认凭证状态 (HTTP {status})"
     snippet = body_snippet(resp)
+    # 5xx 一律服务端故障：即使正文带 error（甚至 invalid_client）也不能判 invalid。
+    if 500 <= status <= 599:
+        message = f"服务端故障 (HTTP {status})"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
+    # 成功必须同时满足：2xx + 非空字符串 access_token。
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if 200 <= status <= 299 and isinstance(token, str) and token.strip():
+        info: dict[str, Any] = {}
+        if payload.get("expires_in") is not None:
+            info["expires_in"] = payload["expires_in"]
+        return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
+    # 400 + invalid_client（或正文明确指向凭据无效）才判 invalid。
+    if _client_auth_evidence(payload):
+        detail = ""
+        if isinstance(payload, dict):
+            detail = payload.get("error_description") or payload.get("error") or ""
+        message = "凭证无效"
+        if detail:
+            message = f"{message}: {detail}"
+        return VerifyResult(status="invalid", message=message)
+    # 裸 401/403 更可能来自 WAF/代理；没有明确证据时保留 error。
+    message = f"无法确认凭证状态 (HTTP {status})"
     if snippet:
         message = f"{message}: {snippet}"
     return VerifyResult(status="error", message=message)
@@ -136,12 +183,19 @@ def _get_access_token(base_url: str, client_id: str, client_secret: str) -> tupl
     except httpx.HTTPError as exc:
         return None, f"网络请求失败（{type(exc).__name__}）"
     payload = safe_json(resp)
+    status = resp.status_code
+    # 成功必须同时满足：2xx + 非空字符串 access_token。
+    token = payload.get("access_token") if isinstance(payload, dict) else None
+    if 200 <= status <= 299 and isinstance(token, str) and token.strip():
+        return token.strip(), None
     if isinstance(payload, dict):
-        if payload.get("access_token"):
-            return payload["access_token"], None
-        if payload.get("error"):
-            return None, f"鉴权失败: {payload.get('error_description') or payload['error']}"
-    return None, f"获取 access_token 失败 (HTTP {resp.status_code})"
+        error = str(payload.get("error") or "").strip()
+        if error and status < 500:
+            detail = payload.get("error_description") or error
+            if _client_auth_evidence(payload):
+                return None, f"鉴权失败: {detail}"
+            return None, f"获取 access_token 失败 (HTTP {status}): {detail}"
+    return None, f"获取 access_token 失败 (HTTP {status})"
 
 
 def actions(data: dict) -> list[dict]:
@@ -197,12 +251,14 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
     except httpx.HTTPError as exc:
         return {"ok": False, "error": f"网络请求失败（{type(exc).__name__}）"}
     payload = safe_json(resp)
-    if isinstance(payload, dict):
-        if payload.get("result"):
-            return {"ok": True, "output": str(payload["result"]).strip()}
-        if payload.get("error_msg"):
-            return {"ok": False, "error": f"{payload.get('error_code')}: {payload['error_msg']}"}
-    return {"ok": False, "error": f"HTTP {resp.status_code}"}
+    status = resp.status_code
+    # 计费调用必须先过 HTTP 状态闸门：非 2xx 时正文里的 result 不可信（例如代理/WAF 返回
+    # 403/500 却带 {"result": "..."}），绝不能当成成功回答展示。
+    if 200 <= status <= 299 and isinstance(payload, dict) and payload.get("result"):
+        return {"ok": True, "output": str(payload["result"]).strip()}
+    if isinstance(payload, dict) and payload.get("error_msg"):
+        return {"ok": False, "error": f"{payload.get('error_code')}: {payload['error_msg']}"}
+    return {"ok": False, "error": f"HTTP {status}"}
 
 
 def get_display_summary(data: dict) -> str:

@@ -40,10 +40,20 @@ from typing import Optional
 
 import httpx
 
-from backend.plugin_sdk import VerifyResult, guarded, log, make_client, safe_json
+from backend.plugin_sdk import (
+    VerifyResult,
+    body_snippet,
+    guarded,
+    log,
+    make_client,
+    safe_json,
+)
 from llm_common import plausible_amount
 
 NAME = "腾讯 CodeBuddy"
+
+# 纯本地操作：只解析本地字段里的 JWT，不发网络请求（匿名模式下也应放行）。
+LOCAL_ACTIONS = {"token_info"}
 
 # ── 上游端点 ────────────────────────────────────────────
 # 登录态里的 auth.domain 是「认证域」（Keycloak realm 所在站点），
@@ -224,14 +234,89 @@ def _quota_payload() -> dict:
     }
 
 
-def _probe_quota(endpoint: str, token: str, uid: str, enterprise_id: str,
-                 candidates: list[str]) -> tuple[str, Optional[dict], str]:
-    """执行一次只读额度查询并返回 ``(结论, 额度数据, 生效 domain)``。
+# 401/403 正文里明确指向登录态无效的文案（只有可解析 JSON 才采信自然语言文案，
+# 避免 WAF HTML / 泛化网关文案误伤：不收单独的 unauthorized / authentication failed
+# 等通用认证状态词）。
+_AUTH_INVALID_MARKERS = (
+    "invalid token",
+    "invalid_token",
+    "token expired",
+    "token_expired",
+    "登录态无效",
+    "令牌无效",
+    "令牌已过期",
+)
 
-    ``ok`` 表示 HTTP 200 且业务 ``code == 0``；``auth_failed`` 表示 401/403；其余网络、
-    状态码或结构异常均为 ``unknown``，避免将 429/5xx/结构变化误判为凭据失效。
+# 非 JSON 响应（纯文本 / HTML 网关错误页）只认机器码形状的下划线错误码，不收
+# "invalid token" / "token expired" 这类自然语言短语——WAF 泛化页也可能这么写。
+_AUTH_NON_JSON_INVALID_MARKERS = (
+    "invalid_token",
+    "token_expired",
+    "invalid_api_key",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "invalid_credentials",
+)
+
+
+def _quota_success(body) -> bool:
+    """额度接口的预期成功结构：整数业务码 0（排除 bool/float）+ data 对象。
+
+    Python 里 ``False == 0`` 为真，直接 ``body.get("code") == 0`` 会把
+    200 + ``{"code": false}`` 误判成成功；浮点 ``0.0`` 同样不该被当成整数业务码。
+    """
+    if not isinstance(body, dict):
+        return False
+    code = body.get("code")
+    if isinstance(code, bool) or not isinstance(code, int) or code != 0:
+        return False
+    return isinstance(body.get("data"), dict)
+
+
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的所有字符串值（dict / list）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
+def _json_auth_evidence(body, snippet: str) -> bool:
+    """401/403 响应体是否明确指向登录态无效。
+
+    可解析的 JSON（dict / list）递归遍历所有字符串值，避免 Unicode 转义
+    （如 ``\\u767b\\u5f55\\u6001\\u65e0\\u6548``）在原始 snippet 里匹配不到；
+    非 JSON 响应的 snippet 兜底只认机器码形状的标记（不认自然语言短语）。
+    大小写不敏感。
+    """
+    if isinstance(body, (dict, list)):
+        markers = _AUTH_INVALID_MARKERS
+        texts = _collect_strings(body)
+    else:
+        markers = _AUTH_NON_JSON_INVALID_MARKERS
+        texts = [snippet or ""]
+    text = " ".join(texts).lower()
+    return any(marker in text for marker in markers)
+
+
+def _probe_quota(endpoint: str, token: str, uid: str, enterprise_id: str,
+                 candidates: list[str]) -> tuple[str, Optional[dict], str, int]:
+    """执行一次只读额度查询并返回 ``(结论, 额度数据, 生效 domain, 实际状态码)``。
+
+    ``ok`` 表示 HTTP 200 且业务 ``code == 0``（严格整数）并带 ``data`` 对象；
+    ``auth_failed`` 表示 401 或 403 且正文明确指向登录态无效；
+    其余网络、状态码或结构异常（含无证据的裸 401/403）均为 ``unknown``，避免将
+    429/5xx/结构变化/WAF 401/403 误判为凭据失效。状态码保留给调用方用于文案。
     """
     last = "unknown"
+    last_status = 0
     for domain in candidates:
         try:
             with make_client() as client:
@@ -241,17 +326,21 @@ def _probe_quota(endpoint: str, token: str, uid: str, enterprise_id: str,
                     json=_quota_payload(),
                 )
         except httpx.HTTPError:
-            return "unknown", None, ""        # 网络问题：换域名重试没有意义
+            return "unknown", None, "", 0        # 网络问题：换域名重试没有意义
         if resp.status_code == 200:
             body = safe_json(resp)
-            if isinstance(body, dict) and body.get("code") == 0:
-                return "ok", _parse_quota(body), domain
-            return "unknown", None, ""        # 200 但业务码未知：不判定
+            if _quota_success(body):
+                return "ok", _parse_quota(body), domain, 200
+            return "unknown", None, "", 200        # 200 但业务码/结构未知：不判定
         if resp.status_code in (401, 403):
-            last = "auth_failed"
+            # 401 虽常见于无 token / 伪造 token，但网关 / WAF / 代理同样会回 401/403；
+            # 只有正文明确指向登录态无效才认，否则不覆盖本地 JWT 结论。
+            if _json_auth_evidence(safe_json(resp), body_snippet(resp)):
+                last = "auth_failed"
+                last_status = resp.status_code
             continue
-        return "unknown", None, ""
-    return last, None, ""
+        return "unknown", None, "", resp.status_code
+    return last, None, "", last_status
 
 
 def _cycle_value(account: dict, field: str) -> Optional[float]:
@@ -377,7 +466,8 @@ def _verify(data: dict) -> VerifyResult:
     endpoint = _endpoint_for(domain)
     # X-Domain 在不同端点实现中可能要求认证域或上游 host，依次尝试两种值。
     candidates = [d for d in (domain, _host_of(endpoint)) if d]
-    verdict, quota, _ = _probe_quota(endpoint, access, uid, enterprise_id, candidates)
+    verdict, quota, _, status_code = _probe_quota(
+        endpoint, access, uid, enterprise_id, candidates)
 
     if verdict == "ok":
         plan, usage = _plan_and_usage(quota)
@@ -389,10 +479,12 @@ def _verify(data: dict) -> VerifyResult:
 
     if verdict == "auth_failed":
         # 网关明确拒绝：可能只是 accessToken 过期，也可能整个登录态失效。
+        # 文案保留上游实际状态码（401/403），不能一律写成 401。
+        code = status_code or 401
         if refresh_exp and refresh_exp > now:
             return VerifyResult(
                 status="valid",
-                message=(f"accessToken 已过期（上游返回 401），但 refreshToken 仍有效至 "
+                message=(f"accessToken 已过期（上游返回 {code}），但 refreshToken 仍有效至 "
                          f"{_fmt_time(refresh_exp)}，在客户端重新请求即可续期"),
                 account_info=_account_info(claims, phone, uid, access_exp=access_exp),
             )
@@ -400,12 +492,12 @@ def _verify(data: dict) -> VerifyResult:
             # accessToken 本身没过期却被拒 → 确实失效（被吊销 / 环境不匹配）
             return VerifyResult(
                 status="invalid",
-                message="登录态无效（accessToken 尚未过期，但上游返回 401）",
+                message=f"登录态无效（accessToken 尚未过期，但上游返回 {code}）",
                 account_info=_account_info(claims, phone, uid, access_exp=access_exp),
             )
         return VerifyResult(
             status="invalid",
-            message="登录态已失效（上游返回 401，accessToken 与 refreshToken 均已过期或无法解析）",
+            message=f"登录态已失效（上游返回 {code}，accessToken 与 refreshToken 均已过期或无法解析）",
             account_info=_account_info(claims, phone, uid, access_exp=access_exp),
         )
 

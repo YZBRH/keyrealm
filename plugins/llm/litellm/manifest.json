@@ -1,6 +1,6 @@
 {
   "name": "LiteLLM API",
-  "version": "1.0.1",
+  "version": "1.0.4",
   "credential_type": "llm_litellm",
   "author": "Keyrealm",
   "description": "验证 LiteLLM Proxy 的 API Key，并展示 Key 的累计消费与预算",

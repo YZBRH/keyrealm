@@ -1,9 +1,9 @@
 {
   "name": "npm",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "credential_type": "dev_npm",
   "author": "Keyrealm",
-  "description": "验证 npm 访问令牌有效性",
+  "description": "验证 npm 访问令牌有效性，可查看当前用户、访问令牌与用户资料",
   "icon": "logo.svg",
   "fields": [
     {

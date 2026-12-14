@@ -1,7 +1,10 @@
 """腾讯位置服务（腾讯地图）WebService Key 验证插件（plugins/map/ 类别下的独立子插件）。
 
-腾讯位置服务 WebService 接口一律 **HTTP 200 + body 内判定**：真正的结果在 ``status`` 里，
-``0`` 为成功，其余看 ``message``（status 码另有专门的文档页）。因此这里不按 HTTP 状态码判成败。
+腾讯位置服务 WebService 接口正常时是 **HTTP 200 + body 内判定**：真正的结果在 ``status`` 里，
+整数 ``0`` 为成功，其余看 ``message``（status 码另有专门的文档页）。但 HTTP 层同样要校验：
+非 2xx 一律不得判成功（5xx 恒为 error；4xx 只有响应体给出明确的 invalid 证据才 invalid，
+裸 401/403 判 error），业务码也只接受整数或数字字符串——布尔 / 浮点等异常形状不得被当作
+``status == 0``。
 
 签名校验（sig）
 ---------------
@@ -116,11 +119,23 @@ def _latlng(node) -> str:
     return f"{lat},{lng}"
 
 
-def _status_int(payload: dict) -> int:
-    try:
-        return int(payload.get("status"))
-    except (TypeError, ValueError):
-        return -1
+def _status_int(payload: dict) -> int | None:
+    """业务码只接受整数（排除 bool）或数字字符串；浮点 / 布尔 / 其它 → None。
+
+    Python 里 ``False == 0``、``0.0 == 0``，直接 ``int(...)`` 会把布尔与浮点误当成
+    业务成功，因此这里按类型逐层收紧。
+    """
+    raw = payload.get("status")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except (TypeError, ValueError):
+            return None
+    return None
 
 
 # ── 签名与请求 ───────────────────────────────────────────
@@ -153,17 +168,38 @@ def _build(path: str, params: dict, key: str, sk: str) -> tuple[str, dict]:
 
 
 def _call(client, path: str, key: str, sk: str, **params):
-    """调用一个腾讯 WebService 接口，返回 ``(payload, error, verdict)``；成功仅当 ``status == 0``。"""
+    """调用一个腾讯 WebService 接口，返回 ``(payload, error, verdict)``。
+
+    成功必须同时满足：HTTP 2xx + 业务码为整数 ``0``。非 2xx 一律不得判成功。
+    """
     url, headers = _build(path, params, key, sk)
     resp = client.get(url, headers=headers)
     payload = safe_json(resp)
+    http_status = resp.status_code
     if not isinstance(payload, dict):
-        return None, f"响应无法解析（HTTP {resp.status_code}）", "error"
+        return None, f"响应无法解析（HTTP {http_status}）", "error"
+
     status = _status_int(payload)
-    if status == 0:
+    if 200 <= http_status < 300 and status == 0:
         return payload, "", ""
-    verdict, label = _STATUS.get(status, ("error", ""))
-    text = label or str(payload.get("message") or "").strip() or f"腾讯位置服务返回未知状态 {status}"
+
+    # 非 2xx：5xx / 裸 4xx 一律 error；仅 4xx 且响应体给出明确的 invalid 证据才 invalid。
+    if not 200 <= http_status < 300:
+        if 400 <= http_status < 500:
+            verdict, label = _STATUS.get(status, ("error", ""))
+            if verdict == "invalid" and label:
+                return None, label, "invalid"
+        return None, f"无法确认凭证状态（HTTP {http_status}）", "error"
+
+    # HTTP 2xx 但业务码不是整数 0（含缺失 / 布尔 / 浮点等异常形状）。
+    verdict, label = _STATUS.get(status, ("error", "")) if status is not None else ("error", "")
+    message = str(payload.get("message") or "").strip()
+    if status is None:
+        text = "无法确认凭证状态：业务码缺失或类型异常"
+        if message:
+            text = f"{text}（{message}）"
+    else:
+        text = label or message or f"腾讯位置服务返回未知状态 {status}"
     if status == 111 and not sk:
         text += "；该 Key 可能已开启「签名校验」，请在凭据中补填「SK 密钥」后重试"
     return None, text, verdict

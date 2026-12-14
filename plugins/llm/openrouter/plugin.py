@@ -20,8 +20,9 @@ PROTOCOL = "openrouter"
 # 余额不可用时的可选校验（设置页开关，默认关闭）：发送最小对话请求判断账户状态
 quota_probe = make_quota_probe(DEFAULT_BASE_URL, "openai")
 AUTH_KEY_PATH = "/auth/key"
-# 余额端点（best-effort，仅认证通过后查询）
-BALANCE_URL = "https://openrouter.ai/api/v1/credits"
+# 余额端点路径（best-effort，仅认证通过后查询）；按凭据的 Base URL 拼接，
+# 自定义 Base URL 时不得请求官方域名。
+CREDITS_PATH = "/credits"
 
 
 def validate(data: dict) -> list[str]:
@@ -37,13 +38,94 @@ def validate(data: dict) -> list[str]:
     return errors
 
 
+# `/auth/key` 成功时 `data` 至少应带其中之一的身份/用量字段。
+_AUTH_KEY_IDENTITY_FIELDS = (
+    "label", "usage", "limit", "limit_remaining", "is_free_tier",
+    "rate_limit", "byok_usage_inference", "usage_daily", "usage_weekly", "usage_monthly",
+)
+
+
+# 401 正文里**明确指向凭据无效**的证据（机器可读错误码或点名凭据的固定文案）。
+# 不收泛化的 unauthorized / authentication failed / invalid credentials 等自然语言：
+# WAF 与通用网关也会这么写，裸 401 据此判 invalid 是假红。
+_INVALID_KEY_MARKERS = (
+    "invalid_api_key",
+    "invalid api key",
+    "api key not valid",
+    "incorrect api key",
+    "invalid_client",
+    "invalid_client_id",
+    "invalid_token",
+    "invalid_grant",
+    "unauthorized_client",
+    "invalid_credentials",
+    "authentication_error",
+    "no auth credentials found",
+)
+
+
+def _collect_strings(value) -> list[str]:
+    """递归收集解析后 JSON 结构中的所有字符串值（dict / list）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
+def _invalid_key_evidence(payload) -> bool:
+    """401/403 响应体是否明确指向 API Key 无效（递归收集所有字符串值）。"""
+    if not isinstance(payload, dict):
+        return False
+    text = " ".join(_collect_strings(payload)).lower()
+    return any(marker in text for marker in _INVALID_KEY_MARKERS)
+
+
+def _auth_key_success(payload) -> bool:
+    """`/auth/key` 的预期成功结构：`data` 是带身份/用量字段的对象。
+
+    兼容非空对象列表，但每个元素都须是 dict 且带预期身份字段；空列表、
+    非 dict 元素或缺字段的对象不能判 valid。
+    """
+    if not isinstance(payload, dict):
+        return False
+    data = payload.get("data")
+    if isinstance(data, list):
+        return bool(data) and all(
+            isinstance(item, dict)
+            and any(key in item for key in _AUTH_KEY_IDENTITY_FIELDS)
+            for item in data
+        )
+    if not isinstance(data, dict):
+        return False
+    return any(key in data for key in _AUTH_KEY_IDENTITY_FIELDS)
+
+
 def _probe_auth_key(base_url: str, api_key: str) -> VerifyResult:
     url = base_url.rstrip("/") + AUTH_KEY_PATH
     with make_client() as client:
         resp = client.get(url, headers={"Authorization": f"Bearer {api_key}"})
     status = resp.status_code
     payload = safe_json(resp)
+    snippet = body_snippet(resp)
+    # 5xx 一律服务端故障，不据此判 valid/invalid。
+    if 500 <= status <= 599:
+        message = f"服务端故障 (HTTP {status})"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     if status == 200:
+        # 200 必须带 `/auth/key` 的预期结构；HTML / `{}` / 业务错误信封不能判 valid。
+        if not _auth_key_success(payload):
+            message = "验证端点返回了非预期内容（HTTP 200，缺少 data 身份字段）"
+            if snippet:
+                message = f"{message}: {snippet}"
+            return VerifyResult(status="error", message=message)
         # 单 key 限额：有 limit 时给出剩余额度与使用率（plan 类账号）
         info: dict[str, Any] = {}
         d = payload.get("data") if isinstance(payload, dict) else None
@@ -59,9 +141,16 @@ def _probe_auth_key(base_url: str, api_key: str) -> VerifyResult:
                 info["usage_rate"] = max(0.0, min(1.0, usage / limit))
         return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
     if status in (401, 403):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        # 401/403 都可能是 WAF / 代理 / 来源限制，只有正文给出明确凭据无效证据时
+        # 才判 invalid（HTML 403、空 401 或泛化 JSON 一律判 error）。
+        if _invalid_key_evidence(payload):
+            return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
+                   f"可能来自 WAF/代理")
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     message = f"无法确认凭证状态 (HTTP {status})"
-    snippet = body_snippet(resp)
     if snippet:
         message = f"{message}: {snippet}"
     return VerifyResult(status="error", message=message)
@@ -90,11 +179,13 @@ def _parse_balance(payload: dict) -> Optional[dict]:
     return None
 
 
-def _fetch_balance(api_key: str) -> Optional[dict]:
-    """查询余额（best-effort），失败返回 None。"""
+def _fetch_balance(api_key: str, base_url: str = DEFAULT_BASE_URL) -> Optional[dict]:
+    """查询余额（best-effort，失败返回 None）；端点跟随凭据 Base URL。"""
+    root = (base_url or DEFAULT_BASE_URL).strip().rstrip("/")
+    url = root + CREDITS_PATH
     try:
         with make_client() as client:
-            resp = client.get(BALANCE_URL, headers={"Authorization": f"Bearer {api_key}"})
+            resp = client.get(url, headers={"Authorization": f"Bearer {api_key}"})
         if resp.status_code != 200:
             return None
         payload = safe_json(resp)
@@ -118,7 +209,7 @@ def _verify(data: dict) -> VerifyResult:
 
     # 认证成功：查询余额，负余额标记欠费
     if result.status == "valid":
-        balance = _fetch_balance(api_key)
+        balance = _fetch_balance(api_key, base_url)
         if balance:
             info = dict(result.account_info or {})
             info["balance"] = balance["balance"]

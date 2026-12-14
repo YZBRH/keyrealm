@@ -111,6 +111,14 @@ def _google_error(payload) -> tuple[str, str]:
     return str(err.get("status") or ""), reason
 
 
+def _models_success(payload) -> bool:
+    """`/models` 的预期成功结构：含 ``models``（或兼容的 ``data``）列表。"""
+    if not isinstance(payload, dict):
+        return False
+    return (isinstance(payload.get("models"), list)
+            or isinstance(payload.get("data"), list))
+
+
 def _probe(base_url: str, api_key: str) -> VerifyResult:
     url = base_url.rstrip("/") + "/models"
     with make_client() as client:
@@ -118,7 +126,19 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
     status = resp.status_code
     payload = safe_json(resp)
     snippet = body_snippet(resp)
+    # 5xx 是服务端故障：不能据此判 valid 或 invalid。
+    if 500 <= status <= 599:
+        message = f"服务端故障 (HTTP {status})"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     if status == 200:
+        # 200 不等于成功：HTML / `{}` / 业务错误信封都不能判 valid。
+        if not _models_success(payload):
+            message = "验证端点返回了非预期内容（HTTP 200，缺少 models/data 列表）"
+            if snippet:
+                message = f"{message}: {snippet}"
+            return VerifyResult(status="error", message=message)
         return VerifyResult(
             status="valid",
             message="凭证有效",
@@ -130,7 +150,11 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
     err_status, reason = _google_error(payload)
     lowered = snippet.lower()
     signal = reason or err_status
-    if (reason == "API_KEY_INVALID" or status == 401
+    # 401 也是 Google 契约里的「凭据无效」，但必须由结构化错误信封给出明确证据
+    # （status=UNAUTHENTICATED / reason=API_KEY_INVALID / 点名 API Key 的固定文案）：
+    # WAF / 代理返回的 HTML 401、空 401 或只有泛化文案的 JSON 401 不能判 invalid。
+    if (reason == "API_KEY_INVALID"
+            or signal == "UNAUTHENTICATED"
             or any(hint in lowered for hint in _INVALID_KEY_HINTS)):
         return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
 

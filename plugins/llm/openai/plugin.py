@@ -59,6 +59,9 @@ from llm_protocols import (probe_openai_models, chat_completion, fetch_models,
 
 NAME = "OpenAI"
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
+
+# 纯本地操作：只解析本地字段里的 JWT，不发网络请求（匿名模式下也应放行）。
+LOCAL_ACTIONS = {"token_info"}
 PROTOCOL = "openai_models"
 
 # ChatGPT 登录态模式在凭据列表里的展示前缀（沿用原 Codex 插件的样式）

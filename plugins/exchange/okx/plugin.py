@@ -32,6 +32,32 @@ def _unconfirmed(status: int, snippet: str) -> VerifyResult:
     return VerifyResult(status="error", message=message)
 
 
+# OKX 鉴权类错误码：密钥 / 口令 / 签名 / 权限不正确
+_AUTH_CODES = {"50111", "50112", "50113", "50114"}
+# 响应体里出现这些**精确短语**才视为「凭证被明确拒绝」（用于 401/403 的证据判定）。
+# 不要放裸 "api key" / "passphrase" / "signature"：IP 白名单（50110）与权限类文案
+# 也会包含这些词，会被误判成 invalid（假红）。
+_AUTH_MARKERS = (
+    "invalid sign", "invalid api key", "invalid apikey",
+    "invalid passphrase", "api key is invalid", "apikey is invalid",
+    "api key does not exist", "api key has expired", "signature error",
+    "sign not match",
+)
+
+
+def _body_auth_evidence(payload, resp) -> str:
+    """从响应体里提取「鉴权失败」的说明；没有明确证据时返回空串。"""
+    if isinstance(payload, dict):
+        detail = str(payload.get("msg") or payload.get("data") or "").strip()
+    else:
+        detail = body_snippet(resp)
+    code = str(payload.get("code", "")).strip() if isinstance(payload, dict) else ""
+    text = detail.lower()
+    if code in _AUTH_CODES or any(marker in text for marker in _AUTH_MARKERS):
+        return detail
+    return ""
+
+
 def validate(data) -> list[str]:
     """校验配置，返回错误列表（空列表表示通过）。"""
     if not data:
@@ -46,6 +72,25 @@ def validate(data) -> list[str]:
     return errors
 
 
+def _auth_headers(api_key: str, secret_key: str, passphrase: str,
+                  method: str, request_path: str) -> dict:
+    """构造 OKX 鉴权头；``request_path`` 必须与实际请求路径（含查询串）完全一致。"""
+    # OKX 要求 ISO8601 毫秒精度、UTC、以 Z 结尾
+    now = datetime.now(timezone.utc)
+    timestamp = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
+    # prehash = timestamp + method + requestPath + body（GET 无 body）
+    prehash = timestamp + method.upper() + request_path
+    signature = base64.b64encode(
+        hmac.new(secret_key.encode("utf-8"), prehash.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("utf-8")
+    return {
+        "OK-ACCESS-KEY": api_key,
+        "OK-ACCESS-SIGN": signature,
+        "OK-ACCESS-TIMESTAMP": timestamp,
+        "OK-ACCESS-PASSPHRASE": passphrase,
+    }
+
+
 @guarded
 def verify(data) -> VerifyResult:
     """OKX：GET /api/v5/account/balance，HMAC-SHA256 签名鉴权。"""
@@ -58,57 +103,52 @@ def verify(data) -> VerifyResult:
         return VerifyResult(status="invalid", message="缺少 Secret Key 或 Passphrase")
 
     path = "/api/v5/account/balance"
-    request_path = path  # 无 query 参数，prehash 直接用路径
-    # OKX 要求 ISO8601 毫秒精度、UTC、以 Z 结尾
-    now = datetime.now(timezone.utc)
-    timestamp = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
-    # prehash = timestamp + method + requestPath + body（GET 无 body）
-    prehash = timestamp + "GET" + request_path
-    signature = base64.b64encode(
-        hmac.new(secret_key.encode("utf-8"), prehash.encode("utf-8"), hashlib.sha256).digest()
-    ).decode("utf-8")
-
-    headers = {
-        "OK-ACCESS-KEY": api_key,
-        "OK-ACCESS-SIGN": signature,
-        "OK-ACCESS-TIMESTAMP": timestamp,
-        "OK-ACCESS-PASSPHRASE": passphrase,
-    }
+    headers = _auth_headers(api_key, secret_key, passphrase, "GET", path)
     url = "https://www.okx.com" + path
     with make_client() as client:
         resp = client.get(url, headers=headers)
 
     payload = safe_json(resp)
+    status = resp.status_code
     code = str(payload.get("code", "")) if isinstance(payload, dict) else ""
 
-    if code == "0":
-        info: dict[str, Any] = {}
-        rows = payload.get("data") if isinstance(payload, dict) else None
-        if isinstance(rows, list) and rows and isinstance(rows[0], dict):
-            # 只取账户级汇总，不回显持仓/明细
-            for key in ("totalEq", "adjEq", "isoEq", "uTime"):
-                if rows[0].get(key) not in (None, ""):
-                    info[key] = rows[0][key]
-        return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
+    # 判定以 HTTP 状态优先：非 2xx 绝不判 valid（即使响应体里 code 恰好是 "0"）。
+    if 200 <= status < 300:
+        if isinstance(payload, dict) and code == "0":
+            info: dict[str, Any] = {}
+            rows = payload.get("data") if isinstance(payload, dict) else None
+            if isinstance(rows, list) and rows and isinstance(rows[0], dict):
+                # 只取账户级汇总，不回显持仓/明细
+                for key in ("totalEq", "adjEq", "isoEq", "uTime"):
+                    if rows[0].get(key) not in (None, ""):
+                        info[key] = rows[0][key]
+            return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
 
-    # OKX 鉴权类错误码：密钥/口令/签名/权限不正确
-    if code in ("50111", "50112", "50113", "50114"):
-        detail = payload.get("msg") or payload.get("data") or ""
-        message = f"凭证无效 (code {code})"
-        if detail:
-            message = f"{message}: {detail}"
-        return VerifyResult(status="invalid", message=message)
+        # 鉴权类错误码：密钥/口令/签名/权限不正确
+        if code in _AUTH_CODES:
+            detail = payload.get("msg") or payload.get("data") or ""
+            message = f"凭证无效 (code {code})"
+            if detail:
+                message = f"{message}: {detail}"
+            return VerifyResult(status="invalid", message=message)
 
-    if resp.status_code in (401, 403):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {resp.status_code})")
+        if code:
+            detail = payload.get("msg") if isinstance(payload, dict) else ""
+            return VerifyResult(
+                status="error",
+                message=f"无法确认凭证状态 (code {code})" + (f": {detail}" if detail else ""),
+            )
+        return _unconfirmed(status, body_snippet(resp))
 
-    if code:
-        detail = payload.get("msg") if isinstance(payload, dict) else ""
-        return VerifyResult(
-            status="error",
-            message=f"无法确认凭证状态 (code {code})" + (f": {detail}" if detail else ""),
-        )
-    return _unconfirmed(resp.status_code, body_snippet(resp))
+    # 401/403：只有响应体明确指向密钥/签名/口令问题时才判 invalid，否则按「拿不准」处理。
+    if status in (401, 403):
+        evidence = _body_auth_evidence(payload, resp)
+        if evidence:
+            return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status}): {evidence}")
+        return _unconfirmed(status, body_snippet(resp))
+
+    # 404/429/5xx 及其它非 2xx：一律 error，无法据此断言凭据失效。
+    return _unconfirmed(status, body_snippet(resp))
 
 
 # ── 可选操作：查看账户余额（只读）────────────────────
@@ -132,20 +172,9 @@ def _utc_text(ms_value: Any) -> str:
     return moment.strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def _balance_headers(api_key: str, secret_key: str, passphrase: str) -> dict:
-    """构造余额查询的鉴权头（签名算法与 verify 一致：GET 无 body）。"""
-    now = datetime.now(timezone.utc)
-    timestamp = now.strftime("%Y-%m-%dT%H:%M:%S.") + f"{now.microsecond // 1000:03d}Z"
-    prehash = timestamp + "GET" + _BALANCE_PATH
-    signature = base64.b64encode(
-        hmac.new(secret_key.encode("utf-8"), prehash.encode("utf-8"), hashlib.sha256).digest()
-    ).decode("utf-8")
-    return {
-        "OK-ACCESS-KEY": api_key,
-        "OK-ACCESS-SIGN": signature,
-        "OK-ACCESS-TIMESTAMP": timestamp,
-        "OK-ACCESS-PASSPHRASE": passphrase,
-    }
+_POSITIONS_PATH = "/api/v5/account/positions"
+_PENDING_ORDERS_PATH = "/api/v5/trade/orders-pending"
+_CONFIG_PATH = "/api/v5/account/config"
 
 
 def _balance_text(account: dict) -> str:
@@ -168,8 +197,42 @@ def _balance_text(account: dict) -> str:
     return "\n".join(lines)
 
 
+def _payload_error(payload, resp) -> str:
+    """把 OKX 响应压成一句错误；仅「2xx 且 code=0」视为成功（返回空串）。"""
+    status = resp.status_code
+    if not isinstance(payload, dict):
+        return f"响应非 JSON（HTTP {status}）"
+    code = str(payload.get("code", "")).strip()
+    # HTTP 状态优先：非 2xx 一律失败，即使业务 code 恰好是 0。
+    if not (200 <= status < 300):
+        detail = str(payload.get("msg") or "").strip()
+        tag = f"HTTP {status}" + (f"，code {code}" if code else "")
+        return f"查询失败（{tag}）" + (f"：{detail}" if detail else "")
+    if code == "0":
+        return ""
+    detail = str(payload.get("msg") or "").strip()
+    tag = f"code {code}" if code else f"HTTP {status}"
+    return f"查询失败（{tag}）" + (f"：{detail}" if detail else "")
+
+
+def _okx_get(api_key: str, secret_key: str, passphrase: str, path: str):
+    """GET 一个 OKX 只读接口（签名路径与实际请求一致）。"""
+    headers = _auth_headers(api_key, secret_key, passphrase, "GET", path)
+    with make_client() as client:
+        return client.get("https://www.okx.com" + path, headers=headers)
+
+
+def _config_text(account: dict) -> str:
+    """把账户配置格式化为多行文本（只展示 acctLv / posMode / uid）。"""
+    return "\n".join([
+        f"账户等级 acctLv：{account.get('acctLv') or '-'}",
+        f"持仓模式 posMode：{account.get('posMode') or '-'}",
+        f"UID：{account.get('uid') or '-'}",
+    ])
+
+
 def actions(data) -> list[dict]:
-    """声明可用操作（凭据含 api_key / secret_key / passphrase 时提供余额查询）。"""
+    """声明可用操作（凭据含 api_key / secret_key / passphrase 时提供只读查询）。"""
     data = data or {}
     if not (
         (data.get("api_key") or "").strip()
@@ -177,19 +240,68 @@ def actions(data) -> list[dict]:
         and (data.get("passphrase") or "").strip()
     ):
         return []
-    return [{
-        "id": "balance",
-        "name": "查看账户余额",
-        "kind": "form",
-        "submit": "查询",
-        "fields": [],
-    }]
+    return [
+        {
+            "id": "balance",
+            "name": "查看账户余额",
+            "kind": "form",
+            "group": "账户",
+            "order": 10,
+            "submit": "查询",
+            "fields": [],
+        },
+        {
+            "id": "positions",
+            "name": "查看持仓",
+            "kind": "list",
+            "group": "账户",
+            "order": 20,
+            "submit": "刷新",
+            "fields": [],
+            "columns": [
+                {"key": "instId", "label": "合约", "mono": True},
+                {"key": "posSide", "label": "方向"},
+                {"key": "pos", "label": "持仓量", "mono": True},
+                {"key": "avgPx", "label": "开仓均价", "mono": True},
+                {"key": "upl", "label": "未实现盈亏", "mono": True},
+            ],
+            "empty_text": "当前没有持仓",
+        },
+        {
+            "id": "pending_orders",
+            "name": "查看未成交订单",
+            "kind": "list",
+            "group": "交易",
+            "order": 30,
+            "submit": "刷新",
+            "fields": [],
+            "columns": [
+                {"key": "ordId", "label": "订单 ID", "mono": True},
+                {"key": "instId", "label": "交易对", "mono": True},
+                {"key": "side", "label": "方向"},
+                {"key": "px", "label": "价格", "mono": True},
+                {"key": "sz", "label": "数量", "mono": True},
+                {"key": "state", "label": "状态"},
+            ],
+            "empty_text": "当前没有未成交订单",
+        },
+        {
+            "id": "account_config",
+            "name": "查看账户配置",
+            "kind": "form",
+            "group": "账户",
+            "order": 40,
+            "submit": "查询",
+            "fields": [],
+        },
+    ]
 
 
 def run_action(action_id: str, params: dict, data: dict) -> dict:
-    """执行操作：查询账户余额（只读）。不抛出异常、不回显密钥、错误不含 URL。"""
+    """执行只读查询。不抛出异常、不回显密钥、错误不含 URL。"""
     try:
-        if action_id != "balance":
+        allowed = {"balance", "positions", "pending_orders", "account_config"}
+        if action_id not in allowed:
             return {"ok": False, "error": "未知操作"}
 
         data = data or {}
@@ -199,24 +311,60 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
         if not api_key or not secret_key or not passphrase:
             return {"ok": False, "error": "缺少 API Key / Secret Key / Passphrase"}
 
-        headers = _balance_headers(api_key, secret_key, passphrase)
-        with make_client() as client:
-            resp = client.get("https://www.okx.com" + _BALANCE_PATH, headers=headers)
+        path = {
+            "balance": _BALANCE_PATH,
+            "positions": _POSITIONS_PATH,
+            "pending_orders": _PENDING_ORDERS_PATH,
+            "account_config": _CONFIG_PATH,
+        }[action_id]
+        resp = _okx_get(api_key, secret_key, passphrase, path)
 
         payload = safe_json(resp)
-        if payload is None:
-            return {"ok": False, "error": f"响应非 JSON（HTTP {resp.status_code}）"}
-        code = str(payload.get("code", "")).strip()
-        if code != "0":
-            detail = str(payload.get("msg") or "").strip()
-            tag = f"code {code}" if code else f"HTTP {resp.status_code}"
-            return {"ok": False, "error": f"查询失败（{tag}）" + (f"：{detail}" if detail else "")}
+        error = _payload_error(payload, resp)
+        if error:
+            return {"ok": False, "error": error}
 
         rows = payload.get("data")
-        account = rows[0] if isinstance(rows, list) and rows and isinstance(rows[0], dict) else {}
-        return {"ok": True, "output": _balance_text(account)}
+        rows = rows if isinstance(rows, list) else []
+        if action_id == "balance":
+            account = rows[0] if rows and isinstance(rows[0], dict) else {}
+            return {"ok": True, "output": _balance_text(account)}
+
+        if action_id == "account_config":
+            account = rows[0] if rows and isinstance(rows[0], dict) else {}
+            return {"ok": True, "output": _config_text(account)}
+
+        if action_id == "positions":
+            items = [row for row in rows if isinstance(row, dict)]
+            return {
+                "ok": True,
+                "rows": [{
+                    "instId": str(row.get("instId") or ""),
+                    "posSide": str(row.get("posSide") or ""),
+                    "pos": str(row.get("pos") or ""),
+                    "avgPx": str(row.get("avgPx") or ""),
+                    "upl": str(row.get("upl") or ""),
+                } for row in items],
+                "total": len(items),
+            }
+
+        # pending_orders
+        items = [row for row in rows if isinstance(row, dict)]
+        return {
+            "ok": True,
+            "rows": [{
+                "ordId": str(row.get("ordId") or ""),
+                "instId": str(row.get("instId") or ""),
+                "side": str(row.get("side") or ""),
+                "px": str(row.get("px") or ""),
+                "sz": str(row.get("sz") or ""),
+                "state": str(row.get("state") or ""),
+            } for row in items],
+            "total": len(items),
+        }
     except Exception as exc:  # noqa: BLE001 - 操作边界兜底
         return {"ok": False, "error": f"执行异常：{type(exc).__name__}"}
+
 
 
 def get_display_summary(data) -> str:

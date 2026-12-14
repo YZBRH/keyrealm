@@ -66,13 +66,33 @@ def _verify_github(token: str) -> VerifyResult:
     status = resp.status_code
     payload = safe_json(resp)
 
+    if status >= 500:
+        return VerifyResult(
+            status="error",
+            message=f"GitHub 服务端错误 (HTTP {status})，无法判定凭证状态",
+        )
+
     if status == 200:
+        # /user 的正常回包一定带 login / id；HTML、{}、陌生 JSON 都不能算身份成立。
+        if not isinstance(payload, dict):
+            return VerifyResult(
+                status="error",
+                message="HTTP 200 但回包不是预期的 JSON（可能是门户页或代理拦截），"
+                        "无法确认凭证状态",
+            )
+        login = payload.get("login")
+        uid = payload.get("id")
+        if not (isinstance(login, str) and login.strip()) and uid is None:
+            return VerifyResult(
+                status="error",
+                message="HTTP 200 但回包缺少 login / id（不是预期的 GitHub 用户信息），"
+                        "无法确认凭证状态",
+            )
         info: dict[str, Any] = {}
-        if isinstance(payload, dict):
-            for key in ("login", "name", "type"):
-                value = payload.get(key)
-                if value:
-                    info[key] = value
+        for key in ("login", "name", "type"):
+            value = payload.get(key)
+            if value:
+                info[key] = value
         # OAuth / classic 令牌会回传授权范围，便于确认权限面
         scopes = resp.headers.get("X-OAuth-Scopes")
         if scopes:
@@ -338,12 +358,28 @@ def _repo_detail_rows(payload: dict) -> list[dict]:
     ]
 
 
+def _user_payload_ok(payload: Any) -> bool:
+    """``GET /user`` 的成功形状：dict 且至少带 login（非空）或 id。
+
+    HTML / ``{}`` / 陌生 JSON（如错误对象）都不能当成账号信息。
+    """
+    if not isinstance(payload, dict):
+        return False
+    login = payload.get("login")
+    return (isinstance(login, str) and bool(login.strip())) or payload.get("id") is not None
+
+
 def _run_list(action_id: str, params: dict, token: str) -> dict:
     if action_id == "account_info":
         with make_client() as client:
             resp = client.get(ENDPOINT, headers=_headers(token))
         if resp.status_code != 200:
             return {"ok": False, "error": _http_error(resp, "查询账号信息")}
+        payload = safe_json(resp)
+        if not _user_payload_ok(payload):
+            return {"ok": False, "error": (
+                "HTTP 200 但回包不是预期的 GitHub 用户信息"
+                "（缺少 login / id，可能是门户页或代理拦截），无法确认账号信息")}
         rows = _account_rows(resp)
         return {"ok": True, "rows": rows, "total": len(rows)}
 
@@ -359,13 +395,18 @@ def _run_list(action_id: str, params: dict, token: str) -> dict:
                 params={"per_page": per_page, "sort": "updated"},
                 headers=_headers(token),
             )
-        if resp.status_code != 200:
+        if not (200 <= resp.status_code < 300):
             return {"ok": False, "error": _http_error(resp, "查询仓库列表")}
         try:
             repos = resp.json()
-        except Exception:  # noqa: BLE001 - 非 JSON 响应按空列表处理
+        except Exception:  # noqa: BLE001 - 非 JSON（门户页 / WAF）
             repos = None
-        rows = _repo_rows(repos if isinstance(repos, list) else [])
+        if not isinstance(repos, list):
+            detail = "" if repos is None else f"：{str(repos)[:200]}"
+            return {"ok": False, "error": (
+                f"仓库列表响应格式异常（HTTP {resp.status_code}）："
+                f"不是预期的 JSON 数组{detail}（可能是错误对象、门户页或代理拦截）")}
+        rows = _repo_rows(repos)
         # total 只报本次返回条数（GitHub 分页需另算，不编造）；满页才提示可能还有更多
         return {
             "ok": True,

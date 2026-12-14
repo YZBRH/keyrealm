@@ -1,6 +1,6 @@
 {
   "name": "百度网盘",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "credential_type": "netdisk_baidu",
   "author": "Keyrealm",
   "description": "验证百度网盘 access_token 有效性（拉取用户信息，只读），并提供账号信息（含容量）、文件列表、文件搜索、文件详情与文件下载",

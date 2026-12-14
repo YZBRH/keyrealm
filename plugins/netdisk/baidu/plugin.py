@@ -14,9 +14,10 @@
   不产生任何远端变更。
 - access_token 走**查询串**，这是网盘开放平台的接口形制；异常文本与上游提示统一经
   ``_redact`` 净化，绝不回显 token。
-- 上游的业务错误用 **HTTP 200 + 数字 errno** 表达（鉴权失败也是 200），所以一律读信封，
-  不看状态码。已知的鉴权类 errno（-6 / 110 / 111 / 20017 / 31064）才判 ``invalid``，
-  其余未归类 errno 判 ``error``，不猜成失效。
+- 上游的业务错误用 **HTTP 200 + 数字 errno** 表达（鉴权失败也是 200），所以先判
+  HTTP 2xx、再读信封；非 2xx（403/500 等）一律按请求失败处理，即使正文伪造出
+  ``{"errno": 0}`` 也不采信。已知的鉴权类 errno（-6 / 110 / 111 / 20017 / 31064）才判
+  ``invalid``，其余未归类 errno 判 ``error``，不猜成失效。
 - 网盘 API 有 QPS 限制，列表类操作只翻**单页**并由用户显式给偏移，不做后台循环翻页。
 
 参考文档：https://pan.baidu.com/union/doc/
@@ -155,12 +156,20 @@ def _detail(payload, token: str) -> str:
 
 
 def _call(client, url: str, params: dict, token: str):
-    """发一个只读请求，返回 ``(payload, error)``；``payload`` 为 ``None`` 表示没拿到 JSON。"""
+    """发一个只读请求，返回 ``(payload, error)``；``payload`` 为 ``None`` 表示请求失败。
+
+    先判 HTTP 2xx：非 2xx 时无论正文是否像成功信封（例如 ``{"errno": 0}``）都不采信。
+    """
     resp = client.get(url, params=params)
+    status = resp.status_code
+    if not (200 <= status < 300):
+        snippet = _redact(body_snippet(resp), token)
+        detail = f"：{snippet}" if snippet else ""
+        return None, f"请求失败（HTTP {status}）{detail}"
     payload = safe_json(resp)
     if payload is None:
         snippet = _redact(body_snippet(resp), token)
-        return None, f"响应不是 JSON（HTTP {resp.status_code}）：{snippet}"
+        return None, f"响应不是 JSON（HTTP {status}）：{snippet}"
     return payload, ""
 
 

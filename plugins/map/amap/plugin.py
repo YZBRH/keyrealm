@@ -8,10 +8,12 @@
   ``USERKEY_PLAT_NOMATCH``（10009）恰恰说明 **Key 存在、只是绑给了别的平台**；
   ``INVALID_USER_KEY``（10001）才是「不存在或已过期」。
 
-高德 Web 服务接口一律是 **HTTP 200 + body 内判定**：业务结果放在 ``status`` / ``info`` /
-``infocode`` 里，HTTP 状态码只有网络层含义。因此这里不按状态码判成败——``status`` 为
-``"1"`` 表示调用成功，``"0"`` 表示失败，原因看 ``info``（英文标识）与 ``infocode``
-（数字码，仅供展示与核对）。
+高德 Web 服务接口正常时是 **HTTP 200 + body 内判定**：业务结果放在 ``status`` / ``info`` /
+``infocode`` 里。高德契约中 ``status`` 为字符串 ``"1"`` 表示调用成功、``"0"`` 表示失败
+（失败原因看 ``info`` 英文标识与 ``infocode`` 数字码）。但 HTTP 层同样要校验：非 2xx 一律
+不得判成功（5xx 恒为 error；4xx 只有响应体给出明确的 invalid 证据才 invalid，裸 401/403
+判 error）。``status`` 只接受契约内的形状——表示失败的整数 ``0`` / 字符串 ``"0"``，以及表示
+成功的字符串 ``"1"``；布尔 / 浮点 / 整数 ``1`` 等异常形状一律视为「无法确认」，不得当成成功。
 
 ``key`` 出现在 **query string** 中（高德的固定设计，无法改到 Header），所以异常路径只回显
 已知错误标识的中文映射、未知标识回显 ``info`` 原文，**绝不拼接异常对象自身的文本**——那会
@@ -101,10 +103,31 @@ def _explain(payload: dict) -> str:
     return f"高德返回 {info or '未知错误'}{suffix}"
 
 
+def _status_state(payload: dict) -> bool | None:
+    """按高德契约解析 ``status``：字符串 ``"1"`` = 成功，``0`` / ``"0"`` = 失败。
+
+    布尔、浮点、整数 ``1`` 等非契约形状一律返回 ``None``（无法确认），
+    避免 ``False == 0``、``0.0 == 0`` 之类的隐式相等把异常响应当成业务结果。
+    """
+    raw = payload.get("status")
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, str):
+        text = raw.strip()
+        if text == "1":
+            return True
+        if text == "0":
+            return False
+        return None
+    if isinstance(raw, int):
+        return False if raw == 0 else None
+    return None
+
+
 def _call(client, path: str, key: str, **params):
     """调用一个高德 Web 服务接口，返回 ``(payload, error, verdict)``。
 
-    成功时 ``payload`` 是完整响应体（含业务字段）、``error`` 为空、``verdict`` 为空；
+    成功必须同时满足：HTTP 2xx + ``status`` 为契约中的成功形状（字符串 ``"1"``）。
     失败时 ``payload`` 为 None，``error`` 可直接展示，``verdict`` 用于回到 VerifyResult。
     """
     query = {"key": key}
@@ -114,12 +137,33 @@ def _call(client, path: str, key: str, **params):
             query[name] = text
     resp = client.get(f"{BASE}{path}", params=query)
     payload = safe_json(resp)
+    http_status = resp.status_code
     if not isinstance(payload, dict):
-        return None, f"响应无法解析（HTTP {resp.status_code}）", "error"
-    if str(payload.get("status")) == "1":
+        return None, f"响应无法解析（HTTP {http_status}）", "error"
+
+    state = _status_state(payload)
+    http_ok = 200 <= http_status < 300
+    if http_ok and state is True:
         return payload, "", ""
+
+    # 非 2xx：5xx / 裸 4xx 一律 error；仅 4xx 且响应体给出明确的 invalid 证据才 invalid。
+    if not http_ok:
+        if 400 <= http_status < 500:
+            info = str(payload.get("info") or "").strip()
+            if state is False and _INFO.get(info, ("error", ""))[0] == "invalid":
+                return None, _explain(payload), "invalid"
+        return None, f"无法确认凭证状态（HTTP {http_status}）", "error"
+
+    # HTTP 2xx 但 status 不是可识别的确认形状。
+    if state is None:
+        return None, "无法确认业务状态（status 缺失或类型异常）", "error"
+
     info = str(payload.get("info") or "").strip()
-    return None, _explain(payload), _INFO.get(info, ("error", ""))[0]
+    verdict = _INFO.get(info, ("error", ""))[0]
+    if verdict == "valid":
+        # status 明确表示失败、info 却回 OK：二者矛盾，不判 valid。
+        verdict = "error"
+    return None, _explain(payload), verdict
 
 
 # ── Key 平台 ─────────────────────────────────────────────
@@ -149,11 +193,30 @@ def _probe(client, key: str):
     """
     resp = client.get(f"{BASE}/v3/ip", params={"key": key})
     payload = safe_json(resp)
+    http_status = resp.status_code
     if not isinstance(payload, dict):
-        return None, f"响应无法解析（HTTP {resp.status_code}）", ""
-    if str(payload.get("status")) == "1":
+        return None, f"响应无法解析（HTTP {http_status}）", ""
+
+    state = _status_state(payload)
+    http_ok = 200 <= http_status < 300
+    if http_ok and state is True:
         return payload, "", "OK"
+
+    if not http_ok:
+        # 非 2xx 不得判成功；仅 4xx + 明确 invalid 证据才把 info 透给 verify。
+        if 400 <= http_status < 500:
+            info = str(payload.get("info") or "").strip()
+            if state is False and _INFO.get(info, ("error", ""))[0] == "invalid":
+                return None, _explain(payload), info
+        return None, f"无法确认凭证状态（HTTP {http_status}）", ""
+
+    if state is None:
+        return None, "无法确认业务状态（status 缺失或类型异常）", ""
+
     info = str(payload.get("info") or "").strip()
+    if _INFO.get(info, ("error", ""))[0] == "valid":
+        # status 明确表示失败、info 却回 OK：不把矛盾响应当成功证据。
+        return None, "无法确认业务状态（status 与 info 不一致）", ""
     return None, _explain(payload), info
 
 

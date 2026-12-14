@@ -1,9 +1,9 @@
 {
   "name": "HuggingFace",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "credential_type": "dev_huggingface",
   "author": "Keyrealm",
-  "description": "验证 HuggingFace 访问令牌有效性",
+  "description": "验证 HuggingFace 访问令牌有效性，可查看账号、模型、数据集与 Spaces",
   "icon": "logo.svg",
   "fields": [
     {

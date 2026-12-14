@@ -1,6 +1,6 @@
 {
   "name": "月之暗面 Moonshot",
-  "version": "1.0.1",
+  "version": "1.0.4",
   "credential_type": "llm_moonshot",
   "author": "Keyrealm",
   "description": "验证 月之暗面 Moonshot API Key 有效性，支持余额查询",

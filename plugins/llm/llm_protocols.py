@@ -92,6 +92,11 @@ def _anthropic_root(base_url: str) -> str:
 
 # ── 简单对话 ─────────────────────────────────────────────
 
+def _is_integer_zero(value) -> bool:
+    """业务码是否为**整数** 0（排除 bool 与 float；Python 里 ``False == 0``）。"""
+    return isinstance(value, int) and not isinstance(value, bool) and value == 0
+
+
 # Gemini 的 400/404/429 里混着多种「模型层面不可用」的情况：项目退役、仅 Interactions API、
 # TTS 需要音频输出、免费层该模型配额为 0。统一成「鉴权或请求错误」会误导用户去查 Key。
 def _gemini_error_hint(status: int, payload, text: str) -> str:
@@ -176,11 +181,14 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list,
         # 它的业务错误**可以藏在 200 里**，只看 HTTP 状态码会漏判成成功——这里必须叠加判断。
         # （它的 4xx 又是**另一套**信封 `{"type":"error","error":{…}}`，数字码塞在 message 文本里。）
         base = payload.get("base_resp")
-        if isinstance(base, dict) and base.get("status_code") not in (0, None):
-            msg = str(base.get("status_msg") or "")
-            if is_insufficient_balance(msg):      # 1008 余额不足
-                return {"ok": False, "error": f"账户欠费或无可用额度（{msg}）"}
-            return {"ok": False, "error": f"业务错误（{base.get('status_code')}）：{msg}"}
+        if isinstance(base, dict):
+            base_code = base.get("status_code")
+            # 业务码只认「整数 0」：bool（False == 0）与浮点 0.0 都不能当成功。
+            if base_code is not None and not _is_integer_zero(base_code):
+                msg = str(base.get("status_msg") or "")
+                if is_insufficient_balance(msg):      # 1008 余额不足
+                    return {"ok": False, "error": f"账户欠费或无可用额度（{msg}）"}
+                return {"ok": False, "error": f"业务错误（{base_code}）：{msg}"}
         if protocol == "gemini":
             candidates = payload.get("candidates")
             if isinstance(candidates, list) and candidates and isinstance(candidates[0], dict):
@@ -812,15 +820,35 @@ def probe_openai_responses(base_url: str, api_key: str, model: str,
     with make_client() as client:
         resp = _request_with_retry(client, "POST", url, headers=headers, json=body)
     status = resp.status_code
+    payload = safe_json(resp)
     snippet = body_snippet(resp)
+    # 5xx = 服务端故障，不能据此判 valid/invalid（也不能被欠费关键字带偏）。
+    if 500 <= status <= 599:
+        message = f"服务端故障 (HTTP {status})"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     if status == 200:
-        return VerifyResult(status="valid", message="凭证有效")
+        # 200 必须带 Responses 的成功结构（output 列表 / object=response / resp_ 身份）。
+        if isinstance(payload, dict) and _responses_success_shape(payload):
+            return VerifyResult(status="valid", message="凭证有效")
+        message = "Responses 端点返回了非预期内容（HTTP 200，缺少 output/id 等成功结构）"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     if status == 402 or is_insufficient_balance(snippet):
         return VerifyResult(status="valid", message="凭证有效，但账户欠费或无可用额度")
     if is_subscription_missing(snippet):
         return VerifyResult(status="valid", message="凭证有效，但无可用订阅/套餐")
     if status in (401, 403):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        # 裸 401/403 更可能来自 WAF/代理；有明确鉴权证据才判 invalid。
+        if _credential_invalid_evidence(payload, snippet):
+            return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
+                   f"可能来自 WAF/代理或上游异常")
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     if status == 400 and "model" in snippet.lower():
         return VerifyResult(
             status="error",
@@ -934,6 +962,102 @@ def _is_auth_failure_text(text: str) -> bool:
     return any(phrase in lowered for phrase in _AUTH_FAILURE_MESSAGES)
 
 
+# 4xx 响应体里**明确指向凭据本身无效**的证据（大小写不敏感）。
+# 只收两类：
+#   1) 机器可读错误码：``invalid_api_key`` / ``invalid_client`` / ``invalid_token`` /
+#      ``invalid_grant`` / ``unauthorized_client`` / ``authentication_error`` 等；
+#   2) 明确点名 API Key 的固定错误文案（如 relay 的 ``Incorrect API key provided``）。
+# 不收泛化的认证状态词 / 自然语言短语（``unauthorized`` / ``unauthenticated`` /
+# ``authentication failed`` / ``invalid credentials`` / ``token expired`` /
+# ``forbidden`` 等）：WAF、反向代理与通用网关都会这么写，裸 401/403 据此判
+# invalid 是假红（比漏报更坑人）。
+_CREDENTIAL_INVALID_MARKERS = (
+    "invalid_api_key",
+    "invalid api key",
+    "api key not valid",
+    "please pass a valid api key",
+    "incorrect api key",
+    "api key is invalid",
+    "invalid_iam_token",
+    "invalid_client",
+    "invalid_credentials",
+    "invalid_token",
+    "token_expired",
+    "authentication_error",
+    "invalid_grant",
+    "unauthorized_client",
+)
+
+
+def _collect_json_strings(value) -> list[str]:
+    """递归收集解析后 JSON 结构中的所有字符串**值**（dict / list 都下钻）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_json_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_json_strings(item))
+    return out
+
+
+def _credential_invalid_evidence(payload, snippet: str) -> bool:
+    """4xx 响应体是否**明确**指向凭据无效。
+
+    - 可解析的 JSON：递归收集其中所有字符串值（含顶层 ``error`` 字符串、嵌套
+      list/dict 内的错误码与文案），查找机器可读错误码 / 明确点名 API Key 的文案；
+      泛化的 ``unauthorized`` / ``unauthenticated`` 等自然语言不算证据；
+    - 非 JSON（HTML / 纯文本）：只接受 ``invalid_api_key`` / ``invalid_client`` 这类
+      不可能出现在普通 WAF 页面上的短语。
+
+    空正文、只有状态码的裸 401/403 一律**不算**证据，交由调用方判 error。
+    """
+    if isinstance(payload, (dict, list)):
+        text = " ".join(_collect_json_strings(payload)).lower()
+        return any(marker in text for marker in _CREDENTIAL_INVALID_MARKERS)
+    lowered = (snippet or "").lower()
+    return any(marker in lowered for marker in (
+        "invalid_api_key", "invalid_client", "invalid_token", "invalid_credentials",
+    ))
+
+
+def _models_success_shape(payload) -> bool:
+    """GET /models 类探针的预期成功结构：含 ``data`` 或 ``models`` 列表。"""
+    if not isinstance(payload, dict):
+        return False
+    return (isinstance(payload.get("data"), list)
+            or isinstance(payload.get("models"), list))
+
+
+def _chat_success_shape(payload) -> bool:
+    """对话探针的预期成功结构（OpenAI ``choices`` / Anthropic ``content``）。"""
+    if not isinstance(payload, dict):
+        return False
+    choices = payload.get("choices")
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        return True
+    # Anthropic /v1/messages：content 块列表，或 type=message / msg_ 身份字段
+    content = payload.get("content")
+    if isinstance(content, list) and content:
+        return True
+    if str(payload.get("type") or "").lower() == "message":
+        return True
+    return str(payload.get("id") or "").startswith("msg_")
+
+
+def _responses_success_shape(payload) -> bool:
+    """OpenAI Responses 探针的预期成功结构：``output`` 列表 / response 身份字段。"""
+    if not isinstance(payload, dict):
+        return False
+    if isinstance(payload.get("output"), list):
+        return True
+    if str(payload.get("object") or "").lower() == "response":
+        return True
+    return str(payload.get("id") or "").startswith("resp_")
+
+
 def _business_auth_error(payload) -> str:
     """从 HTTP 200 的正文里识别鉴权失败；无鉴权语义返回空串。"""
     if not isinstance(payload, dict):
@@ -983,7 +1107,20 @@ def _interpret_simple(resp: httpx.Response) -> VerifyResult:
                 status="invalid",
                 message=f"凭证无效（HTTP 200 但业务返回鉴权失败）：{auth_error}",
             )
+        # 200 不等于成功：必须看到预期的模型列表结构。HTML / `{}` / `{"success":false}`
+        # / `{"error":"…"}` 都是上游异常或网关拦截，不能判 valid。
+        if not _models_success_shape(payload):
+            message = "验证端点返回了非预期内容（HTTP 200，缺少模型列表 data/models）"
+            if snippet:
+                message = f"{message}: {snippet}"
+            return VerifyResult(status="error", message=message)
         return VerifyResult(status="valid", message="凭证有效", account_info=_extract_account_info(payload))
+    # 5xx 一律是服务端故障：不能再被「欠费 / 订阅」等关键字引向 valid 或 invalid。
+    if 500 <= status <= 599:
+        message = f"服务端故障 (HTTP {status})"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     # 402 / 欠费 / 额度不足：Key 已被识别，只是账户不能继续用。
     # 这一步必须放在 401/403 之前：部分中转站把欠费也包在 403 里。
     if status == 402 or is_insufficient_balance(snippet):
@@ -995,11 +1132,16 @@ def _interpret_simple(resp: httpx.Response) -> VerifyResult:
     if is_subscription_missing(snippet):
         return VerifyResult(status="valid", message="凭证有效，但无可用订阅/套餐")
     if status in (401, 403):
-        # **403 不一定是密钥的错**——一律判「凭证无效」是**假红**，比漏报更坑人。已核实的两个：
-        #   方舟   ：403 `AccountOverdueError` / `OperationDenied.ServiceOverdue`（账户欠费）
-        #   百炼   ：403 `AllocationQuota.FreeTierOnly`（免费额度用尽，需认证并充值）
-        # 先读响应体，认得出欠费就报「有效 + 账户欠费」，认不出才当无效。
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        # **裸 401/403 不能判 invalid**：WAF / 反向代理 / 上游故障都会回这两个码。
+        # 只有响应体明确指向凭据无效（invalid_api_key / invalid_client / invalid_token
+        # 等机器可读码）才是 invalid；泛化的 unauthorized 等文案认不出，归 error。
+        if _credential_invalid_evidence(payload, snippet):
+            return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
+                   f"可能来自 WAF/代理或上游异常")
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     if status == 400 and _is_auth_failure_text(snippet):
         # 兼容接口 / 部分厂商用 400 回鉴权失败（如 "Please pass a valid API key"、
         # 百度千帆 "invalid_iam_token"）。这些是 Key 本身无效，不是「无法确认」。
@@ -1055,14 +1197,27 @@ def _interpret_chat(resp: httpx.Response) -> VerifyResult:
                 status="invalid",
                 message=f"凭证无效（HTTP 200 但业务返回鉴权失败）：{auth_error}",
             )
+        # 200 必须带预期的对话成功结构；HTML / `{}` / 业务失败信封一律 error。
+        if not _chat_success_shape(payload):
+            message = "对话端点返回了非预期内容（HTTP 200，缺少 choices/content 等成功结构）"
+            if snippet:
+                message = f"{message}: {snippet}"
+            return VerifyResult(status="error", message=message)
         return VerifyResult(status="valid", message="凭证有效", account_info=_extract_account_info(payload))
+    # 5xx 一律服务端故障，不参与 valid/invalid 判定。
+    if 500 <= status <= 599:
+        message = f"服务端故障 (HTTP {status})"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     # 400 不一定是「密钥有问题」。智谱那批码说明**密钥有效、是请求本身被拒**
     # （模型名写错 / 接口下线 / prompt 超长 / 内容被审核），报成「无法确认凭证状态」
     # 会把用户往「是不是 key 填错了」的方向引 —— 那是**假异常**。
     code = _error_code(payload)
     if status == 400 and code in _REQUEST_LEVEL_CODES:
         return VerifyResult(status="valid", message=f"凭证有效，但请求被拒（{code}）：{snippet}")
-    if status == 400 and _is_auth_failure_text(snippet):
+    if status == 400 and (_is_auth_failure_text(snippet)
+                          or _credential_invalid_evidence(payload, snippet)):
         # 与 `_interpret_simple` 同一套 400 鉴权文案（兼容接口 / 百度千帆等）。
         return VerifyResult(
             status="invalid",
@@ -1071,13 +1226,17 @@ def _interpret_chat(resp: httpx.Response) -> VerifyResult:
     if is_subscription_missing(snippet):
         return VerifyResult(status="valid", message="凭证有效，但无可用订阅/套餐")
     if status in (401, 403):
-        # **403 不一定是密钥的错**——一律判「凭证无效」是**假红**，比漏报更坑人。已核实的两个：
-        #   方舟   ：403 `AccountOverdueError` / `OperationDenied.ServiceOverdue`（账户欠费）
-        #   百炼   ：403 `AllocationQuota.FreeTierOnly`（免费额度用尽，需认证并充值）
-        # 先读响应体，认得出欠费就报「有效 + 账户欠费」，认不出才当无效。
+        # 先读响应体，认得出欠费就报「有效 + 账户欠费」；否则只有明确证据才 invalid，
+        # 裸 401/403 一律 error（WAF / 代理 / 上游故障都可能）。
         if is_insufficient_balance(body_snippet(resp)):
             return VerifyResult(status="valid", message="凭证有效，但账户欠费或无可用额度")
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        if _credential_invalid_evidence(payload, snippet):
+            return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
+                   f"可能来自 WAF/代理或上游异常")
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     if status == 429:
         if is_insufficient_balance(snippet):
             # 欠费不算失效：密钥本身有效，仅账户余额不足

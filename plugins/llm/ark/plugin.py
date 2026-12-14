@@ -22,6 +22,8 @@
 """
 from __future__ import annotations
 
+from typing import Optional
+
 from backend.plugin_sdk import VerifyResult, guarded, log
 from llm_common import probe_requested, quota_unknown
 from llm_protocols import (probe_openai_models, chat_completion, model_items,
