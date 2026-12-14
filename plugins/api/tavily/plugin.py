@@ -7,6 +7,8 @@
   （`account.plan_usage / plan_limit`）。查不到就不显示——不猜。
 
 参考文档：https://docs.tavily.com/documentation/api-reference/endpoint/search
+参考文档：https://docs.tavily.com/documentation/api-reference/endpoint/extract
+参考文档：https://docs.tavily.com/documentation/api-reference/endpoint/map
 """
 
 from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
@@ -57,6 +59,11 @@ def _fetch_usage(base_url: str, api_key: str) -> dict | None:
         return None
 
 
+def _search_payload(payload) -> bool:
+    """Tavily 搜索响应形状：JSON 对象且 ``results`` 为列表。"""
+    return isinstance(payload, dict) and isinstance(payload.get("results"), list)
+
+
 def _verify_tavily(base_url: str, api_key: str) -> VerifyResult:
     url = base_url.rstrip("/") + "/search"
     with make_client() as client:
@@ -66,17 +73,45 @@ def _verify_tavily(base_url: str, api_key: str) -> VerifyResult:
             json={"query": "hello", "max_results": 1},
         )
     status = resp.status_code
-    if status == 200:
+    # 判定以 HTTP 状态优先：非 2xx 绝不判 valid（429 也不能证明凭据有效）。
+    # 但 432/433 是上游「Key 已接受、额度用尽」的明确语义（与 Firecrawl 402 一致），
+    # 凭据本身仍然有效，只把额度原因写进提示。
+    if not (200 <= status < 300):
+        if status == 432:
+            return VerifyResult(
+                status="valid",
+                message="凭证有效，但计划额度已用尽（HTTP 432）；额度重置或升级套餐后即可正常调用",
+            )
+        if status == 433:
+            return VerifyResult(
+                status="valid",
+                message="凭证有效，但 PAYGO 额度已用尽（HTTP 433）；充值或调整用量上限后即可正常调用",
+            )
+        if status == 401:
+            return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        # 裸 403 没有业务码 / JSON 证据：有效 Key 也可能被 WAF / 代理拦截，不能判无效。
+        if status == 403:
+            message = (
+                "无法确认凭证状态 (HTTP 403)：有效 Key 也可能被 WAF/代理拦截，"
+                "不能据此判定无效"
+            )
+            snippet = body_snippet(resp)
+            if snippet:
+                message = f"{message}：{snippet}"
+            return VerifyResult(status="error", message=message)
+        return _unconfirmed(status, body_snippet(resp))
+
+    payload = safe_json(resp)
+    if not _search_payload(payload):
         return VerifyResult(
-            status="valid",
-            message="凭证有效",
-            account_info=_fetch_usage(base_url, api_key),
+            status="error",
+            message=f"响应不是预期的 JSON 结构（HTTP {status}），无法确认凭证状态",
         )
-    if status in (401, 403):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
-    if status == 429:
-        return VerifyResult(status="valid", message="凭证有效，但触发速率限制 (HTTP 429)")
-    return _unconfirmed(status, body_snippet(resp))
+    return VerifyResult(
+        status="valid",
+        message="凭证有效",
+        account_info=_fetch_usage(base_url, api_key),
+    )
 
 
 def validate(data):
@@ -113,7 +148,7 @@ def verify(data):
     return _verify_tavily(base_url, api_key)
 
 
-# ── 可选操作：执行搜索 ──────────────────────────────────
+# ── 可选操作：搜索 / 网页抽取 / 站点地图 ────────────────
 
 def _as_count(value, default: int = 5, low: int = 1, high: int = 20) -> int:
     """条数兼容 int / 数字字符串；非法或越界时回落默认值。"""
@@ -124,66 +159,199 @@ def _as_count(value, default: int = 5, low: int = 1, high: int = 20) -> int:
     return max(low, min(count, high))
 
 
+def _as_depth(value, default: int = 1, high: int = 5) -> int:
+    """站点地图深度：1–5；非法时回落默认值。"""
+    try:
+        depth = int(str(value).strip())
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(depth, high))
+
+
+def _post(base_url: str, api_key: str, path: str, body: dict):
+    with make_client() as client:
+        return client.post(
+            base_url.rstrip("/") + path,
+            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            json=body,
+        )
+
+
 def actions(data):
-    """声明可用操作（凭据含 api_key 时提供搜索）。"""
+    """声明可用操作（凭据含 api_key 时提供搜索 / 抽取 / 站点地图）。"""
     data = data or {}
     if not (data.get("api_key") or "").strip():
         return []
-    return [{
-        "id": "search",
-        "name": "执行搜索",
-        "kind": "form",
-        "submit": "搜索",
-        "fields": [
-            {"key": "query", "label": "搜索词", "type": "text",
-             "placeholder": "例如：latest AI news", "required": True},
-            {"key": "max_results", "label": "结果条数", "type": "text", "default": "5"},
-        ],
-    }]
+    return [
+        {
+            "id": "search",
+            "name": "执行搜索",
+            "kind": "form",
+            "group": "查看",
+            "order": 10,
+            "submit": "搜索",
+            "description": "搜索网页并列出标题 / 链接 / 摘要（每次调用消耗 Tavily 额度）",
+            "fields": [
+                {"key": "query", "label": "搜索词", "type": "text",
+                 "placeholder": "例如：latest AI news", "required": True},
+                {"key": "max_results", "label": "结果条数（1–20）", "type": "text", "default": "5"},
+            ],
+        },
+        {
+            "id": "extract",
+            "name": "网页抽取",
+            "kind": "form",
+            "group": "查看",
+            "order": 20,
+            "submit": "抽取",
+            "description": "抽取单个网页的正文内容（每次调用消耗 Tavily 额度）",
+            "fields": [
+                {"key": "url", "label": "网页 URL", "type": "text",
+                 "placeholder": "https://example.com", "required": True},
+            ],
+        },
+        {
+            "id": "map",
+            "name": "站点地图",
+            "kind": "list",
+            "group": "查看",
+            "order": 30,
+            "submit": "获取",
+            "description": "从站点根地址发现页面链接（每次调用消耗 Tavily 额度）",
+            "fields": [
+                {"key": "url", "label": "站点 URL", "type": "text",
+                 "placeholder": "https://docs.example.com", "required": True},
+                {"key": "max_depth", "label": "最大深度（1–5，可留空）", "type": "text", "default": ""},
+            ],
+            "columns": [{"key": "url", "label": "URL", "mono": True}],
+            "empty_text": "未发现页面链接",
+        },
+    ]
+
+
+def _search(base_url: str, api_key: str, query: str, max_results: int) -> dict:
+    resp = _post(base_url, api_key, "/search",
+                 {"query": query, "max_results": max_results})
+    if not (200 <= resp.status_code < 300):
+        return {"ok": False, "error": f"搜索失败（HTTP {resp.status_code}）"}
+
+    payload = safe_json(resp)
+    if not _search_payload(payload):
+        return {"ok": False,
+                "error": f"搜索失败：响应不是预期的 JSON 结构（HTTP {resp.status_code}）"}
+    results = payload.get("results")
+    results = results if isinstance(results, list) else []
+    lines = [f"「{query}」共返回 {len(results)} 条结果：", ""]
+    for index, item in enumerate(results, 1):
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title", "")).strip() or "(无标题)"
+        url = str(item.get("url", "")).strip()
+        content = " ".join(str(item.get("content", "")).split())[:200]
+        lines.append(f"{index}. {title}")
+        if url:
+            lines.append(f"   {url}")
+        if content:
+            lines.append(f"   {content}")
+    return {"ok": True, "output": "\n".join(lines)}
+
+
+def _extract(base_url: str, api_key: str, target: str) -> dict:
+    resp = _post(base_url, api_key, "/extract", {"urls": [target]})
+    if not (200 <= resp.status_code < 300):
+        return {"ok": False, "error": f"抽取失败（HTTP {resp.status_code}）"}
+
+    payload = safe_json(resp)
+    if not (isinstance(payload, dict) and (
+            isinstance(payload.get("results"), list)
+            or isinstance(payload.get("failed_results"), list))):
+        return {"ok": False,
+                "error": f"抽取失败：响应不是预期的 JSON 结构（HTTP {resp.status_code}）"}
+    results = payload.get("results")
+    results = results if isinstance(results, list) else []
+    failed = payload.get("failed_results")
+    failed = failed if isinstance(failed, list) else []
+
+    lines = []
+    for index, item in enumerate(results, 1):
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or target).strip()
+        raw = str(item.get("raw_content") or "").strip()
+        lines.append(f"{index}. {url}")
+        if raw:
+            lines.append(raw[:1500])
+        lines.append("")
+    if not results:
+        if failed:
+            first = failed[0] if isinstance(failed[0], dict) else {}
+            reason = str(first.get("error") or "抽取失败").strip()
+            return {"ok": False, "error": f"抽取失败：{reason}"}
+        return {"ok": True, "output": "未取到抽取内容"}
+    if failed:
+        lines.append("以下 URL 抽取失败：")
+        for item in failed:
+            if isinstance(item, dict):
+                url = str(item.get("url") or "").strip()
+                reason = str(item.get("error") or "").strip()
+                lines.append(f"- {url} {reason}".rstrip())
+    return {"ok": True, "output": "\n".join(lines).rstrip()}
+
+
+def _map(base_url: str, api_key: str, target: str, max_depth) -> dict:
+    body = {"url": target}
+    if max_depth is not None and str(max_depth).strip():
+        body["max_depth"] = _as_depth(max_depth)
+    resp = _post(base_url, api_key, "/map", body)
+    if not (200 <= resp.status_code < 300):
+        return {"ok": False, "error": f"获取站点地图失败（HTTP {resp.status_code}）"}
+
+    payload = safe_json(resp)
+    if not (isinstance(payload, dict) and isinstance(payload.get("results"), list)):
+        return {"ok": False,
+                "error": f"获取站点地图失败：响应不是预期的 JSON 结构（HTTP {resp.status_code}）"}
+    results = payload.get("results")
+    results = results if isinstance(results, list) else []
+    rows = []
+    for item in results:
+        url = item if isinstance(item, str) else (
+            item.get("url") if isinstance(item, dict) else "")
+        url = str(url or "").strip()
+        if url:
+            rows.append({"url": url})
+    return {"ok": True, "rows": rows, "total": len(rows)}
 
 
 def run_action(action_id: str, params: dict, data: dict) -> dict:
-    """执行操作：调用 Tavily 搜索接口并列出来源（只读，不回显 API Key）。"""
+    """执行操作：搜索 / 网页抽取 / 站点地图（只读，不回显 API Key）。"""
     data = data or {}
     params = params or {}
     try:
-        if action_id != "search":
-            return {"ok": False, "error": "未知操作"}
-
         api_key = (data.get("api_key") or "").strip()
         if not api_key:
             return {"ok": False, "error": "缺少 API Key"}
-        query = (params.get("query") or "").strip()
-        if not query:
-            return {"ok": False, "error": "请填写搜索词"}
         base_url = (data.get("base_url") or "").strip() or DEFAULT_BASE_URL
-        max_results = _as_count(params.get("max_results"), 5, 1, 20)
 
-        with make_client() as client:
-            resp = client.post(
-                base_url.rstrip("/") + "/search",
-                headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-                json={"query": query, "max_results": max_results},
-            )
-        if resp.status_code != 200:
-            return {"ok": False, "error": f"搜索失败（HTTP {resp.status_code}）"}
+        if action_id == "search":
+            query = (params.get("query") or "").strip()
+            if not query:
+                return {"ok": False, "error": "请填写搜索词"}
+            max_results = _as_count(params.get("max_results"), 5, 1, 20)
+            return _search(base_url, api_key, query, max_results)
 
-        payload = safe_json(resp) or {}
-        results = payload.get("results")
-        results = results if isinstance(results, list) else []
-        lines = [f"「{query}」共返回 {len(results)} 条结果：", ""]
-        for index, item in enumerate(results, 1):
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title", "")).strip() or "(无标题)"
-            url = str(item.get("url", "")).strip()
-            content = " ".join(str(item.get("content", "")).split())[:200]
-            lines.append(f"{index}. {title}")
-            if url:
-                lines.append(f"   {url}")
-            if content:
-                lines.append(f"   {content}")
-        return {"ok": True, "output": "\n".join(lines)}
+        if action_id == "extract":
+            target = (params.get("url") or "").strip()
+            if not target:
+                return {"ok": False, "error": "请填写网页 URL"}
+            return _extract(base_url, api_key, target)
+
+        if action_id == "map":
+            target = (params.get("url") or "").strip()
+            if not target:
+                return {"ok": False, "error": "请填写站点 URL"}
+            return _map(base_url, api_key, target, params.get("max_depth"))
+
+        return {"ok": False, "error": "未知操作"}
     except Exception as exc:  # noqa: BLE001 - 操作边界兜底
         return {"ok": False, "error": f"执行异常：{type(exc).__name__}"}
 

@@ -40,6 +40,24 @@ DISPLAY_FIELD = "api_key"
 # 401/403 之外的「令牌本身不成立」判定：Dify 用 code=unauthorized / access_denied 表达
 INVALID_CODES = {"unauthorized", "access_denied", "invalid_token"}
 
+# /parameters 正常回包至少会带其中一项；HTML / {} / 陌生 JSON 都不算预期形状。
+_PARAM_SHAPE_KEYS = {
+    "user_input_form", "suggested_questions", "opening_statement",
+    "file_upload", "system_parameters",
+}
+
+# /info 正常回包是「应用对象」，至少会带其中一项；HTML / {} / 错误信封都不带这些键。
+_INFO_SHAPE_KEYS = {
+    "name", "mode", "author_name", "description", "tags",
+    "icon", "icon_background", "use_icon",
+}
+
+# 业务 code 的「成功」值；其余非空 code（如 unauthorized）一律按业务错误处理。
+_SUCCESS_CODES = {"", "0", "ok", "success", "200"}
+
+# 2xx 但回包不是端点预期结构时的统一提示（WAF / 门户页 / 代理都会造成这种回包）。
+_BAD_SHAPE = "响应不是预期的 Dify JSON（可能被 WAF/门户拦截）"
+
 # Dify 用 user 区分「终端用户」——会话、消息、文件都挂在它下面。
 # 插件没有终端用户这个概念，给一个固定值即可（换值会另起一批会话，没必要）。
 END_USER = "keyrealm"
@@ -111,6 +129,24 @@ def _summarize(payload: dict) -> tuple[str, dict]:
     return "，".join(parts), info
 
 
+def _business_error(payload: dict) -> str:
+    """回包里的业务 code 若是错误值，返回可读说明；否则返回空串。
+
+    Dify（以及前置 WAF / 门户）可能用 HTTP 200 包一层 ``{"code": "...", "message": "..."}``，
+    光看状态码会把它当成功，必须显式识别。
+    """
+    code = str(payload.get("code") or "").strip()
+    if code and code.lower() not in _SUCCESS_CODES:
+        detail = str(payload.get("message") or "").strip()
+        return f"业务错误 {code}" + (f"：{detail}" if detail else "")
+    return ""
+
+
+def _shape_failure(detail: str = "") -> dict:
+    """2xx 回包不是端点预期结构时的统一失败结果。"""
+    return {"ok": False, "error": f"{_BAD_SHAPE}：{detail}" if detail else _BAD_SHAPE}
+
+
 def _get_info(base_url: str, api_key: str) -> tuple[int, dict]:
     """``GET /info``，返回 ``(HTTP 状态码, 回包 dict)``。
 
@@ -154,10 +190,28 @@ def _verify_dify(base_url: str, api_key: str) -> VerifyResult:
         resp = client.get(url, headers=_auth_headers(api_key))
 
     status = resp.status_code
-    payload = safe_json(resp) or {}
+    payload = safe_json(resp)
+
+    if status >= 500:
+        return VerifyResult(
+            status="error",
+            message=f"服务端错误 (HTTP {status})，无法判定 API Key",
+        )
 
     if status == 200:
-        message, info = _summarize(payload if isinstance(payload, dict) else {})
+        if not isinstance(payload, dict) or not payload:
+            return VerifyResult(
+                status="error",
+                message="HTTP 200 但回包不是预期的 JSON（可能是门户页或代理拦截），"
+                        "无法确认 API Key",
+            )
+        if not (_PARAM_SHAPE_KEYS & set(payload)):
+            return VerifyResult(
+                status="error",
+                message="HTTP 200 但回包缺少应用参数字段（不是预期的 Dify 响应），"
+                        "无法确认 API Key",
+            )
+        message, info = _summarize(payload)
         # 附加信息整块换成 /info 的结论；/info 打不通就保留上面那份旧信息（verify 不因此失败）
         account = _account_info(base_url, api_key)
         if account:
@@ -166,12 +220,20 @@ def _verify_dify(base_url: str, api_key: str) -> VerifyResult:
             info["base_url"] = base_url
         return VerifyResult(status="valid", message=message, account_info=info)
 
+    payload = payload or {}
     code = str(payload.get("code") or "").strip().lower()
     detail = str(payload.get("message") or "").strip()
-    if status in (401, 403) or code in INVALID_CODES:
+    # 只有 4xx + 明确错误码才判 invalid；裸 401/403 可能是 WAF / 代理，不能据此判失效。
+    if 400 <= status < 500 and code in INVALID_CODES:
         return VerifyResult(
             status="invalid",
             message=f"API Key 无效（HTTP {status}{'，' + detail if detail else ''}）",
+        )
+    if status in (401, 403):
+        return VerifyResult(
+            status="error",
+            message=f"请求被拒绝 (HTTP {status})，响应无明确凭据错误证据"
+                    f"（可能是 WAF / 代理拦截），无法判定 API Key",
         )
     if status == 404:
         return VerifyResult(
@@ -179,7 +241,10 @@ def _verify_dify(base_url: str, api_key: str) -> VerifyResult:
             message=f"Base URL 下找不到 /parameters（HTTP 404），请确认地址是否含版本前缀：{base_url}",
         )
     if status == 429:
-        return VerifyResult(status="valid", message="API Key 有效，但触发速率限制 (HTTP 429)")
+        return VerifyResult(
+            status="error",
+            message="API Key 可能有效，但触发速率限制 (HTTP 429)，暂时无法确认",
+        )
     return _unconfirmed(status, detail or body_snippet(resp))
 
 
@@ -384,8 +449,16 @@ def _http_failure(resp, label: str) -> dict:
     payload = safe_json(resp) or {}
     code = str(payload.get("code") or "").strip()
     detail = str(payload.get("message") or "").strip() or body_snippet(resp)
-    if resp.status_code in (401, 403) or code.lower() in INVALID_CODES:
+    if resp.status_code >= 500:
+        return {"ok": False, "error": f"{label}失败（HTTP {resp.status_code}），服务端错误"}
+    if 400 <= resp.status_code < 500 and code.lower() in INVALID_CODES:
         return {"ok": False, "error": f"API Key 无效或无权访问（HTTP {resp.status_code}）"}
+    if resp.status_code in (401, 403):
+        return {
+            "ok": False,
+            "error": f"{label}被拒绝（HTTP {resp.status_code}），响应无明确凭据错误证据"
+                     f"（可能是 WAF / 代理拦截）",
+        }
     tail = f"：{detail}" if detail else ""
     return {"ok": False, "error": f"{label}失败（HTTP {resp.status_code}）{tail}"}
 
@@ -401,12 +474,17 @@ def _run_app_info(base_url: str, api_key: str) -> dict:
     """``GET /info``：应用基本信息，摊成「字段 / 值」两列。"""
     with make_client() as client:
         resp = client.get(f"{base_url}/info", headers=_auth_headers(api_key))
-    if resp.status_code != 200:
+    if not (200 <= resp.status_code < 300):
         return _http_failure(resp, "获取应用信息")
 
-    payload = safe_json(resp) or {}
-    if not isinstance(payload, dict):
-        return {"ok": False, "error": "应用信息回包无法解析"}
+    payload = safe_json(resp)
+    if not isinstance(payload, dict) or not payload:
+        return _shape_failure()
+    business = _business_error(payload)
+    if business:
+        return _shape_failure(business)
+    if not (_INFO_SHAPE_KEYS & set(payload)):
+        return _shape_failure()
 
     tags = payload.get("tags")
     tag_text = "、".join(str(t) for t in tags if t) if isinstance(tags, list) else ""
@@ -427,12 +505,17 @@ def _run_app_parameters(base_url: str, api_key: str) -> dict:
     """``GET /parameters``：复用 ``_summarize`` 的产物，摊成「字段 / 值」两列。"""
     with make_client() as client:
         resp = client.get(f"{base_url}/parameters", headers=_auth_headers(api_key))
-    if resp.status_code != 200:
+    if not (200 <= resp.status_code < 300):
         return _http_failure(resp, "获取应用参数")
 
-    payload = safe_json(resp) or {}
-    if not isinstance(payload, dict):
-        return {"ok": False, "error": "应用参数回包无法解析"}
+    payload = safe_json(resp)
+    if not isinstance(payload, dict) or not payload:
+        return _shape_failure()
+    business = _business_error(payload)
+    if business:
+        return _shape_failure(business)
+    if not (_PARAM_SHAPE_KEYS & set(payload)):
+        return _shape_failure()
 
     _, info = _summarize(payload)
     rows = [

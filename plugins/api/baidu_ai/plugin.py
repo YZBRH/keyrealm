@@ -1,18 +1,23 @@
 """百度 AI 开放平台插件（plugins/api/ 类别）。
 
-支持两种认证方式：
+支持三种认证方式：
 
 - **API Key + Secret Key**：走百度 AI 开放平台 OAuth client_credentials 换取
   ``access_token``（约 30 天），只验证换取是否成功，不要求应用开通具体产品；
 - **直填 access_token**：跳过换 token，用内置只读探针接口确认 token 是否被接受
-  （与 AK/SK 模式一样不需要用户额外填写探针配置）。
+  （与 AK/SK 模式一样不需要用户额外填写探针配置）；
+- **千帆 v2（bce-v3）**：单 Bearer，``Authorization: Bearer bce-v3/ALTAK-.../...``，
+  用只读的模型列表接口 ``GET {base}/v2/models`` 验证。
 
 人脸库分组 / 成员作为「百度人脸」操作提供；「权限枚举」逐个只读探测常见产品，
 区分可用、无权限、额度受限与未知，供前端按 ``capabilities`` 隐藏用不了的菜单。
+千帆 v2 模式只提供只读的「模型列表」操作。
 
 参考文档：
 - OAuth: https://ai.baidu.com/ai-doc/REFERENCE/Ck3dwjhhu
 - 人脸: https://ai.baidu.com/ai-doc/FACE/ek37c1qiz
+- 千帆 v2 获取模型列表: https://cloud.baidu.com/doc/qianfan-api/s/Amwbl43sp
+- 千帆 v2 接入流程与鉴权: https://cloud.baidu.com/doc/qianfan-api/s/vmwbl43ut
 """
 from __future__ import annotations
 
@@ -20,18 +25,28 @@ from typing import Any, Optional
 
 import httpx
 
-from backend.plugin_sdk import VerifyResult, guarded, make_client, safe_json
+from backend.plugin_sdk import (
+    VerifyResult,
+    guarded,
+    make_client,
+    safe_json,
+)
 
 NAME = "百度 AI 开放平台"
 DEFAULT_BASE_URL = "https://aip.baidubce.com"
+DEFAULT_BCE_V3_BASE_URL = "https://qianfan.baidubce.com"
 
 MODE_AK_SK = "ak_sk"
 MODE_TOKEN = "access_token"
+MODE_BCE_V3 = "bce_v3"
 
 _FACE_GROUP_PATH = "/rest/2.0/face/v3/faceset/group/getlist"
 _FACE_USERS_PATH = "/rest/2.0/face/v3/faceset/group/getusers"
 _DEFAULT_PROBE_PATH = _FACE_GROUP_PATH
 _DEFAULT_PROBE_BODY = {"start": 0, "length": 1}
+
+# 千帆 v2 的只读模型列表接口（单 Bearer 鉴权）
+_BCE_V3_MODELS_PATH = "/v2/models"
 
 # 权限探测的单个请求超时（秒）：探测只为了给菜单/表格打标，不能让用户干等
 _PROBE_TIMEOUT = 6.0
@@ -42,12 +57,57 @@ _PROBE_DENIED = "denied"
 _PROBE_BAD_CRED = "bad_cred"
 _PROBE_QUOTA = "quota"
 _PROBE_BUSINESS = "business"   # token 已被接受，但请求参数/业务层报错
+_PROBE_SERVER = "server"       # HTTP 5xx：服务端故障，不能据此判凭据无效
 _PROBE_UNKNOWN = "unknown"
 
 # 110/111 明确是 token 无效/过期；100 的语义在部分文档里有歧义，暂不归入
 _TOKEN_BAD_CODES = {110, 111}
 _DENIED_CODES = {6, 14}        # 6=无权限访问数据；14=IAM 鉴权失败
 _QUOTA_CODES = {4, 17, 18, 19}  # 集群超限 / 日限额 / QPS 限额 / 总量限额
+
+# 非 2xx 响应里可判「凭据无效」的明确短语（大小写不敏感）。权限/作用域类措辞
+# （AccessDenied / forbidden / permission / scope）不算鉴权失败证据，避免假红。
+_PROBE_AUTH_FAIL_HINTS = (
+    "invalid access token",
+    "invalid_access_token",
+    "access token invalid",
+    "access token expired",
+    "token expired",
+    "invalid token",
+    "invalid_token",
+    "invalid iam token",
+    "invalid_iam_token",
+    "invalidaccesskeyid",
+    "invalid access key",
+    "invalid_access_key",
+    "invalid credential",
+    "invalid_credential",
+    "invalidcredential",
+    "invalid client",
+    "invalid_client",
+    "unknown client id",
+    "authentication failed",
+    "authentication error",
+    "not authenticated",
+)
+_PROBE_PERMISSION_HINTS = (
+    "access denied",
+    "accessdenied",
+    "forbidden",
+    "permission",
+    "scope",
+    "not authorized",
+    "权限",
+    "作用域",
+)
+
+
+def _probe_auth_failed_text(payload: dict) -> bool:
+    text = " ".join(str(payload.get(key) or "") for key in (
+        "error", "error_msg", "error_description", "message", "code")).lower()
+    if any(hint in text for hint in _PROBE_PERMISSION_HINTS):
+        return False
+    return any(hint in text for hint in _PROBE_AUTH_FAIL_HINTS)
 
 _PROBE_TARGETS = (
     ("face", "百度人脸", "list_face_groups", _FACE_GROUP_PATH, _DEFAULT_PROBE_BODY),
@@ -72,6 +132,14 @@ _USER_COLUMNS = [
 
 _FACE_ACTION_IDS = ("list_face_groups", "list_face_users")
 
+_MODEL_COLUMNS = [
+    {"key": "id", "label": "模型 ID", "mono": True},
+    {"key": "owned_by", "label": "所属组织"},
+    {"key": "type", "label": "类型"},
+    {"key": "status", "label": "状态", "type": "tag"},
+    {"key": "context_length", "label": "上下文长度", "type": "number"},
+]
+
 
 def _field(data: dict, key: str) -> str:
     return str((data or {}).get(key) or "").strip()
@@ -85,16 +153,28 @@ def _int_param(params: dict, key: str, default: int) -> int:
 
 
 def _base(data: dict) -> str:
-    return _field(data, "base_url").rstrip("/") or DEFAULT_BASE_URL
+    """当前模式的默认 Base URL。
+
+    bce_v3 模式走千帆 v2；表单里可能还留着旧平台的默认地址（``DEFAULT_BASE_URL``），
+    对 bce_v3 来说同样视为「未填写」，避免把千帆 Key 发到 aip 域名。
+    """
+    base = _field(data, "base_url").rstrip("/")
+    if _mode(data) == MODE_BCE_V3:
+        if not base or base == DEFAULT_BASE_URL:
+            return DEFAULT_BCE_V3_BASE_URL
+        return base
+    return base or DEFAULT_BASE_URL
 
 
 def _mode(data: dict) -> str:
     """认证方式；缺失/非法值一律回落老模式 ak_sk（旧凭据零迁移）。"""
     mode = _field(data, "auth_mode").lower()
-    return mode if mode in (MODE_AK_SK, MODE_TOKEN) else MODE_AK_SK
+    return mode if mode in (MODE_AK_SK, MODE_TOKEN, MODE_BCE_V3) else MODE_AK_SK
 
 
 def _has_credentials(data: dict) -> bool:
+    if _mode(data) == MODE_BCE_V3:
+        return bool(_field(data, "bce_v3_token"))
     if _mode(data) == MODE_TOKEN:
         return bool(_field(data, "access_token"))
     return bool(_field(data, "api_key")) and bool(_field(data, "secret_key"))
@@ -109,11 +189,15 @@ def validate(data: dict) -> list[str]:
         errors.append("Base URL 必须是 http(s) 地址")
 
     raw_mode = _field(data, "auth_mode").lower()
-    if raw_mode and raw_mode not in (MODE_AK_SK, MODE_TOKEN):
-        errors.append("密钥种类只能是 API Key + Secret Key 或 access_token")
+    if raw_mode and raw_mode not in (MODE_AK_SK, MODE_TOKEN, MODE_BCE_V3):
+        errors.append("密钥种类只能是 API Key + Secret Key、access_token 或千帆 v2 API Key（bce-v3）")
         return errors
 
-    if _mode(data) == MODE_TOKEN:
+    mode = _mode(data)
+    if mode == MODE_BCE_V3:
+        if not _field(data, "bce_v3_token"):
+            errors.append("密钥种类为千帆 v2 API Key 时必须填写 bce-v3 API Key")
+    elif mode == MODE_TOKEN:
         if not _field(data, "access_token"):
             errors.append("密钥种类为 access_token 时必须填写 access_token")
     else:
@@ -122,6 +206,47 @@ def validate(data: dict) -> list[str]:
         if not _field(data, "secret_key"):
             errors.append("Secret Key 不能为空")
     return errors
+
+
+# OAuth token 端点里可判「凭据被拒」的明确证据。只有这些短语才允许判 invalid；
+# 5xx 即使带 invalid_client 也按服务端故障处理（见 _get_access_token 的状态优先逻辑）。
+_OAUTH_AUTH_FAIL_HINTS = (
+    "invalid_client",
+    "invalid client",
+    "invalid_client_id",
+    "unknown client id",
+    "client authentication failed",
+    "invalid_grant",
+    "invalid grant",
+    "invalid_iam_token",
+    "invalid iam token",
+    "invalid_access_token",
+    "invalid access token",
+    "access token invalid",
+    "access token expired",
+    "token expired",
+    "invalid_token",
+    "invalid token",
+)
+
+
+def _oauth_auth_rejected(payload: dict) -> bool:
+    err = str(payload.get("error") or "")
+    desc = str(payload.get("error_description") or "")
+    code = str(payload.get("error_code") or "")
+    low = f"{err} {desc} {code}".lower().replace("-", "_")
+    # 权限/作用域语义（Invalid token scope 等）不是凭据失效证据。
+    if any(hint in low for hint in (
+            "scope", "permission", "access denied", "forbidden", "not authorized")):
+        return False
+    return any(hint in low for hint in _OAUTH_AUTH_FAIL_HINTS)
+
+
+def _oauth_error_detail(payload: Any) -> str:
+    """OAuth 错误体的可读说明；只取 error/error_description，绝不回显 token。"""
+    if isinstance(payload, dict):
+        return str(payload.get("error_description") or payload.get("error") or "").strip()
+    return ""
 
 
 def _token_error_text(payload: dict) -> str:
@@ -139,8 +264,10 @@ def _get_access_token(base_url: str, api_key: str,
                       secret_key: str) -> tuple[Optional[str], str, bool, int]:
     """OAuth 换取 access_token；返回 (token, error, rejected, expires_in)。
 
-    ``rejected=True`` 表示上游明确拒绝凭据（invalid_client 等），可判 invalid；
-    超时、网络错误与无法解析的响应都是 ``False``（判 error，不误伤凭据）。
+    成功必须同时满足 **HTTP 2xx + 非空 access_token**；非 2xx 一律不返回 token。
+    ``rejected=True`` 只表示上游给出了明确的凭据被拒证据（4xx 的 invalid_client 等），
+    此时可判 invalid；5xx、超时、网络错误、4xx 但无明确鉴权证据都返回 ``False``
+    （判 error，不误伤凭据）。
     """
     url = base_url.rstrip("/") + "/oauth/2.0/token"
     try:
@@ -159,16 +286,36 @@ def _get_access_token(base_url: str, api_key: str,
     except httpx.HTTPError as exc:
         return None, f"网络请求失败（{type(exc).__name__}）", False, 0
 
+    status = resp.status_code
     payload = safe_json(resp)
-    if isinstance(payload, dict) and payload.get("access_token"):
-        try:
-            ttl = int(payload.get("expires_in") or 0)
-        except (TypeError, ValueError):
-            ttl = 0
-        return str(payload["access_token"]), "", False, ttl
-    if isinstance(payload, dict) and payload.get("error"):
-        return None, _token_error_text(payload), True, 0
-    return None, f"换取 access_token 失败（HTTP {resp.status_code}）", False, 0
+    detail = _oauth_error_detail(payload)
+    suffix = f"：{detail}" if detail else ""
+
+    # 成功只认 2xx + 非空的字符串 access_token；非 2xx 的响应体即使带 token 也不采信。
+    if 200 <= status < 300:
+        token = payload.get("access_token") if isinstance(payload, dict) else None
+        if isinstance(token, str) and token.strip():
+            try:
+                ttl = int(payload.get("expires_in") or 0)
+            except (TypeError, ValueError):
+                ttl = 0
+            return token.strip(), "", False, ttl
+        # 2xx 却没有 token：只有明确鉴权失败证据才判 invalid，其余按异常响应处理。
+        if isinstance(payload, dict) and payload.get("error") and _oauth_auth_rejected(payload):
+            return None, _token_error_text(payload), True, 0
+        return None, f"换取 access_token 失败（HTTP {status}，响应缺少 access_token）{suffix}", False, 0
+
+    # 5xx 是服务端故障：先于错误体判断，绝不判 invalid（即使错误体写着 invalid_client）。
+    if status >= 500:
+        return None, f"百度 AI 服务端错误（HTTP {status}）{suffix}", False, 0
+
+    # 4xx：只有明确的 invalid_client / invalid_iam_token 等证据才允许判 invalid。
+    if 400 <= status < 500:
+        if isinstance(payload, dict) and payload.get("error") and _oauth_auth_rejected(payload):
+            return None, _token_error_text(payload), True, 0
+        return None, f"换取 access_token 失败（HTTP {status}）{suffix}", False, 0
+
+    return None, f"换取 access_token 失败（HTTP {status}）{suffix}", False, 0
 
 
 def _call_api(base_url: str, token: str, path: str,
@@ -195,29 +342,49 @@ def _call_api(base_url: str, token: str, path: str,
 
 
 def _classify(payload: Any, status_code: int) -> str:
-    """把 AIP 响应归成六态；拿不准时返回 unknown（调用方按 fail-open 处理）。"""
+    """把 AIP 响应归成七态；拿不准时返回 unknown（调用方按 fail-open 处理）。
+
+    **HTTP 状态优先**：
+    - 5xx 一律 ``server``（服务端故障，不能据此判凭据无效或有效）；
+    - 非 2xx 的业务码永远不能证明成功或受限，``error_code: 0`` 也不算 OK；
+    - ``denied`` / ``quota`` 只在 2xx 且业务码确实表明无权限/限额时返回，
+      这样 ``_verify_token`` 才不会把网关改写过的非 2xx 响应当成 valid；
+    - 非 2xx 只有明确的 token 失效证据（110/111 或 InvalidAccessKeyId /
+      InvalidCredential 等短语）才判 ``bad_cred``。
+    """
+    if status_code >= 500:
+        return _PROBE_SERVER
     if not isinstance(payload, dict):
         return _PROBE_UNKNOWN
     raw = payload.get("error_code")
     if raw is None:
-        if payload.get("error"):
-            return _PROBE_BAD_CRED
-        return _PROBE_OK
+        # 没有业务码：只有明确鉴权失败短语才判 bad_cred；普通 error 字段不构成证据。
+        return _PROBE_BAD_CRED if _probe_auth_failed_text(payload) else _PROBE_UNKNOWN
+    # Python 里 False == 0：布尔不是合法业务码，不能当成成功（int(False) == 0）。
+    if isinstance(raw, bool):
+        return _PROBE_UNKNOWN
     try:
         code = int(raw)
     except (TypeError, ValueError):
         return _PROBE_UNKNOWN
-    if code == 0:
-        return _PROBE_OK
+
+    if 200 <= status_code < 300:
+        if code == 0:
+            return _PROBE_OK
+        if code in _TOKEN_BAD_CODES:
+            return _PROBE_BAD_CRED
+        if code in _DENIED_CODES:
+            return _PROBE_DENIED
+        if code in _QUOTA_CODES:
+            return _PROBE_QUOTA
+        return _PROBE_BUSINESS
+
+    # 非 2xx：业务码不能映射为 denied/quota（那会让验证判 valid）。
     if code in _TOKEN_BAD_CODES:
         return _PROBE_BAD_CRED
-    if code in _DENIED_CODES:
-        return _PROBE_DENIED
-    if code in _QUOTA_CODES:
-        return _PROBE_QUOTA
-    if status_code in (401, 403):
-        return _PROBE_DENIED
-    return _PROBE_BUSINESS
+    if status_code in (401, 403) and _probe_auth_failed_text(payload):
+        return _PROBE_BAD_CRED
+    return _PROBE_UNKNOWN
 
 
 def _token_for(data: dict) -> tuple[Optional[str], str, bool, int]:
@@ -243,6 +410,8 @@ def _status_text(state: str, payload: Optional[dict]) -> str:
         return "可用（额度受限）"
     if state == _PROBE_BUSINESS:
         return "可用（业务错误）"
+    if state == _PROBE_SERVER:
+        return "服务端错误"
     return "未知"
 
 
@@ -261,6 +430,114 @@ def _detail_text(payload: Optional[dict], error: Optional[str]) -> str:
 def _action_error(payload: dict, state: str) -> str:
     """操作失败提示：只拼错误码/错误信息，绝不回显 token / API Key。"""
     return f"{_status_text(state, payload)}：{_detail_text(payload, None) or '请求失败'}"
+
+
+def _bce_v3_models_request(token: str, base: str) -> tuple[Optional[dict], int, Optional[str]]:
+    """GET {base}/v2/models（只读）；返回 (payload, status_code, error)。"""
+    url = base.rstrip("/") + _BCE_V3_MODELS_PATH
+    try:
+        with make_client(request_timeout=_PROBE_TIMEOUT) as client:
+            resp = client.get(url, headers={"Authorization": f"Bearer {token}"})
+    except httpx.TimeoutException:
+        return None, 0, f"请求超时（{int(_PROBE_TIMEOUT)} 秒）"
+    except httpx.HTTPError as exc:
+        return None, 0, f"网络请求失败（{type(exc).__name__}）"
+    return safe_json(resp), resp.status_code, None
+
+
+def _bce_error_detail(payload: Any, status_code: int) -> str:
+    """千帆 v2 错误体的可读说明（只拼 code/message，绝不包含 Key）。"""
+    if isinstance(payload, dict):
+        code = str(payload.get("code") or "").strip()
+        msg = str(payload.get("message") or payload.get("msg") or "").strip()
+        if code or msg:
+            return " ".join(part for part in (code, msg) if part)
+    return f"HTTP {status_code}"
+
+
+# 只有上游明确给出「鉴权失败」的证据才判 invalid。403 里仅仅出现 api key / credential /
+# invalid / signature 等词、语义却是权限范围受限（如 AccessDenied）的，不能证明 Key 已通过
+# 认证，也无法证明其失效，一律 error。千帆 /v2/models 对无效或缺失 Bearer 同样返回
+# 403 AccessDenied，因此 403 本身不构成鉴权证据。
+# 用精确短语而不是单词：``invalid`` / ``signature`` / ``api key`` 单独出现分不清
+# 「密钥坏了」还是「这把 Key 没这个权限」。
+_BCE_AUTH_FAIL_HINTS = (
+    "invalid access key",
+    "invalid access_key",
+    "invalidaccesskeyid",
+    "the access key id you provided does not exist in our records",
+    "invalid api key",
+    "invalid api_key",
+    "invalid apikey",
+    "invalid credential",
+    "invalid_credential",
+    "invalidcredential",
+    "invalid token",
+    "token has expired",
+    "token expired",
+    "signature mismatch",
+    "signature does not match",
+    "signature verification failed",
+    "invalid signature",
+    "authentication failed",
+    "authentication error",
+    "not authenticated",
+)
+
+
+def _bce_auth_failed(detail: str) -> bool:
+    low = (detail or "").lower()
+    # 先排除权限 / 作用域语义：「Invalid token scope」含 invalid token，但明确是权限问题。
+    if any(word in low for word in (
+            "scope", "permission", "not authorized", "forbidden", "access denied",
+            "权限", "作用域")):
+        return False
+    return any(hint in low for hint in _BCE_AUTH_FAIL_HINTS)
+
+
+def _verify_bce_v3(data: dict) -> VerifyResult:
+    token = _field(data, "bce_v3_token")
+    if not token:
+        return VerifyResult(status="invalid", message="千帆 v2 API Key（bce-v3）为空")
+
+    payload, status_code, err = _bce_v3_models_request(token, _base(data))
+    if err:
+        return VerifyResult(status="error", message=err)
+
+    detail = _bce_error_detail(payload, status_code)
+
+    if status_code == 200:
+        models = payload.get("data") if isinstance(payload, dict) else None
+        if isinstance(models, list):
+            # 不把「模型数」写进 account_info（前端附加信息不需要它）
+            return VerifyResult(status="valid", message="千帆 v2 API Key 有效",
+                                account_info={"auth_mode": MODE_BCE_V3})
+        return VerifyResult(status="error",
+                            message=f"HTTP 200 但响应无法解析出模型列表：{detail}")
+
+    if status_code == 401:
+        return VerifyResult(status="invalid",
+                            message=f"千帆 v2 API Key 无效或已失效（HTTP 401）：{detail}")
+    if status_code == 403:
+        if _bce_auth_failed(detail):
+            return VerifyResult(status="invalid",
+                                message=f"千帆 v2 API Key 被拒绝（HTTP 403）：{detail}")
+        # 403 不提供可判定的鉴权证据（千帆对无效/缺失 Bearer 也回 403 AccessDenied），
+        # 不能断言「已通过认证」，也不能断言失效；一律 error 并保持中性描述。
+        return VerifyResult(
+            status="error",
+            message="无法确认：HTTP 403（服务端未给出可判定的鉴权证据；"
+                    "可能密钥无效、权限不足或被网关拦截）："
+                    f"{detail}",
+        )
+    if status_code == 429:
+        return VerifyResult(status="error",
+                            message=f"请求被限流（HTTP 429），无法确认凭据状态：{detail}")
+    if status_code >= 500:
+        return VerifyResult(status="error",
+                            message=f"千帆 v2 服务端错误（HTTP {status_code}）：{detail}")
+    return VerifyResult(status="error",
+                        message=f"无法确认凭据状态（HTTP {status_code}）：{detail}")
 
 
 def _verify_ak_sk(data: dict) -> VerifyResult:
@@ -317,7 +594,21 @@ def _verify_token(data: dict) -> VerifyResult:
                     "请检查验证探测路径 / 请求体",
             account_info=info,
         )
-    return VerifyResult(status="valid",
+    if state == _PROBE_SERVER:
+        return VerifyResult(
+            status="error",
+            message=f"百度 AI 服务端错误（HTTP {status_code}），无法确认 access_token 状态："
+                    f"{detail or 'HTTP 5xx'}",
+            account_info=info,
+        )
+    if status_code in (401, 403):
+        return VerifyResult(
+            status="error",
+            message=f"无法确认 access_token 状态（HTTP {status_code}，"
+                    f"服务端未给出可判定的鉴权证据）：{detail or path}",
+            account_info=info,
+        )
+    return VerifyResult(status="error",
                         message="access_token 未返回鉴权错误，但响应无法识别；请检查探测接口",
                         account_info=info)
 
@@ -326,7 +617,10 @@ def _verify_token(data: dict) -> VerifyResult:
 def verify(data: dict) -> VerifyResult:
     """验证凭据；保证不抛异常。"""
     data = data or {}
-    if _mode(data) == MODE_TOKEN:
+    mode = _mode(data)
+    if mode == MODE_BCE_V3:
+        return _verify_bce_v3(data)
+    if mode == MODE_TOKEN:
         return _verify_token(data)
     return _verify_ak_sk(data)
 
@@ -336,6 +630,20 @@ def actions(data: dict) -> list[dict]:
     data = data or {}
     if not _has_credentials(data):
         return []
+
+    if _mode(data) == MODE_BCE_V3:
+        # 千帆 v2 只暴露只读的模型列表；人脸库 / 权限枚举属于老平台
+        return [{
+            "id": "list_models",
+            "name": "模型列表",
+            "kind": "list",
+            "group": "千帆 v2",
+            "order": 0,
+            "description": f"GET {_BCE_V3_MODELS_PATH}（只读）",
+            "submit": "刷新",
+            "columns": _MODEL_COLUMNS,
+            "empty_text": "没有可用模型",
+        }]
 
     items = [
         {
@@ -450,10 +758,54 @@ def _run_list_face_users(token: str, base: str, params: dict) -> dict:
             "total": len(rows), "empty_text": "该分组下没有成员"}
 
 
+def _run_list_models_bce_v3(data: dict) -> dict:
+    """拉取千帆 v2 模型列表（只读）。"""
+    token = _field(data, "bce_v3_token")
+    if not token:
+        return {"ok": False, "error": "千帆 v2 API Key（bce-v3）为空"}
+    payload, status_code, err = _bce_v3_models_request(token, _base(data))
+    if err:
+        return {"ok": False, "error": err}
+    if status_code != 200:
+        detail = _bce_error_detail(payload, status_code)
+        if status_code == 403 and not _bce_auth_failed(detail):
+            detail = f"无权访问模型列表（HTTP 403，可能受资源范围/权限限制）：{detail}"
+        elif status_code == 429:
+            detail = f"请求被限流（HTTP 429）：{detail}"
+        elif status_code >= 500:
+            detail = f"千帆 v2 服务端错误（HTTP {status_code}）：{detail}"
+        else:
+            detail = f"请求失败（HTTP {status_code}）：{detail}"
+        return {"ok": False, "error": detail}
+
+    models = payload.get("data") if isinstance(payload, dict) else None
+    if not isinstance(models, list):
+        return {"ok": False, "error": "响应无法解析出模型列表（HTTP 200）"}
+
+    rows = []
+    for model in models:
+        if not isinstance(model, dict):
+            continue
+        rows.append({
+            "id": str(model.get("id") or ""),
+            "owned_by": str(model.get("owned_by") or ""),
+            "type": str(model.get("type") or ""),
+            "status": str(model.get("status") or ""),
+            "context_length": model.get("context_length") or 0,
+        })
+    return {"ok": True, "rows": rows, "columns": _MODEL_COLUMNS,
+            "total": len(rows), "empty_text": "没有可用模型"}
+
+
 def run_action(action_id: str, params: dict, data: dict) -> dict:
     """执行操作；所有操作均为只读（refresh_access_token 只写本凭据，不改远端业务数据）。"""
     data, params = data or {}, params or {}
     try:
+        if _mode(data) == MODE_BCE_V3:
+            if action_id == "list_models":
+                return _run_list_models_bce_v3(data)
+            return {"ok": False, "error": f"千帆 v2 模式不支持该操作：{action_id}"}
+
         if action_id == "refresh_access_token":
             if _mode(data) != MODE_AK_SK:
                 return {"ok": False, "error": "仅 API Key + Secret Key 模式支持换取 access_token"}
@@ -491,6 +843,10 @@ def capabilities(data: dict) -> dict:
     if not _has_credentials(data):
         return {"available": [], "note": "缺少当前认证方式所需的密钥"}
 
+    if _mode(data) == MODE_BCE_V3:
+        # 千帆 v2 只提供只读模型列表，不需要额外探测
+        return {"available": ["list_models"], "note": ""}
+
     token, err, rejected, _ttl = _token_for(data)
     if not token:
         if rejected:
@@ -518,5 +874,6 @@ def capabilities(data: dict) -> dict:
 
 def get_display_summary(data: dict) -> str:
     """凭据列表中的简短展示文本（预留接口）。"""
-    mode = "access_token" if _mode(data) == MODE_TOKEN else "AK/SK"
+    mode = {MODE_TOKEN: "access_token", MODE_BCE_V3: "千帆 v2 bce-v3"}.get(
+        _mode(data), "AK/SK")
     return f"{NAME} | {_base(data or {})} | {mode}"

@@ -51,6 +51,9 @@ _PROJECT_RE = re.compile(r"project\s+(\d{6,})")
 
 _DETAIL_LIMIT = 200
 
+# getProjectConfig 的正常回包至少带其中一项；HTML / {} / 陌生 JSON 都不算预期形状。
+_API_KEY_SHAPE_KEYS = {"projectId", "authorizedDomains", "androidApp", "iosApp", "apiKeyId"}
+
 
 def _short(text: str, limit: int = _DETAIL_LIMIT) -> str:
     """Google 的 403 文案很长（还带 console 链接），截断到一行内可读的长度。"""
@@ -70,8 +73,29 @@ def _verify_api_key(api_key: str) -> VerifyResult:
     with make_client() as client:
         resp = client.get(IDENTITYTOOLKIT_URL, params={"key": api_key})
 
-    payload = safe_json(resp) or {}
-    if resp.status_code == 200:
+    payload = safe_json(resp)
+    status = resp.status_code
+
+    # 5xx 一律 error：即使正文里带了 invalid / API_KEY_INVALID 也不能据此判无效。
+    if status >= 500:
+        return VerifyResult(
+            status="error",
+            message=f"Google 服务端错误 (HTTP {status})，无法判定 API Key",
+        )
+
+    if status == 200:
+        if not isinstance(payload, dict) or not payload:
+            return VerifyResult(
+                status="error",
+                message="HTTP 200 但回包不是预期的 JSON（可能是门户页或代理拦截），"
+                        "无法确认 API Key",
+            )
+        if not (_API_KEY_SHAPE_KEYS & set(payload)):
+            return VerifyResult(
+                status="error",
+                message="HTTP 200 但回包缺少项目 / 授权域等身份字段（不是预期的 Google 响应），"
+                        "无法确认 API Key",
+            )
         project = str(payload.get("projectId") or "").strip()
         domains = payload.get("authorizedDomains")
         domain_count = len(domains) if isinstance(domains, list) else 0
@@ -88,7 +112,7 @@ def _verify_api_key(api_key: str) -> VerifyResult:
             message += f"（授权域 {domain_count} 个）"
         return VerifyResult(status="valid", message=message, account_info=info)
 
-    envelope = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+    envelope = payload.get("error") if isinstance(payload, dict) and isinstance(payload.get("error"), dict) else {}
     detail = _short(str(envelope.get("message") or "").strip() or body_snippet(resp))
     reasons = {
         str(item.get("reason") or "")
@@ -96,12 +120,24 @@ def _verify_api_key(api_key: str) -> VerifyResult:
         if isinstance(item, dict)
     }
 
-    # 唯一能判无效的信号：Google 明确说这把键不成立
-    if resp.status_code == 400 or "API_KEY_INVALID" in reasons or "not valid" in detail.lower():
+    # 唯一能判无效的信号：4xx + Google 明确说这把键不成立
+    if 400 <= status < 500 and (
+        status == 400 or "API_KEY_INVALID" in reasons or "not valid" in detail.lower()
+    ):
         return VerifyResult(status="invalid", message=f"API Key 无效：{detail}")
 
-    if resp.status_code in (401, 403):
+    if status in (401, 403):
         # 403 说明键已被识别，只是被项目/接口限制挡住 —— 键本身有效。
+        # 但只有结构化 JSON 错误体（Google 自家响应）才算数；HTML / WAF 页必须 error。
+        structured = bool(envelope) and bool(
+            envelope.get("message") or envelope.get("status") or envelope.get("details")
+        )
+        if not structured:
+            return VerifyResult(
+                status="error",
+                message=f"请求被拒绝 (HTTP {status})，响应不是预期的 Google JSON 错误体"
+                        f"（可能是 WAF / 代理拦截），无法判定 API Key",
+            )
         # 同理不再回 kind（插件枚举值，展示出来只是英文键），只回能渲染的项目号。
         info: dict = {}
         found = _PROJECT_RE.search(detail)
@@ -119,15 +155,15 @@ def _verify_api_key(api_key: str) -> VerifyResult:
             account_info=info or None,
         )
 
-    if resp.status_code == 429:
+    if status == 429:
         return VerifyResult(
-            status="valid",
-            message="API Key 有效（触发配额限制 HTTP 429）",
+            status="error",
+            message="API Key 可能有效，但触发配额限制 (HTTP 429)，暂时无法确认",
         )
 
     return VerifyResult(
         status="error",
-        message=f"无法确认 API Key 状态 (HTTP {resp.status_code})：{detail}",
+        message=f"无法确认 API Key 状态 (HTTP {status})：{detail}",
     )
 
 
@@ -160,9 +196,17 @@ def _verify_oauth_secret(client_secret: str, client_id: str) -> VerifyResult:
         )
 
     payload = safe_json(resp) or {}
+    status = resp.status_code
     error = str(payload.get("error") or "").strip()
     description = str(payload.get("error_description") or "").strip()
     detail = f"{error}: {description}" if description else (error or body_snippet(resp))
+
+    # 5xx 一律 error：即使正文里带了 invalid_client，也不能据此判无效。
+    if status >= 500:
+        return VerifyResult(
+            status="error",
+            message=f"Google 服务端错误 (HTTP {status})，无法判定 OAuth 客户端密钥",
+        )
 
     if error == "invalid_grant":
         # 客户端凭据已通过校验，卡住的是那个假授权码
@@ -172,6 +216,11 @@ def _verify_oauth_secret(client_secret: str, client_id: str) -> VerifyResult:
             account_info=info or None,
         )
     if error == "invalid_client":
+        if not (400 <= status < 500):
+            return VerifyResult(
+                status="error",
+                message=f"服务端返回 invalid_client 但 HTTP {status}，无法判定密钥：{detail}",
+            )
         if "not found" in description.lower():
             return VerifyResult(
                 status="error",
@@ -180,7 +229,7 @@ def _verify_oauth_secret(client_secret: str, client_id: str) -> VerifyResult:
         return VerifyResult(status="invalid", message=f"OAuth 客户端密钥无效：{detail}")
     return VerifyResult(
         status="error",
-        message=f"无法确认 OAuth 客户端密钥 (HTTP {resp.status_code})：{detail}",
+        message=f"无法确认 OAuth 客户端密钥 (HTTP {status})：{detail}",
     )
 
 

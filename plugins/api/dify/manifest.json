@@ -1,6 +1,6 @@
 {
   "name": "Dify",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "credential_type": "api_dify",
   "author": "Keyrealm",
   "description": "验证 Dify 应用 API Key 有效性（GET /parameters，只读）",

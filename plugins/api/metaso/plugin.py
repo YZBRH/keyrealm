@@ -50,6 +50,10 @@ _INSUFFICIENT_HINTS = ("余额", "额度", "欠费", "点数", "积分", "credit
                        "insufficient", "exhaust", "欠款")
 _RATE_HINTS = ("频繁", "限流", "rate", "too many", "throttl")
 
+# 200 但回包形状不对（HTML / 门户页 / 空对象）：这是**确定**的非成功响应，
+# 不是「原因不明」，capabilities 不能据此 fail-open。
+_SHAPE_ERROR = "unexpected_response"
+
 INSUFFICIENT_MESSAGE = "凭证有效，但账户余额不足"
 
 
@@ -101,6 +105,38 @@ def _body_error(payload) -> tuple:
             continue
         return code, str(payload.get(msg_key) or "").strip()
     return None, ""
+
+
+def _json_error_text(payload) -> str:
+    """从可解析 JSON 错误体里取可读文案（兼容 OAuth 风格的嵌套 error）。"""
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("errMsg", "message", "msg", "error", "error_description",
+                "description", "detail"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            value = value.get("message") or value.get("detail") or ""
+        text = str(value or "").strip()
+        if text:
+            return text
+    return ""
+
+
+# 裸 401/403 只有在 JSON 错误体**明确**表达鉴权失败时才可判 invalid；
+# HTML / 空体 / 非 JSON 常见于 WAF / 反向代理，不能据此否定 Key。
+# 这里刻意不用 200 业务错误那套宽泛的 ``_INVALID_HINTS``：其中的 "token" /
+# "api key" / "密钥" 单独出现不足以证明是「无效」。
+_AUTH_INVALID_HINTS = (
+    "invalid", "unauthorized", "鉴权", "认证", "授权",
+    "密钥无效", "密钥失效", "token无效", "token 无效",
+)
+
+
+def _is_explicit_auth_failure(code, message: str) -> bool:
+    if str(code) == str(ERR_INVALID_KEY):
+        return True
+    text = (message or "").lower()
+    return any(hint in text for hint in _AUTH_INVALID_HINTS)
 
 
 def _matches(code, message: str, hints) -> bool:
@@ -158,6 +194,40 @@ def _looks_like_search_response(payload) -> bool:
     return isinstance(nested, dict) and any(key in nested for key in markers)
 
 
+def _looks_like_read_response(resp, payload) -> bool:
+    """阅读接口的成功形状：JSON 带非空 ``markdown`` / ``content``。
+
+    兼容上游按 ``text/plain`` 直接吐 markdown 的旧行为；HTML / 门户页（包括
+    内容类型为 HTML、或正文以 ``<`` 开头）一律不算成功。
+    """
+    if isinstance(payload, dict):
+        if _body_error(payload)[0] is not None:
+            return False
+        text = payload.get("markdown") or payload.get("content")
+        return isinstance(text, str) and bool(text.strip())
+
+    content_type = ""
+    try:
+        headers = resp.headers or {}
+        content_type = str(headers.get("content-type") or "").lower()
+        if not content_type:
+            for key, value in headers.items():
+                if str(key).lower() == "content-type":
+                    content_type = str(value or "").lower()
+                    break
+    except Exception:  # noqa: BLE001 - 无 headers 接口
+        content_type = ""
+    if "html" in content_type:
+        return False
+    if "text/plain" not in content_type and "markdown" not in content_type:
+        return False
+    try:
+        text = (resp.text or "").strip()
+    except Exception:  # noqa: BLE001
+        return False
+    return bool(text) and not text.lstrip().startswith("<")
+
+
 def _verify_metaso(base_url: str, api_key: str) -> VerifyResult:
     """打一次最小搜索判断 Key 有效性（只读，会消耗少量搜索点数）。"""
     with make_client() as client:
@@ -166,10 +236,19 @@ def _verify_metaso(base_url: str, api_key: str) -> VerifyResult:
         snippet = body_snippet(resp)
         payload = safe_json(resp)
 
-    # 秘塔的业务错误都裹在 HTTP 200 里，所以非 200 反而是「非预期」——只认 401/403，
-    # 其余一律 _unconfirmed，不硬猜（未见过 402/429 这类状态码）。
+    # 秘塔的业务错误都裹在 HTTP 200 里，所以非 200 反而是「非预期」。
+    # 401/403 只有在可解析 JSON 错误体里明确表达鉴权失败时才判 invalid；
+    # HTML / 空体 / 非 JSON（WAF、反向代理）一律无法确认，不能据此否定 Key。
     if status in (401, 403):
-        return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        if isinstance(payload, dict):
+            code, message = _body_error(payload)
+            text = message or _json_error_text(payload)
+            if _is_explicit_auth_failure(code, text):
+                return VerifyResult(
+                    status="invalid",
+                    message=f"凭证无效：{text or f'HTTP {status}'}",
+                )
+        return _unconfirmed(status, snippet)
     if status != 200:
         return _unconfirmed(status, snippet)
 
@@ -329,6 +408,10 @@ def _run_search(base_url: str, api_key: str, params: dict) -> dict:
             f"鉴权失败：{message}" if _is_invalid(code, message) else (message or "未知错误"))
         return {"ok": False, "error": f"搜索失败（errCode {code}）：{reason}"}
 
+    if not _looks_like_search_response(payload):
+        return {"ok": False, "error": (
+            "搜索失败：HTTP 200 但回包不是预期的秘塔搜索结果"
+            "（可能是门户页或代理拦截），无法确认搜索结果")}
     payload = payload if isinstance(payload, dict) else {}
     rows = [_norm(item) for item in _pick_results(payload, scope)]
     total = payload.get("total")
@@ -364,12 +447,17 @@ def _run_read(base_url: str, api_key: str, params: dict) -> dict:
         reason = INSUFFICIENT_MESSAGE if _is_insufficient(code, message) else (message or "未知错误")
         return {"ok": False, "error": f"解析失败（errCode {code}）：{reason}"}
 
+    if not _looks_like_read_response(resp, payload):
+        return {"ok": False, "error": (
+            "解析失败：HTTP 200 但回包不是预期的网页解析结果"
+            "（可能是门户页或代理拦截），无法确认正文")}
+
     title = ""
     if isinstance(payload, dict):
         title = " ".join(str(payload.get("title") or "").split())
         markdown = str(payload.get("markdown") or payload.get("content") or "").strip()
     else:
-        # 上游按 Accept: text/plain 直接吐 markdown 的情况
+        # 上游按 Accept: text/plain 直接吐 markdown 的情况（已排除 HTML）
         try:
             markdown = (resp.text or "").strip()
         except Exception:  # noqa: BLE001
@@ -403,6 +491,8 @@ def capabilities(data: dict) -> dict:
                 return {"available": ["search", "read"]}
             if _is_invalid(code, message):
                 return {"available": [], "note": f"API Key 无效：{message or '鉴权失败'}"}
+            if str(code) == _SHAPE_ERROR:
+                return {"available": [], "note": f"搜索不可用：{message or '响应形状异常'}"}
             if not _is_insufficient(code, message):
                 return {"available": None}
 
@@ -419,13 +509,25 @@ def capabilities(data: dict) -> dict:
 
 
 def _probe(client, base_url: str, api_key: str, path: str, body: dict) -> tuple:
-    """只读探测：返回 (是否可用, errCode, errMsg)。"""
+    """只读探测：返回 (是否可用, errCode, errMsg)。
+
+    与 ``verify`` 使用同一套形状判断：HTTP 200 但回包是 HTML / 门户页 / 空对象时
+    返回 ``_SHAPE_ERROR``，而不是把「有响应」当成可用。
+    """
     resp = _post(client, base_url, path, api_key, body)
     if resp.status_code != 200:
         return False, resp.status_code, f"HTTP {resp.status_code}"
-    code, message = _body_error(safe_json(resp))
+    payload = safe_json(resp)
+    code, message = _body_error(payload)
     if code is not None:
         return False, code, message
+    if path == "/reader":
+        if not _looks_like_read_response(resp, payload):
+            return False, _SHAPE_ERROR, (
+                "HTTP 200 但回包不是预期的秘塔阅读结果（可能是门户页或代理拦截）")
+    elif not _looks_like_search_response(payload):
+        return False, _SHAPE_ERROR, (
+            "HTTP 200 但回包不是预期的秘塔搜索结果（可能是门户页或代理拦截）")
     return True, None, ""
 
 

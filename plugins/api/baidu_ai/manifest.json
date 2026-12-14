@@ -1,9 +1,9 @@
 {
   "name": "百度 AI 开放平台",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "credential_type": "api_baidu_ai",
   "author": "Keyrealm",
-  "description": "验证百度 AI 开放平台 API Key / Secret Key（或直填 access_token），可浏览人脸库并枚举已开通的产品权限",
+  "description": "验证百度 AI 开放平台 API Key / Secret Key、access_token 或千帆 v2 的 bce-v3 API Key，可浏览人脸库、枚举已开通的产品权限并查看千帆 v2 模型列表",
   "icon": "logo.png",
   "fields": [
     {
@@ -20,9 +20,13 @@
         {
           "value": "access_token",
           "label": "直填 access_token"
+        },
+        {
+          "value": "bce_v3",
+          "label": "千帆 v2 API Key（bce-v3）"
         }
       ],
-      "hint": "AK/SK 走 OAuth client_credentials 换取 access_token（约 30 天）；已有 token 可直接粘贴，跳过换 token。"
+      "hint": "AK/SK 走 OAuth client_credentials 换取 access_token（约 30 天）；已有 token 可直接粘贴；千帆 v2 的 bce-v3 API Key 直接作为 Bearer 使用。"
     },
     {
       "key": "base_url",
@@ -30,13 +34,18 @@
       "type": "url",
       "required": false,
       "placeholder": "留空使用默认地址",
-      "default": "https://aip.baidubce.com",
+      "default": "",
       "presets": [
         {
           "label": "百度 AI 开放平台",
           "value": "https://aip.baidubce.com"
+        },
+        {
+          "label": "千帆 v2",
+          "value": "https://qianfan.baidubce.com"
         }
-      ]
+      ],
+      "hint": "留空时按密钥种类选择默认地址：AK/SK 与 access_token 用百度 AI 开放平台，bce-v3 用千帆 v2。"
     },
     {
       "key": "api_key",
@@ -72,6 +81,18 @@
       },
       "placeholder": "24.xxxxxxxxxxxxxxxx",
       "hint": "百度 AI 开放平台的 access_token（约 30 天有效）。验证时自动用内置只读接口探测，无需额外配置。"
+    },
+    {
+      "key": "bce_v3_token",
+      "label": "千帆 v2 API Key",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "show_if": {
+        "auth_mode": "bce_v3"
+      },
+      "placeholder": "bce-v3/ALTAK-...",
+      "hint": "千帆 v2 控制台创建的 API Key（永久有效），直接作为 Bearer 使用，无需换取 access_token。"
     },
     {
       "key": "notes",
