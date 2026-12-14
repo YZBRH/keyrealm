@@ -21,8 +21,14 @@ def enabled() -> bool:
     return (db.get_setting(SETTING_KEY, "0") or "").strip() == "1"
 
 
-def blocked_reason(data: dict, credential_type: str = "") -> str:
-    """匿名模式开启且该凭据最终会直连时，返回拒绝原因；否则返回空串。"""
+def blocked_reason(data: dict, credential_type: str = "", local: bool = False) -> str:
+    """匿名模式开启且该凭据最终会直连时，返回拒绝原因；否则返回空串。
+
+    ``local=True`` 表示本次调用是插件声明的**纯本地操作**（不发起任何网络请求），
+    匿名模式不应拦截——直接返回空串。
+    """
+    if local:
+        return ""
     if not enabled():
         return ""
     resolved = proxy_store.resolve_credential_proxy(data or {}, credential_type)

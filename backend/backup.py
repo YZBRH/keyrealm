@@ -340,16 +340,18 @@ def build_backup(
     }
     if selected is not None:
         doc["credential_ids"] = sorted(selected)
+    # **KDF 材料**：加密导出（无论 scope）都要能独立还原——没有 salt 就无法派生源 key，
+    # 跨保险库导入即便知道原主密码也解不开密文。明文导出不需要；scope=all 保持原有形态。
+    if scope == "all" or encrypted:
+        doc["vault"] = {
+            "salt": db.get_setting("salt", ""),
+            "verify_token": db.get_setting("verify_token", ""),
+        }
     if scope == "all":
         doc["groups"] = [
             {"name": g["name"], "description": g.get("description", ""), "color": g.get("color", "#409EFF")}
             for g in group_rows
         ]
-        # **KDF 材料**：让加密导出能独立还原（原库丢了也解得开）
-        doc["vault"] = {
-            "salt": db.get_setting("salt", ""),
-            "verify_token": db.get_setting("verify_token", ""),
-        }
         # **全部设置**（除结构版本与上面归入 vault 的两项）——新增设置项会自动跟着走
         doc["settings"] = {k: v for k, v in db.all_settings().items() if k not in _SETTINGS_EXCLUDE}
         # 代理注册表与类别/插件默认设置。代理**带上 id**（导入侧据此把凭据/预设里引用的

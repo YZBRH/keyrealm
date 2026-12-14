@@ -44,6 +44,9 @@ MAX_FINISH_SECONDS = 180.0
 # 与 backend/single_instance.py 保持一致：安装期间由启动器占住同一把锁，
 # 既等应用退出，也挡住「替换 runtime 时又启动一个实例」。
 LOCK_MUTEX_NAME = "Keyrealm_SingleInstance"
+# 测试 / 特殊部署钩子：与 backend/single_instance.py 的 LOCK_ENV 同名同语义
+# （绝对路径；POSIX 为锁文件路径，Windows 据此派生互斥体名）。未设置时行为不变。
+LOCK_ENV = "KEYREALM_INSTANCE_LOCK"
 _LOCK_FILE = "data/.instance.lock"
 _lock_handle = None
 
@@ -136,6 +139,35 @@ def _log_file(data_dir: Path, prefix: str) -> Path:
 
 # ── 单实例锁（与 backend/single_instance.py 同一把锁）──────────
 
+def _lock_override() -> Optional[Path]:
+    """``KEYREALM_INSTANCE_LOCK``（绝对路径）覆盖；未设置 / 非绝对路径返回 None。
+
+    与 backend/single_instance.py 的同名函数保持一致：启动器刻意不 import backend
+    （它是最稳定的一层），两边逻辑如有调整必须同步。
+    """
+    value = os.environ.get(LOCK_ENV, "").strip()
+    if not value or not os.path.isabs(value):
+        return None
+    return Path(value)
+
+
+def _lock_path(root: Path) -> Path:
+    """POSIX 锁文件路径：有覆盖时用覆盖路径，否则 ``<入口>/data/.instance.lock``。"""
+    override = _lock_override()
+    if override is not None:
+        return override
+    return Path(root) / _LOCK_FILE
+
+
+def _mutex_name() -> str:
+    """Windows 互斥体名：有覆盖时按路径派生，与 backend 派生规则相同。"""
+    override = _lock_override()
+    if override is None:
+        return LOCK_MUTEX_NAME
+    digest = hashlib.sha256(str(override).encode("utf-8")).hexdigest()[:16]
+    return f"{LOCK_MUTEX_NAME}_{digest}"
+
+
 def _acquire_update_lock(root: Path) -> bool:
     """尝试占住应用的单实例锁；拿到 = 应用已经退出（且更新期间没人能再启动）。"""
     global _lock_handle
@@ -144,7 +176,7 @@ def _acquire_update_lock(root: Path) -> bool:
         try:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             kernel32.CreateMutexW.restype = ctypes.c_void_p
-            handle = kernel32.CreateMutexW(None, False, LOCK_MUTEX_NAME)
+            handle = kernel32.CreateMutexW(None, False, _mutex_name())
             if not handle:
                 return False                      # 建不了锁就不能保证互斥，更新必须中止
             if ctypes.get_last_error() == 183:    # ERROR_ALREADY_EXISTS
@@ -157,7 +189,7 @@ def _acquire_update_lock(root: Path) -> bool:
     try:
         import fcntl
 
-        lock_path = root / _LOCK_FILE
+        lock_path = _lock_path(root)
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = open(lock_path, "w", encoding="utf-8")
         try:

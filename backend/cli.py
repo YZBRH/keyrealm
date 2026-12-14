@@ -30,11 +30,23 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
-from . import api, backup, bootstrap, database as db, paths, proxy_store, single_instance, tls_store, updater, version
+from . import api, backup, bootstrap, database as db, paths, plugin_manager, proxy_store, single_instance, tls_store, updater, version
 
 
 class CliError(Exception):
     """可预期的用户错误：打印一行原因并以退出码 1 结束。"""
+
+
+class CliAmbiguous(CliError):
+    """名称解析到多条凭据：不能退化成逗号拆分，必须原样报给用户。
+
+    只用异常类型区分，不靠错误文案子串——名称本身可能包含「请改用 ID」等短语。
+    """
+
+
+# 依赖桌面 / 网页前端会话界面的操作类型：插件会声明它们（如 SSH 的 console / files），
+# 但 CLI 没有承载控制台、文件管理器的界面，列出也执行不了——两处都按类型过滤 / 拦截。
+_GUI_ONLY_ACTION_KINDS = frozenset({"console", "files"})
 
 
 # ── 通用工具 ──────────────────────────────────────────────
@@ -88,6 +100,34 @@ def _table(headers: list[str], rows: list[list[Any]]) -> str:
     for row in cells:
         lines.append("  ".join(_pad(v, widths[i]) for i, v in enumerate(row)).rstrip())
     return "\n".join(lines)
+
+
+def _normalize_columns(columns: Any, rows: list) -> list[tuple[str, str]]:
+    """把插件返回的 ``columns`` 归一化为 ``[(取值键, 表头)]``。
+
+    插件既可能返回纯字符串列表（沿用行字典的键名），也可能返回结构化对象，
+    如 ``{"key": "name", "label": "桶名", ...}``（S3 / 匿名桶 / APNs 等）。
+    CLI 人类可读表格统一按 ``key`` 取值、按 ``label`` 显示表头；无法解析出
+    取值键的项直接跳过，避免把 dict 当作行键导致 ``TypeError``。
+    """
+    if not columns:
+        columns = list(rows[0].keys()) if rows else []
+    normalized: list[tuple[str, str]] = []
+    for col in columns:
+        if isinstance(col, str):
+            key = label = col
+        elif isinstance(col, dict):
+            key = col.get("key") or col.get("name")
+            if key is None:
+                continue
+            label = col.get("label") or key
+        else:
+            continue
+        normalized.append((str(key), str(label)))
+    if not normalized and rows:
+        # 全部项都无法解析时退回行字典自身的键，保证仍有可读输出。
+        normalized = [(str(k), str(k)) for k in rows[0].keys()]
+    return normalized
 
 
 def _emit(args, payload: Any, human: str) -> None:
@@ -273,7 +313,7 @@ def _resolve_credential(value: Any) -> dict:
             return cred
     if len(exact) > 1:
         ids = ", ".join(str(c["id"]) for c in exact)
-        raise CliError(f"名称「{text}」对应多条凭据，请改用 ID：{ids}")
+        raise CliAmbiguous(f"名称「{text}」对应多条凭据，请改用 ID：{ids}")
     if items:
         ids = ", ".join(f"{c['id']}:{c.get('name')}" for c in items[:10])
         raise CliError(f"没有名称完全匹配「{text}」的凭据；相近结果：{ids}")
@@ -477,7 +517,11 @@ def cmd_update(args) -> int:
         kwargs["auto_verify"] = True
     res = api.update_credential(int(cred["id"]), **kwargs)
     if res.get("error"):
-        raise CliError(res.get("message") or res["error"])
+        details = res.get("details")
+        msg = res.get("message") or res["error"]
+        if details:
+            msg += "：" + "；".join(str(d) for d in details)
+        raise CliError(msg)
     _emit(args, {"ok": True, "id": cred["id"]}, f"已更新凭据 {cred['id']}。")
     return 0
 
@@ -494,14 +538,29 @@ def cmd_delete(args) -> int:
 
 def cmd_verify(args) -> int:
     _unlock(args)
+    skipped: list = []
     if args.all:
         group_id = _resolve_group(args.group) if args.group else None
         creds = api.list_credentials(group_id=group_id, credential_type=args.type)
+        # 与 UI / 调度器同一口径：跳过禁用插件与 batch_verify=false 的插件
+        # （白名单取自 plugin_manager.batchable_types），不写状态、不计失败。
+        batchable = plugin_manager.batchable_types()
+        skipped = [c for c in creds if c.get("credential_type") not in batchable]
+        creds = [c for c in creds if c.get("credential_type") in batchable]
     elif args.credentials:
         creds = [_resolve_credential(value) for value in args.credentials]
     else:
         raise CliError("请指定凭据 ID/名称，或使用 --all")
     if not creds:
+        if skipped:
+            if getattr(args, "json", False):
+                print("[]")
+            else:
+                print(
+                    f"已跳过 {len(skipped)} 条凭据：所属插件已禁用或未启用批量验证，"
+                    f"未执行验证。"
+                )
+            return 0
         raise CliError("没有需要验证的凭据")
     results = []
     failed = 0
@@ -530,7 +589,10 @@ def cmd_verify(args) -> int:
     if getattr(args, "json", False):
         print(json.dumps(results, ensure_ascii=False, default=str))
     else:
-        print(f"\n共 {len(results)} 条：有效 {len(results) - failed}，失败 {failed}")
+        summary = f"\n共 {len(results)} 条：有效 {len(results) - failed}，失败 {failed}"
+        if skipped:
+            summary += f"（另跳过 {len(skipped)} 条：所属插件已禁用或未启用批量验证）"
+        print(summary)
     return 0 if failed == 0 else 1
 
 
@@ -647,6 +709,8 @@ def cmd_proxy_update(args) -> int:
 
 
 def cmd_proxy_rm(args) -> int:
+    # 删除可能重置凭据 / 默认设置里的代理引用，需要主密钥；与其它写命令一致先解锁。
+    _unlock(args)
     record = _resolve_proxy(args.proxy)
     usage = api.get_proxy_usage(record["id"])
     if usage.get("ok") is False:
@@ -728,10 +792,18 @@ def cmd_tls_set(args) -> int:
     return 0
 
 
+def _is_gui_only_action(action: Any) -> bool:
+    """该操作是否依赖桌面 / 网页界面（CLI 无法执行）。"""
+    return (isinstance(action, dict)
+            and str(action.get("kind") or "") in _GUI_ONLY_ACTION_KINDS)
+
+
 def cmd_actions(args) -> int:
     _unlock(args)
     cred = _resolve_credential(args.credential)
-    actions = api.list_credential_actions(int(cred["id"]))
+    # 控制台 / 文件管理这类操作没有 CLI 承载界面，不列出来免得用户选中后必然失败。
+    actions = [a for a in api.list_credential_actions(int(cred["id"]))
+               if not _is_gui_only_action(a)]
     rows = [[a.get("id"), a.get("name"), a.get("group") or "", a.get("kind") or ""]
             for a in actions]
     human = _table(["ID", "名称", "分组", "类型"], rows) if rows else "（该凭据没有可用操作）"
@@ -742,6 +814,15 @@ def cmd_actions(args) -> int:
 def cmd_action(args) -> int:
     _unlock(args)
     cred = _resolve_credential(args.credential)
+    # 先查插件声明的操作：GUI 专用操作（按 id 或 kind 命中）给出明确提示，而不是落到
+    # 「该插件不支持操作」——后者会让人误以为是插件能力问题。
+    requested = str(args.action or "")
+    for action in api.list_credential_actions(int(cred["id"])):
+        if not _is_gui_only_action(action):
+            continue
+        if requested and requested in (str(action.get("id") or ""),
+                                       str(action.get("kind") or "")):
+            raise CliError("控制台 / 文件管理操作仅支持桌面或网页界面，CLI 暂不支持")
     params = _kv_pairs(args.param, "参数")
     res = api.run_credential_action(int(cred["id"]), args.action, params)
     ok = bool(res.get("ok")) and not res.get("error")
@@ -754,9 +835,10 @@ def cmd_action(args) -> int:
             print(res["output"])
         rows = res.get("rows")
         if isinstance(rows, list) and rows:
-            columns = res.get("columns") or list(rows[0].keys())
-            table_rows = [[row.get(col, "") for col in columns] for row in rows]
-            print(_table([str(c) for c in columns], table_rows))
+            columns = _normalize_columns(res.get("columns"), rows)
+            table_rows = [[row.get(key, "") for key, _ in columns] for row in rows]
+            if columns:
+                print(_table([label for _, label in columns], table_rows))
         if not res.get("output") and not rows and ok:
             print("操作成功（无输出）")
     return 0 if ok else 1
@@ -773,8 +855,11 @@ def cmd_export(args) -> int:
         print(json.dumps(doc, ensure_ascii=False, indent=2))
         return 0
     target = Path(args.path).expanduser()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    backup.write_backup_file(str(target), doc)
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        backup.write_backup_file(str(target), doc)
+    except OSError as exc:
+        raise CliError(f"写入失败：{exc}") from exc
     count = int((doc.get("counts") or {}).get("credentials") or 0)
     _emit(args, {"ok": True, "path": str(target), "count": count,
                  "encrypted": not args.plain, "scope": args.scope},
@@ -807,6 +892,10 @@ def cmd_import(args) -> int:
         raise CliError(res.get("message") or "需要备份所属保险库的主密码，请用 --orig-password 提供")
     if res.get("error"):
         raise CliError(res.get("message") or res["error"])
+    # 整份导入失败（如密码不匹配）时 imported 为 None，必须把 message 交给用户，
+    # 否则界面只会看到「新增 None 条」这种看不懂的结果。
+    if res.get("ok") is False and res.get("imported") is None:
+        raise CliError(res.get("message") or "导入失败")
     payload = {
         "ok": res.get("ok"),
         "imported": res.get("imported"),
@@ -821,13 +910,54 @@ def cmd_import(args) -> int:
     return 0 if res.get("ok") else 1
 
 
+def _resolve_remove_credentials(values: list[str]) -> list[dict]:
+    """解析 ``--remove`` 的参数列表。
+
+    每个参数先整串按 ID/名称**精确**解析，命中就只用它；整串歧义时原样报错；
+    只有整串确实未命中且含逗号，才按逗号拆分逐个解析。这样名称本身含逗号的
+    凭据（如 ``a,b``）不会被误拆成 ``a`` 和 ``b`` 而被删错。ID 形式始终优先。
+    """
+    resolved: list[dict] = []
+    seen: set[int] = set()
+
+    def _add(text: str) -> None:
+        cred = _resolve_credential(text)
+        cred_id = int(cred["id"])
+        if cred_id not in seen:
+            seen.add(cred_id)
+            resolved.append(cred)
+
+    for raw in values or []:
+        text = str(raw).strip()
+        if not text:
+            raise CliError("--remove 含空项")
+        try:
+            _add(text)          # 整串精确命中：绝不拆分
+            continue
+        except CliAmbiguous:
+            # 整串歧义（如名称含逗号且重名）必须原样抛出，绝不能拆开去删同名
+            # 无关凭据；只有真正未命中时才尝试逗号拆分。
+            raise
+        except CliError as whole_error:
+            if "," not in text:
+                raise
+            parts = [part.strip() for part in text.split(",")]
+            if any(not part for part in parts):
+                raise CliError(f"--remove 含空项：{text}") from whole_error
+            for part in parts:
+                _add(part)
+    return resolved
+
+
 def cmd_dedupe(args) -> int:
     _unlock(args)
     if args.keep or args.remove:
         if not args.keep or not args.remove:
             raise CliError("合并重复项需要同时提供 --keep 与 --remove")
+        removes = _resolve_remove_credentials(args.remove)
+        if not removes:
+            raise CliError("--remove 需要至少一个凭据 ID/名称")
         keep = _resolve_credential(args.keep)
-        removes = [_resolve_credential(x) for x in args.remove]
         res = api.resolve_duplicate_group(int(keep["id"]),
                                           [int(c["id"]) for c in removes],
                                           merge_notes=args.merge_notes)
@@ -1414,7 +1544,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--group", help="只扫描该分组")
     p.add_argument("--keep", help="合并时保留的凭据 ID/名称")
     p.add_argument("--remove", action="append", default=[],
-                   help="合并时删除的凭据 ID/名称，可重复")
+                   help="合并时删除的凭据 ID/名称；每个参数先整串精确匹配，"
+                        "未命中且含逗号时才按逗号拆分（名称含逗号请用 ID）")
     p.add_argument("--merge-notes", action="store_true", help="把备注合并到保留项")
     p.set_defaults(func=cmd_dedupe)
 

@@ -21,14 +21,20 @@
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
+import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 
 from . import proxy as proxy_config
+
+# 本模块文件名匹配 pytest 的 ``*_test.py`` 收集规则，模块内又有 ``test_proxy`` 这个
+# 会被误认成测试用例的 API。显式声明不参与收集（pytest 官方开关），避免被当成测试
+# 真实发起外网探测；函数名保持不动，调用方（proxy_store / cli）不受影响。
+__test__ = False
 
 # 出口 IP 见证源：必须是「没有国内 CDN、HTTPS」的服务，否则测到的不是真实出口。
 _IP_WITNESSES: list[tuple[str, str]] = [
@@ -49,13 +55,74 @@ _FOREIGN_SITE = ("gstatic.com", "https://www.gstatic.com/generate_204")
 
 _TIMEOUT = httpx.Timeout(connect=6.0, read=8.0, write=8.0, pool=6.0)
 
+# 每组探测（直连 / 代理）的硬截止秒数。真实网络下 30 秒足够跑完全部见证源；
+# 「TCP 能连上但永远不回 SOCKS 握手」这类故障会卡在握手阶段——httpx 的 connect
+# 超时管不到握手，所以必须在外层加截止。模块常量便于测试 monkeypatch。
+PROBE_DEADLINE = 30.0
+
 _IPV4_RE = re.compile(r"\b(\d{1,3}(?:\.\d{1,3}){3})\b")
 _IPV6_RE = re.compile(r"\b([0-9a-fA-F]{0,4}(?::[0-9a-fA-F]{0,4}){2,7})\b")
 
 
-def _client(proxy: str | None) -> httpx.Client:
-    """构造客户端：直连时显式忽略环境代理，避免污染对照实验。"""
-    return httpx.Client(proxy=proxy or None, timeout=_TIMEOUT, trust_env=False)
+class _StreamTracker:
+    """记录探测器建立的底层网络流，收尾时统一关闭。
+
+    httpcore 1.0.9 的 SOCKS 建连在握手期间被取消时不会关闭已建立的 stream：
+    ``AsyncSocks5Connection.handle_async_request`` 只 ``except Exception``，
+    而 ``asyncio.CancelledError`` 是 ``BaseException``，于是 socket 一直挂着，
+    常驻进程反复测试代理会无界累积 fd。这里从网络后端层面记录每条流，探测
+    结束（含超时取消）后兜底 ``aclose``，保证连接回到基线。
+    """
+
+    def __init__(self) -> None:
+        self._streams: list = []
+
+    def wrap(self, inner):
+        """包装 httpcore 网络后端：每次建流都记录下来，其余行为原样委托。"""
+        tracker = self
+
+        class _TrackingBackend:
+            async def connect_tcp(self, host, port, timeout=None,
+                                  local_address=None, socket_options=None):
+                stream = await inner.connect_tcp(
+                    host, port, timeout=timeout,
+                    local_address=local_address, socket_options=socket_options)
+                tracker._streams.append(stream)
+                return stream
+
+            async def connect_unix_socket(self, path, timeout=None,
+                                          socket_options=None):
+                stream = await inner.connect_unix_socket(
+                    path, timeout=timeout, socket_options=socket_options)
+                tracker._streams.append(stream)
+                return stream
+
+            async def sleep(self, seconds):
+                await inner.sleep(seconds)
+
+        return _TrackingBackend()
+
+    async def aclose_all(self) -> None:
+        streams, self._streams = self._streams, []
+        for stream in streams:
+            try:
+                await stream.aclose()
+            except Exception:  # noqa: BLE001 - 已关闭/已升级的流忽略即可
+                pass
+
+
+def _async_client(proxy: str | None, tracker: _StreamTracker) -> httpx.AsyncClient:
+    """构造异步客户端：直连时显式忽略环境代理，避免污染对照实验。
+
+    通过显式 transport 注入追踪后端——httpx 的 transport 不暴露网络后端参数，
+    但 httpcore 的 pool 用它建每条连接，替换一个属性即可覆盖所有请求。
+    """
+    transport = httpx.AsyncHTTPTransport(proxy=proxy or None, trust_env=False)
+    pool = getattr(transport, "_pool", None)
+    inner = getattr(pool, "_network_backend", None)
+    if inner is not None:
+        pool._network_backend = tracker.wrap(inner)
+    return httpx.AsyncClient(transport=transport, timeout=_TIMEOUT, trust_env=False)
 
 
 def _explain(exc: Exception) -> str:
@@ -69,11 +136,11 @@ def _explain(exc: Exception) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
-def _check_site(client: httpx.Client, name: str, url: str) -> dict:
+async def _check_site(client: httpx.AsyncClient, name: str, url: str) -> dict:
     """访问站点，返回可达性与耗时。4xx 以下视为可达。"""
     start = time.monotonic()
     try:
-        resp = client.get(url)
+        resp = await client.get(url)
         ms = int((time.monotonic() - start) * 1000)
         return {
             "ok": resp.status_code < 400,
@@ -106,13 +173,13 @@ def _extract_ip(text: str) -> str:
     return m.group(1) if m else ""
 
 
-def _fetch_ip(client: httpx.Client) -> dict:
+async def _fetch_ip(client: httpx.AsyncClient) -> dict:
     """取当前模式下的出口 IP（见证源顺序尝试，第一个成功即采用）。"""
     start = time.monotonic()
     last_err = "无可用见证源"
     for host, url in _IP_WITNESSES:
         try:
-            resp = client.get(url)
+            resp = await client.get(url)
             if resp.status_code >= 400:
                 last_err = f"{host} 返回 HTTP {resp.status_code}"
                 continue
@@ -134,15 +201,15 @@ def _fetch_ip(client: httpx.Client) -> dict:
             "ms": int((time.monotonic() - start) * 1000)}
 
 
-def _fetch_geo(ip: str) -> dict:
+async def _fetch_geo(ip: str, tracker: _StreamTracker) -> dict:
     """查 IP 归属地。IP 写在请求路径里，因此不受「走哪条路由」影响。"""
     if not ip:
         return {}
     for tpl in _GEO_SOURCES:
         url = tpl.format(ip=ip)
         try:
-            with httpx.Client(timeout=_TIMEOUT, trust_env=False) as c:
-                resp = c.get(url)
+            async with _async_client(None, tracker) as c:
+                resp = await c.get(url)
             if resp.status_code >= 400:
                 continue
             data = resp.json()
@@ -162,18 +229,143 @@ def _fetch_geo(ip: str) -> dict:
     return {}
 
 
+def _timeout_detail(proxy: str | None, seconds: float) -> str:
+    if proxy:
+        return f"探测超时（{seconds:g} 秒）：代理握手未完成或目标不可达"
+    return f"探测超时（{seconds:g} 秒）：目标不可达或网络无响应"
+
+
+def _timeout_probe(proxy: str | None, seconds: float, elapsed_ms: int) -> dict:
+    """截止时仍未完成的三项探测占位结果（结构完整、全部 ok=False）。"""
+    detail = _timeout_detail(proxy, seconds)
+    return {
+        "domestic": {"ok": False, "ms": elapsed_ms, "status": None, "detail": detail},
+        "foreign": {"ok": False, "ms": elapsed_ms, "status": None, "detail": detail},
+        "ip": {"ok": False, "ip": "", "witness": "", "detail": detail, "ms": elapsed_ms},
+    }
+
+
+async def _probe_async(proxy: str | None) -> dict:
+    """在给定模式下并发跑完三项探测（国内站点 / 国外站点 / 出口 IP）。
+
+    整体有 ``PROBE_DEADLINE`` 秒硬截止：三个协程跑在同一个事件循环里，到点
+    ``asyncio.wait_for`` 会**真正取消**未完成的任务（包括卡在 SOCKS 握手的读），
+    再由 ``async with`` 关闭客户端，超时后线程与连接都回到基线。
+    """
+    limit = PROBE_DEADLINE
+    start = time.monotonic()
+    results: dict[str, dict] = {}
+
+    async def _site_task(key: str, name: str, url: str, client: httpx.AsyncClient) -> None:
+        try:
+            results[key] = await _check_site(client, name, url)
+        except Exception as exc:  # noqa: BLE001 - 兜底，保证结构完整
+            results[key] = {"ok": False, "ms": int((time.monotonic() - start) * 1000),
+                            "status": None, "detail": _explain(exc)}
+
+    async def _ip_task(client: httpx.AsyncClient, tracker: _StreamTracker) -> None:
+        # 先落出口 IP，再补归属地：归属地只是锦上添花，不能在截止时把已拿到的 IP 也丢掉。
+        try:
+            info = await _fetch_ip(client)
+        except Exception as exc:  # noqa: BLE001
+            info = {"ok": False, "ip": "", "witness": "",
+                    "detail": _explain(exc), "ms": int((time.monotonic() - start) * 1000)}
+        results["ip"] = info
+        if info.get("ok"):
+            try:
+                geo = await _fetch_geo(info["ip"], tracker)
+            except Exception:  # noqa: BLE001 - 归属地失败不影响 IP
+                geo = {}
+            if geo:
+                results["ip"] = {**info, **geo}
+
+    tracker = _StreamTracker()
+    try:
+        async with _async_client(proxy, tracker) as client:
+            tasks = [
+                asyncio.create_task(_site_task("domestic", *_DOMESTIC_SITE, client)),
+                asyncio.create_task(_site_task("foreign", *_FOREIGN_SITE, client)),
+                asyncio.create_task(_ip_task(client, tracker)),
+            ]
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*tasks, return_exceptions=True), limit)
+            except (asyncio.TimeoutError, TimeoutError):
+                # 真正取消尚未完成的任务并等它们收敛，确保连接被关闭、不留残余线程。
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+    finally:
+        # httpcore 在 SOCKS 握手被取消时不清理 stream，这里兜底关闭所有建过的流。
+        await tracker.aclose_all()
+
+    elapsed_ms = int((time.monotonic() - start) * 1000)
+    missing = [key for key in ("domestic", "foreign", "ip") if key not in results]
+    if not missing:
+        return {key: results[key] for key in ("domestic", "foreign", "ip")}
+    # 已完成的项保留真实结果，只有未完成的才填超时文本。
+    result = _timeout_probe(proxy, limit, elapsed_ms)
+    result.update({key: results[key] for key in ("domestic", "foreign", "ip") if key in results})
+    return result
+
+
+def _run_coroutine(coro):
+    """在独立事件循环里跑协程，且在关闭循环时不等待默认执行器线程。
+
+    直接 ``asyncio.run`` 退出时会 ``shutdown_default_executor()`` 无限等待默认
+    执行器里的线程。直连探测的 DNS 解析走 ``loop.getaddrinfo``，而阻塞的
+    ``getaddrinfo`` 无法被取消——一旦解析卡住，「硬截止」就会名存实亡。这里自己
+    管理循环，``loop.close()`` 只做 ``shutdown(wait=False)``，保证到点就返回。
+    """
+    loop = asyncio.new_event_loop()
+    try:
+        # 不用 set_event_loop：协程里 get_running_loop() 已能拿到本循环，
+        # 避免改动调用线程的事件循环策略 / 覆盖调用方已有的非运行中循环。
+        return loop.run_until_complete(coro)
+    finally:
+        try:
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:  # noqa: BLE001 - 收尾失败不影响结果返回
+            pass
+        loop.close()
+
+
+def _run_awaitable(factory):
+    """同步入口里驱动协程。
+
+    当前线程没有运行中的事件循环时直接跑；若已有运行中的循环（调用方本身在
+    async 上下文里），放到独立线程的独立 loop 执行，避免 ``asyncio.run`` 抛
+    「事件循环已在运行」。独立线程同样是等协程**自然收敛**（其内部有硬截止），
+    不是 daemon 线程 + join 的伪截止。
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return _run_coroutine(factory())
+
+    box: dict = {}
+
+    def _worker() -> None:
+        try:
+            box["value"] = _run_coroutine(factory())
+        except BaseException as exc:  # noqa: BLE001 - 原样抛回调用线程
+            box["error"] = exc
+
+    thread = threading.Thread(target=_worker, name="proxy-test-loop")
+    thread.start()
+    thread.join()
+    if "error" in box:
+        raise box["error"]
+    return box["value"]
+
+
 def _probe(proxy: str | None) -> dict:
-    """在给定模式下并发跑完三项探测（国内站点 / 国外站点 / 出口 IP）。"""
-    with _client(proxy) as client:
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            f_dom = pool.submit(_check_site, client, *_DOMESTIC_SITE)
-            f_for = pool.submit(_check_site, client, *_FOREIGN_SITE)
-            f_ip = pool.submit(_fetch_ip, client)
-            info = f_ip.result()
-            dom, foreign = f_dom.result(), f_for.result()
-    if info.get("ok"):
-        info.update(_fetch_geo(info["ip"]))
-    return {"domestic": dom, "foreign": foreign, "ip": info}
+    """在给定模式下并发跑完三项探测（国内站点 / 国外站点 / 出口 IP）。
+
+    保留同步 API 给 CLI / MCP / Web 调用方；实际探测由 ``_probe_async`` 在事件
+    循环里执行，超时会取消任务并关闭连接，不残留线程或 socket。
+    """
+    return _run_awaitable(lambda: _probe_async(proxy))
 
 
 def _ip_label(info: dict) -> str:

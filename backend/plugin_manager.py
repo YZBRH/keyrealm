@@ -123,7 +123,7 @@ _icon_lift_cache: dict[str, bool] = {}
 _category_icon_cache: dict[str, Optional[str]] = {}
 
 # 插件列表的静态部分缓存（db 行 + category_icon + rel_path）。
-# sync=False 的调用方（MCP vault_list_plugins、UI 的 list_plugins）每次都要解析 72 个插件的
+# sync=False 的调用方（MCP vault_list_plugins、UI 的 list_plugins）每次都要解析 76 个插件的
 # fields_schema 并逐个 resolve 插件路径（实测约 5~7ms）。这些内容只在插件安装/删除/启停/
 # 类别元数据变化时变，而**所有**这类入口都汇到 sync_plugins()（set_plugin_enabled /
 # set_disabled 也会先调它），所以在 sync_plugins() 里整块失效即可，无需版本号细粒度失效。
@@ -406,7 +406,7 @@ def icon_needs_lift(record: dict) -> bool:
     icon 不是图片文件名（emoji 等）时恒为 False —— 那种情况前端根本不走 <img>。
     分析失败时返回 True：垫了只是不好看，不垫就直接看不见。
 
-    分析本身是纯 Python 像素扫描（72 个 logo 约 110ms），结果按「源文件 mtime + 尺寸」
+    分析本身是纯 Python 像素扫描（69 张图片 logo / 76 个插件约 110ms），结果按「源文件 mtime + 尺寸」
     落盘缓存到 ``data/.icon_cache``，同一份图标跨进程只算一次。
     """
     ct = record.get("credential_type", "")
@@ -503,7 +503,7 @@ def sync_plugins(*, load_modules: bool = True):
     - 磁盘上已消失的目录 → 移除模块、删除数据库记录、清理状态文件里的残余键
       （删除即卸载，凭据保留）。
 
-    ``load_modules=False`` 只同步注册表、不导入 72 个插件模块——启动时用这个模式：
+    ``load_modules=False`` 只同步注册表、不导入 76 个插件模块——启动时用这个模式：
     锁屏态 / CLI 一次性命令用不到它们，省掉约 80ms 启动时间与十几 MB 常驻内存。
     模块在任何调用 ``get_module`` 时都会懒加载；插件页「刷新」走默认值，仍会重载。
 
@@ -751,6 +751,58 @@ def _redact_result(credential_type: str, data: dict, result: VerifyResult) -> Ve
     return result
 
 
+# 无插件字段表时的兜底：按字段名判断哪些值像密钥。与 backend/mcp_audit.py 的口径一致，
+# 但不直接 import（mcp_audit 依赖本模块，反向引用会成环）。
+_FALLBACK_SENSITIVE_KEY_TOKENS = (
+    "password", "passwd", "pwd", "secret", "token", "apikey", "api_key",
+    "access_key", "secret_key", "private_key", "passphrase", "corpsecret",
+    "webhook_key", "authorization", "cookie", "session_string",
+)
+
+
+def _fallback_secret_values(data: dict) -> list[str]:
+    """插件记录缺失 / manifest 未声明 sensitive 时，按字段名挑出疑似密钥的值。
+
+    ``secrets_of`` 依赖 ``fields_schema``；插件已卸载时记录为空，但 capabilities 的
+    ``note`` 仍可能回显上游错误正文。这里宁多替换一个正常值，也不让密钥穿过。
+    """
+    values: list[str] = []
+    for key, raw in (data or {}).items():
+        text = str(key or "").strip().lower().replace("-", "_")
+        if not any(token in text for token in _FALLBACK_SENSITIVE_KEY_TOKENS):
+            continue
+        if raw is None or raw == "":
+            continue
+        value = str(raw)
+        if len(value) >= redact.MIN_SECRET_LEN:
+            values.append(value)
+    return values
+
+
+def redact_capabilities_result(credential_type: str, data: dict, result: dict) -> dict:
+    """净化 capabilities 结果里回显的敏感值，``available``（操作 id 列表）原样保留。
+
+    ``plugin_capabilities`` 的 ``note`` 直接来自插件的上游响应（GitHub/Metaso 会把
+    401 / 200 错误正文带回来），与 verify 一样必须走 ``secrets_of`` + ``redact_*``。
+    插件记录复用 ``_plugin_record_for_redact`` 的代际缓存，不会每调用一次查库。
+    """
+    if not isinstance(result, dict):
+        return result
+    record = _plugin_record_for_redact(credential_type)
+    secrets = redact.secrets_of(
+        record.get("fields_schema"), data, credential_type=credential_type)
+    if not secrets:
+        secrets = _fallback_secret_values(data)
+    if not secrets:
+        return result
+    safe = dict(result)
+    for key, value in safe.items():
+        if key == "available":
+            continue
+        safe[key] = redact.redact_deep(value, secrets)
+    return safe
+
+
 def _log_tls_policy(what: str, credential_type: str, resolved) -> None:
     """记下本次调用显式指定的 TLS 版本（跟随全局默认时不记）。"""
     try:
@@ -826,12 +878,27 @@ def _credential_scopes(credential_type: str, data: dict, what: str):
 
 def verify_credential(credential_type: str, data: dict) -> VerifyResult:
     """调用插件验证凭据（含「按凭据解析代理 / TLS 版本」与「欠费探测」）"""
-    reason = anonymous.blocked_reason(data, credential_type)
-    if reason:
-        return VerifyResult(status="error", message=reason)
     module = get_module(credential_type)
     if module is None:
+        # 取不到模块时无法判断局部性，按「会联网」处理，保持匿名模式的拦截语义。
+        reason = anonymous.blocked_reason(data, credential_type)
+        if reason:
+            return VerifyResult(status="error", message=reason)
         return VerifyResult(status="error", message=_module_missing_error(credential_type))
+    # 局部性：整个插件不走代理，或模块声明 verify 纯本地时不拦截（否则匿名模式会误杀本地校验）。
+    # 少数插件（telegram api_id/hash）的 verify 是否联网取决于数据：用 local_verify(data) 判定。
+    local = (not plugin_uses_proxy(credential_type)
+             or bool(getattr(module, "LOCAL_VERIFY", False)))
+    if not local:
+        probe = getattr(module, "local_verify", None)
+        if callable(probe):
+            try:
+                local = bool(probe(data))
+            except Exception:  # noqa: BLE001 - 判定失败按会联网处理
+                local = False
+    reason = anonymous.blocked_reason(data, credential_type, local=local)
+    if reason:
+        return VerifyResult(status="error", message=reason)
     # 作用域收口：单条 / 批量 / MCP / 定时 四条路径都经此函数
     with _credential_scopes(credential_type, data, "验证"):
         result = call_verify(module, data)
@@ -851,8 +918,8 @@ def plugin_uses_proxy(credential_type: str) -> bool:
     它用 `mail_common` 的自建 socket 读 `plugin_sdk.proxy()`、穿 SOCKS / HTTP CONNECT 隧道。
 
     真正**无出网请求**的插件在**模块级显式**声明 `USES_PROXY = False` 即可排除
-    （见 `docs/PLUGIN_GUIDE.md` §2.5）。**目前仓库里没有任何插件这样做**——别照着旧版本
-    的注释去给邮箱 / 微信 iLink 加这个声明，那会把有用的「使用代理」选项藏掉。
+    （见 `docs/PLUGIN_GUIDE.md` §2.5，目前 `plugins/pki/apns` 就是这样）。**别照着旧版本
+    的注释去给邮箱 / 微信 iLink 加这个声明**，那会把有用的「使用代理」选项藏掉。
     """
     module = get_module(credential_type)
     if module is None:
@@ -1129,7 +1196,7 @@ def has_actions(credential_type: str) -> bool:
     """该插件是否声明了「简易操作」（可选能力）。
 
     已加载模块时直接看属性（最准）；否则只**静态解析** plugin.py 的顶层定义，
-    不导入模块——插件列表页会给 72 个插件各查一次，导入全部模块会多花 ~80ms
+    不导入模块——插件列表页会给 76 个插件各查一次，导入全部模块会多花 ~80ms
     与十几 MB 内存。真正的 ``actions()`` 仍在打开操作菜单时按需加载。
     """
     if not is_plugin_enabled(credential_type):
@@ -1149,7 +1216,7 @@ _plugin_source_cache: dict[str, tuple[tuple[int, int], frozenset[str]]] = {}
 def _plugin_source_names(credential_type: str) -> frozenset[str]:
     """静态判断 plugin.py 顶层是否定义了 ``actions``（按 mtime+size 缓存）。
 
-    用行首正则而不是 ``ast.parse``：插件文件有的两千多行，AST 解析 72 个要 180ms，
+    用行首正则而不是 ``ast.parse``：插件文件有的两千多行，AST 解析 76 个要 180ms，
     比导入模块还慢；顶层定义一定从第 0 列开始，正则只认行首，又快又不会被缩进的
     内部函数误命中。
     """
@@ -1189,24 +1256,52 @@ def plugin_capabilities(credential_type: str, data: dict) -> dict:
 
     **会联网**（插件要拿凭据去打上游接口探权限），所以包在代理作用域里，与 `plugin_models` 同理。
     """
-    reason = anonymous.blocked_reason(data, credential_type)
-    if reason:
-        return {"available": [], "note": reason, "error": True}
     module = get_module(credential_type)
     if module is None:
+        # 无法判断局部性时按「会联网」处理。
+        reason = anonymous.blocked_reason(data, credential_type)
+        if reason:
+            return {"available": [], "note": reason, "error": True}
         return {"available": None, "note": "", "error": True}
+    # 能力探测会联网；只有整个插件声明不走代理（USES_PROXY=False）时才是本地操作。
+    reason = anonymous.blocked_reason(
+        data, credential_type, local=not plugin_uses_proxy(credential_type))
+    if reason:
+        # mixed 插件（本地操作 + 联网操作）：匿名模式只放行本地操作，
+        # capabilities 不能返回空列表，否则界面会把 cert_info / session_info 一起藏掉。
+        # 必须与 actions() 求交：同一插件在不同模式下可用的操作不同（如 OpenAI 的
+        # api_key 模式没有 token_info），不能把 LOCAL_ACTIONS 原样报出去。
+        local_actions = getattr(module, "LOCAL_ACTIONS", ()) or ()
+        if local_actions:
+            try:
+                declared = {a.get("id") for a in (call_actions(module, data) or [])
+                            if isinstance(a, dict)}
+            except Exception:  # noqa: BLE001 - 取不到就按空处理
+                declared = set()
+            available = sorted(aid for aid in local_actions if aid in declared)
+            if available:
+                return {"available": available,
+                        "note": "匿名模式已开启：仅显示本地操作", "error": False}
+        return {"available": [], "note": reason, "error": True}
     with _credential_scopes(credential_type, data, "权限探测"):
         return call_capabilities(module, data)
 
 
 def run_plugin_action(credential_type: str, action_id: str, params: dict, data: dict) -> dict:
     """执行插件的某个操作。"""
-    reason = anonymous.blocked_reason(data, credential_type)
-    if reason:
-        return {"ok": False, "error": reason}
     module = get_module(credential_type)
     if module is None:
+        # 无法判断局部性时按「会联网」处理。
+        reason = anonymous.blocked_reason(data, credential_type)
+        if reason:
+            return {"ok": False, "error": reason}
         return {"ok": False, "error": _module_missing_error(credential_type)}
+    # 局部性：整个插件不走代理，或该操作在模块的 LOCAL_ACTIONS 里时不拦截。
+    local = (not plugin_uses_proxy(credential_type)
+             or action_id in (getattr(module, "LOCAL_ACTIONS", ()) or ()))
+    reason = anonymous.blocked_reason(data, credential_type, local=local)
+    if reason:
+        return {"ok": False, "error": reason}
     with _credential_scopes(credential_type, data, "操作"):
         return call_run_action(module, action_id, params, data)
 
@@ -1216,12 +1311,18 @@ def plugin_models(credential_type: str, data: dict, force: bool = False) -> list
 
     ``force=True`` 表示**用户手动刷新**，透传给插件的 ``list_models``（穿透 24h 模型清单缓存）。
     """
-    reason = anonymous.blocked_reason(data, credential_type)
-    if reason:
-        _log.warning("匿名模式拦截模型列表请求：%s", reason)
-        return []
     module = get_module(credential_type)
     if module is None:
+        # 无法判断局部性时按「会联网」处理。
+        reason = anonymous.blocked_reason(data, credential_type)
+        if reason:
+            _log.warning("匿名模式拦截模型列表请求：%s", reason)
+        return []
+    # 模型列表会联网；只有整个插件声明不走代理（USES_PROXY=False）时才是本地操作。
+    reason = anonymous.blocked_reason(
+        data, credential_type, local=not plugin_uses_proxy(credential_type))
+    if reason:
+        _log.warning("匿名模式拦截模型列表请求：%s", reason)
         return []
     with _credential_scopes(credential_type, data, "模型列表"):
         return call_list_models(module, data, force)
@@ -1237,12 +1338,19 @@ def stream_plugin_action(credential_type: str, action_id: str, params: dict, dat
     两个可选回调：``on_progress(current, total, text)`` 进度、
     ``should_cancel()`` 取消查询（见 ``plugin_base.call_stream_action``）。
     """
-    reason = anonymous.blocked_reason(data, credential_type)
-    if reason:
-        return {"ok": False, "error": reason}
     module = get_module(credential_type)
     if module is None:
+        # 无法判断局部性时按「会联网」处理。
+        reason = anonymous.blocked_reason(data, credential_type)
+        if reason:
+            return {"ok": False, "error": reason}
         return {"ok": False, "error": _module_missing_error(credential_type)}
+    # 局部性：整个插件不走代理，或该操作在模块的 LOCAL_ACTIONS 里时不拦截。
+    local = (not plugin_uses_proxy(credential_type)
+             or action_id in (getattr(module, "LOCAL_ACTIONS", ()) or ()))
+    reason = anonymous.blocked_reason(data, credential_type, local=local)
+    if reason:
+        return {"ok": False, "error": reason}
     with _credential_scopes(credential_type, data, "流式操作"):
         return call_stream_action(module, action_id, params, data, on_delta,
                                   on_progress, should_cancel)

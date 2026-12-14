@@ -9,16 +9,26 @@
   不会像锁文件那样在崩溃/被强杀后留下陈旧状态——这正是选它而不是 pid 文件的理由。
 - **其它平台**：``data/.instance.lock`` 上 ``fcntl.flock``（同样随进程退出释放）。
 
+测试 / 特殊部署钩子：环境变量 ``KEYREALM_INSTANCE_LOCK``（绝对路径）显式指定锁身份。
+POSIX 下它就是锁文件路径，Windows 下用它派生一个独立的互斥体名（命名互斥体没有文件
+路径的概念）。**未设置（或不是绝对路径）时行为完全不变**——依赖路径的测试可据此把
+锁挪出自己的临时目录，避免碰真实安装目录里的 ``data/``。
+
 拿不到锁/句柄时一律**放行**（宁可多开一个实例，也不能让应用起不来）。
 """
 from __future__ import annotations
 
 import errno
+import hashlib
 import os
 import sys
+from pathlib import Path
 from typing import Optional
 
 from .paths import app_dir
+
+# 测试 / 特殊部署用的锁身份覆盖（绝对路径）；见模块 docstring。
+LOCK_ENV = "KEYREALM_INSTANCE_LOCK"
 
 # 不加 "Global\" 前缀：那是内核对象命名空间，创建需要额外权限；
 # 不带前缀落在当前会话命名空间，正好对应「用户双击 exe」的语义。
@@ -32,6 +42,23 @@ _mutex_handle: Optional[int] = None   # Windows：进程存活期间必须一直
 _lock_file = None                     # 非 Windows：文件对象不能关，关了 flock 就释放
 
 
+def _lock_override() -> Optional[Path]:
+    """``KEYREALM_INSTANCE_LOCK``（绝对路径）覆盖；未设置 / 非绝对路径返回 None。"""
+    value = os.environ.get(LOCK_ENV, "").strip()
+    if not value or not os.path.isabs(value):
+        return None
+    return Path(value)
+
+
+def _mutex_name() -> str:
+    """Windows 互斥体名：有覆盖时按路径派生独立名字，没覆盖时沿用固定名。"""
+    override = _lock_override()
+    if override is None:
+        return MUTEX_NAME
+    digest = hashlib.sha256(str(override).encode("utf-8")).hexdigest()[:16]
+    return f"{MUTEX_NAME}_{digest}"
+
+
 def _acquire_windows() -> bool:
     import ctypes
     from ctypes import wintypes
@@ -41,7 +68,7 @@ def _acquire_windows() -> bool:
     kernel32.CreateMutexW.restype = wintypes.HANDLE
     kernel32.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
 
-    handle = kernel32.CreateMutexW(None, False, MUTEX_NAME)
+    handle = kernel32.CreateMutexW(None, False, _mutex_name())
     if not handle:
         return True  # 创建失败不拦
     if ctypes.get_last_error() == ERROR_ALREADY_EXISTS:
@@ -57,14 +84,21 @@ def _acquire_posix() -> bool:
     global _lock_file
     # 单实例锁按**程序目录**而不是数据目录：同一份程序同时只应有一个实例；
     # 否则用 --data-dir 指定另一个目录就能绕过单实例闸门（更新时尤其危险）。
-    lock_dir = app_dir() / "data"
+    # 测试 / 特殊部署可用 KEYREALM_INSTANCE_LOCK 显式指定锁文件（绝对路径）。
+    override = _lock_override()
+    if override is not None:
+        lock_path = override
+        lock_dir = override.parent
+    else:
+        lock_dir = app_dir() / "data"
+        lock_path = lock_dir / ".instance.lock"
     try:
         lock_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
         return True  # 目录不可写（只读安装位置等）：按「拿不到锁」放行，不能拦启动
     try:
         # "a+" 不清空已有内容：万一另一个实例正持有这把锁，先把它记录的 pid 留着。
-        handle = open(lock_dir / ".instance.lock", "a+", encoding="utf-8")
+        handle = open(lock_path, "a+", encoding="utf-8")
     except OSError:
         return True  # 同上：锁文件建不出来不是「已有实例」
     try:

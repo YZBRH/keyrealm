@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -239,8 +240,9 @@ def _after_unlock(auto_check: bool = True) -> None:
     try:
         up = run_data_upgrades()
         if up.get("upgraded"):
-            _log.info("凭据数据升级完成：%s 条（v%s → v%s）",
-                      up["upgraded"], up.get("from"), up.get("to"))
+            scrubbed = int(up.get("scrubbed") or 0)
+            detail = f"（清理敏感明文 {scrubbed} 条）" if scrubbed else ""
+            _log.info("凭据数据升级完成：%s 条%s", up["upgraded"], detail)
     except Exception:  # noqa: BLE001 - 数据升级失败不该影响解锁
         _log.exception("凭据数据升级失败（不影响解锁）")
     # 解锁后补跑一次「自动检测更新」——启动时应用还没解锁、访问令牌尚未注入，那次检查可能没成
@@ -312,6 +314,46 @@ def _sensitive_keys(credential_type: str) -> set:
     return {f["key"] for f in (record or {}).get("fields_schema", []) if f.get("sensitive")}
 
 
+def _scrub_sensitive_plain() -> int:
+    """把 ``data_plain`` 里**后来才标为 sensitive** 的字段清掉（幂等）。
+
+    凭据创建 / 编辑时按**当时**的插件 schema 拆分明文列：非敏感字段进 ``data_plain``
+    （列表与 MCP 直接回显），敏感字段只进 ``data_encrypted``。字段日后新增
+    ``sensitive`` 标记时（如 GoDaddy ``api_key``），存量凭据的 ``data_plain`` 仍留着旧
+    明文——这里按**当前** schema 删除它。值仍在密文里，验证 / 编辑照常可取，不需要用户
+    重新编辑；只删确有命中的条目，避免无谓写库。
+
+    插件缺失或没有可读 ``fields_schema`` 时按导入口径跳过该条（不猜字段）；**禁用**
+    不算缺失——``plugin_manager.sync_plugins`` 对禁用插件仍写入最新 schema（只是卸载
+    模块），所以禁用插件的存量明文同样要清理。
+    返回被清理的凭据条数。
+    """
+    scrubbed = 0
+    # 同一 credential_type 只查一次 schema（2000 条凭据时避免逐条查插件表）。
+    schema_cache: dict[str, Optional[set]] = {}
+    for cred in db.list_credentials(include_encrypted=False):
+        plain = cred.get("data_plain") or {}
+        if not plain:
+            continue
+        ct = cred.get("credential_type") or ""
+        if ct not in schema_cache:
+            record = db.get_plugin_by_type(ct)
+            fields = (record or {}).get("fields_schema") or []
+            if not record or not fields:
+                schema_cache[ct] = None
+            else:
+                schema_cache[ct] = {
+                    f["key"] for f in fields if f.get("sensitive")
+                }
+        sensitive = schema_cache[ct]
+        if not sensitive or not (sensitive & plain.keys()):
+            continue
+        clean = {k: v for k, v in plain.items() if k not in sensitive}
+        db.update_credential(cred["id"], data_plain=clean)
+        scrubbed += 1
+    return scrubbed
+
+
 def run_data_upgrades() -> dict:
     """把库里遗留的**老格式凭据数据**升级到当前格式（幂等；本进程只跑一次）。
 
@@ -321,39 +363,41 @@ def run_data_upgrades() -> dict:
     **不记录"做到哪"**：规则本身幂等（同一个 `SCHEMA_VERSION` 就是同一套数据结构，见
     `backend/data_upgrades.py`），所以每次启动过一次即可，并且只处理**有升级规则的类型**——
     没有那类凭据就零成本跳过。导入备份在落库前走**同一套规则**，不依赖这里。
+
+    除格式升级外，还按当前 schema 清理 ``data_plain`` 里后来才标为敏感的存量明文
+    （见 ``_scrub_sensitive_plain``）；这一步覆盖**所有**凭据，不受升级规则类型限制。
     """
     global _data_upgrades_done
     if _data_upgrades_done:
-        return {"ok": True, "upgraded": 0, "skipped": True}
-    types = data_upgrades.rule_types()
-    if types is not None and not types:
-        _data_upgrades_done = True
-        return {"ok": True, "upgraded": 0}
+        return {"ok": True, "upgraded": 0, "scrubbed": 0, "skipped": True}
     key = _get_key()
     if key is None:
         return {"ok": False, "message": "保险库未解锁，无法升级数据"}
-    creds = db.list_credentials() if types is None else db.list_credentials(
-        credential_types=sorted(types))
+    types = data_upgrades.rule_types()
     upgraded = 0
-    for cred in creds:
-        ct = cred.get("credential_type") or ""
-        blob = cred.get("data_encrypted")
-        try:
-            data = decrypt_dict(key, blob) if blob else dict(cred.get("data_plain") or {})
-        except Exception:  # noqa: BLE001 - 单条解不开就跳过，别让整体失败
-            continue
-        new = data_upgrades.upgrade_credential(ct, data)
-        if new == data:
-            continue
-        sensitive = _sensitive_keys(ct)
-        db.update_credential(
-            cred["id"],
-            data_encrypted=encrypt_dict(key, new),
-            data_plain={k: v for k, v in new.items() if k not in sensitive},
-        )
-        upgraded += 1
+    if types is None or types:
+        creds = db.list_credentials() if types is None else db.list_credentials(
+            credential_types=sorted(types))
+        for cred in creds:
+            ct = cred.get("credential_type") or ""
+            blob = cred.get("data_encrypted")
+            try:
+                data = decrypt_dict(key, blob) if blob else dict(cred.get("data_plain") or {})
+            except Exception:  # noqa: BLE001 - 单条解不开就跳过，别让整体失败
+                continue
+            new = data_upgrades.upgrade_credential(ct, data)
+            if new == data:
+                continue
+            sensitive = _sensitive_keys(ct)
+            db.update_credential(
+                cred["id"],
+                data_encrypted=encrypt_dict(key, new),
+                data_plain={k: v for k, v in new.items() if k not in sensitive},
+            )
+            upgraded += 1
+    scrubbed = _scrub_sensitive_plain()
     _data_upgrades_done = True
-    return {"ok": True, "upgraded": upgraded}
+    return {"ok": True, "upgraded": upgraded, "scrubbed": scrubbed}
 
 
 def lock_vault() -> dict:
@@ -449,12 +493,18 @@ def read_secret_preview() -> bool:
     return (db.get_setting(SECRET_PREVIEW_KEY, "1") or "").strip() != "0"
 
 
-def display_secret(value: str) -> str:
-    """界面预览位置的统一脱敏出口。"""
+def display_secret(value: str, preview: Optional[bool] = None) -> str:
+    """界面预览位置的统一脱敏出口。
+
+    ``preview`` 由调用方传入时以它为准，避免同一次计算里重复读取设置导致
+    缓存键与掩码结果不一致；不传则现场读取当前开关。
+    """
     text = str(value or "")
     if not text:
         return ""
-    if not read_secret_preview():
+    if preview is None:
+        preview = read_secret_preview()
+    if not preview:
         return "******"
     return mask_display(text)
 
@@ -639,8 +689,12 @@ def _decorate_credentials(creds: list) -> list:
     if key:
         schema_map = {p["credential_type"]: p for p in db.list_plugins()}
         key_fp = hashlib.sha1(key).hexdigest()[:12]
+        # 预览开关一次读清：列表刷新 / 切页时逐条读 settings 会在 2000 条时
+        # 产生大量小查询；这里传给每条凭据，缓存键仍包含该值。
+        preview = read_secret_preview()
         for cred in creds:
-            cred["data_masked"] = _cached_masked_fields(key, key_fp, cred, schema_map)
+            cred["data_masked"] = _cached_masked_fields(
+                key, key_fp, cred, schema_map, preview)
         _prune_mask_cache({c.get("id") for c in creds})
     # 密文只用于上面的掩码计算，前端列表用不到；去掉后 2000 条凭据的响应从
     # ~1.3MB 降到 ~0.9MB，也避免把整个保险库的密文每页刷新一次送进 JS 堆。
@@ -649,20 +703,23 @@ def _decorate_credentials(creds: list) -> list:
     return creds
 
 
-# 掩码缓存：解密 + 截断只依赖「密文 + 当前密钥」，两者都没变就直接复用。
-# 列表页每次刷新 / 切页都会走这里，2000 条可省掉约 20ms 的 AES-GCM 解密。
-_mask_cache: dict[int, tuple[str, str, dict]] = {}
+# 掩码缓存：解密 + 截断只依赖「密文 + 当前密钥 + 预览开关」，三者都没变就直接复用。
+# 预览开关会影响掩码结果（开启为部分值、关闭为 ******），必须计入缓存键，
+# 否则切换开关后会复用旧掩码。列表页每次刷新 / 切页都会走这里，2000 条可省掉
+# 约 20ms 的 AES-GCM 解密。
+_mask_cache: dict[int, tuple[str, str, bool, dict]] = {}
 _MASK_CACHE_LIMIT = 4096
 
 
-def _cached_masked_fields(key: bytes, key_fp: str, cred: dict, schema_map: dict) -> dict:
+def _cached_masked_fields(key: bytes, key_fp: str, cred: dict, schema_map: dict,
+                          preview: bool) -> dict:
     blob = str(cred.get("data_encrypted") or "")
     digest = hashlib.sha1(blob.encode("utf-8")).hexdigest() if blob else ""
     cached = _mask_cache.get(cred["id"])
-    if cached and cached[0] == key_fp and cached[1] == digest:
-        return cached[2]
-    masked = _masked_fields(key, cred, schema_map.get(cred["credential_type"]))
-    _mask_cache[cred["id"]] = (key_fp, digest, masked)
+    if cached and cached[0] == key_fp and cached[1] == digest and cached[2] == preview:
+        return cached[3]
+    masked = _masked_fields(key, cred, schema_map.get(cred["credential_type"]), preview)
+    _mask_cache[cred["id"]] = (key_fp, digest, preview, masked)
     return masked
 
 
@@ -674,7 +731,8 @@ def _prune_mask_cache(seen_ids: set) -> None:
         _mask_cache.pop(cred_id, None)
 
 
-def _masked_fields(key: bytes, cred: dict, plugin_record: Optional[dict]) -> dict:
+def _masked_fields(key: bytes, cred: dict, plugin_record: Optional[dict],
+                   preview: Optional[bool] = None) -> dict:
     sensitive = [
         f["key"] for f in (plugin_record or {}).get("fields_schema", []) if f.get("sensitive")
     ]
@@ -684,7 +742,7 @@ def _masked_fields(key: bytes, cred: dict, plugin_record: Optional[dict]) -> dic
         data = decrypt_dict(key, cred["data_encrypted"])
     except Exception:
         return {}
-    return {k: display_secret(str(data[k])) for k in sensitive if data.get(k)}
+    return {k: display_secret(str(data[k]), preview) for k in sensitive if data.get(k)}
 
 
 def get_credential(credential_id: int) -> Optional[dict]:
@@ -1181,12 +1239,32 @@ def _validate_group_name(name) -> list[str]:
     return []
 
 
+def _group_exists(group_id: int) -> bool:
+    return any(int(g.get("id")) == int(group_id) for g in db.list_groups())
+
+
+def _group_name_taken(name: str, exclude_id: int | None = None) -> bool:
+    for group in db.list_groups():
+        if group.get("name") != name:
+            continue
+        if exclude_id is not None and int(group.get("id")) == int(exclude_id):
+            continue
+        return True
+    return False
+
+
 def create_group(name: str, description: str = "", color: str = "#409EFF") -> dict:
     name = str(name or "").strip()
     errors = _validate_group_name(name)
     if errors:
         return {"error": "validation_failed", "details": errors}
-    return db.create_group(name, description, color)
+    if _group_name_taken(name):
+        return {"error": "name_exists", "message": "分组名称已存在"}
+    try:
+        return db.create_group(name, description, color)
+    except sqlite3.IntegrityError:
+        # 并发窗口由 DB 的 UNIQUE(name) 兜底，同样转成可读错误。
+        return {"error": "name_exists", "message": "分组名称已存在"}
 
 
 def update_group(group_id: int, name: str = None, description: str = None, color: str = None) -> dict:
@@ -1195,8 +1273,15 @@ def update_group(group_id: int, name: str = None, description: str = None, color
         errors = _validate_group_name(name)
         if errors:
             return {"error": "validation_failed", "details": errors}
+        if not _group_exists(group_id):
+            return {"error": "not_found"}
+        if _group_name_taken(name, exclude_id=group_id):
+            return {"error": "name_exists", "message": "分组名称已存在"}
     kwargs = {k: v for k, v in {"name": name, "description": description, "color": color}.items() if v is not None}
-    return db.update_group(group_id, **kwargs) or {"error": "not_found"}
+    try:
+        return db.update_group(group_id, **kwargs) or {"error": "not_found"}
+    except sqlite3.IntegrityError:
+        return {"error": "name_exists", "message": "分组名称已存在"}
 
 
 def delete_group(group_id: int) -> dict:
@@ -1242,7 +1327,10 @@ def credential_capabilities(credential_id: int) -> dict:
         data = decrypt_dict(key, cred["data_encrypted"])
     except Exception:
         data = {}
-    return plugin_manager.plugin_capabilities(cred["credential_type"], data)
+    result = plugin_manager.plugin_capabilities(cred["credential_type"], data)
+    # capabilities 的 note 来自插件上游响应，可能回显凭据明文；返回前端前必须净化。
+    return plugin_manager.redact_capabilities_result(
+        cred["credential_type"], data, result)
 
 
 def web_pick_save_path(default_name: str = "") -> dict:
@@ -1827,7 +1915,8 @@ def list_credential_models(credential_id: int, force: bool = False) -> list:
         data = decrypt_dict(key, cred["data_encrypted"])
     except Exception:
         data = {}
-    reason = anonymous.blocked_reason(data, cred["credential_type"])
+    local = not plugin_manager.plugin_uses_proxy(cred["credential_type"])
+    reason = anonymous.blocked_reason(data, cred["credential_type"], local=local)
     if reason:
         raise RuntimeError(reason)
     return plugin_manager.plugin_models(cred["credential_type"], data, force)
@@ -1843,7 +1932,8 @@ def list_draft_models(credential_type: str, data: Optional[dict] = None, force: 
     if not credential_type:
         return []
     from . import anonymous, plugin_manager
-    reason = anonymous.blocked_reason(data or {}, credential_type)
+    local = not plugin_manager.plugin_uses_proxy(credential_type)
+    reason = anonymous.blocked_reason(data or {}, credential_type, local=local)
     if reason:
         raise RuntimeError(reason)
     return plugin_manager.plugin_models(credential_type, data or {}, force)
