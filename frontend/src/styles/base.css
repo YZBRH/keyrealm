@@ -547,19 +547,29 @@ h4 {
 
 /* ── 7. 表格 ────────────────────────────────────────────────────────── */
 
-.el-table {
+/* 选择器写成 .el-table.el-table：EP 的按需样式是随懒加载页面后注入的（而本文件在
+   main.js 里先引入），同特异性的 `.el-table` 会被 EP 的 el-table.css 盖掉——此前
+   `--el-table-bg-color/--el-table-tr-bg-color` 就被 EP 重新赋成 --el-fill-color-blank，
+   深色主题卡片内（EP 的 html.dark .el-card 会把 --el-fill-color-blank 改成不透明的
+   --el-card-bg-color）表格底色变成了不透明 overlay 色，和固定列压平用的表面色对不上。
+   提高特异性后，主题令牌无论 CSS 注入顺序如何都稳定生效。 */
+.el-table.el-table {
   --el-table-border-color: var(--v-border);
   --el-table-header-bg-color: transparent;
   --el-table-header-text-color: var(--v-text-2);
   --el-table-row-hover-bg-color: var(--v-bg-hover);
   --el-table-bg-color: transparent;
   --el-table-tr-bg-color: transparent;
+  /* 统一的表格表面：不透明实底 + 可选的半透明表面色过层（卡片玻璃色）。
+     所有单元格（含 fixed 首/尾列）都铺同一套表面，固定列作为 sticky 覆盖层
+     保持完全不透明，横向滚动时不会透出被压住的内容，也与中间列底色完全一致。 */
+  --table-surface-base: var(--v-bg-overlay);
+  --table-surface-tint: transparent;
   background: transparent;
   font-size: 13.5px;
 }
 
 .el-table th.el-table__cell {
-  background: transparent;
   font-weight: 600;
   font-size: 12.5px;
   letter-spacing: 0.02em;
@@ -572,10 +582,6 @@ h4 {
   border-bottom: 1px solid var(--v-border);
 }
 
-.el-table__body tr {
-  transition: background-color var(--v-fast) var(--v-ease);
-}
-
 .el-table__inner-wrapper::before,
 .el-table__border-left-patch {
   background-color: var(--v-border);
@@ -585,43 +591,73 @@ h4 {
   line-height: 1.5;
 }
 
-/* ── 7.1 固定列（fixed="left"/"right"）的不透明底 ──────────────────────
-   「操作」列是 sticky 覆盖层：当所有列宽之和超过容器（或用户横向滚动）时，它会压在
-   相邻列**上面**。EP 对这类列的设定是 `background: inherit` —— 让它继承所在行的底色，
-   也就是假定行的底色是实色。本主题为了让表格血融进玻璃面板，把
-   `--el-table-bg-color` / `--el-table-tr-bg-color` 都设成了 transparent，覆盖层于是变成
-   "半透膜"：被压住那列的文字会从按钮后面透出来（「地域列表」里「实例」按钮叠在
-   接入点 `…aliyuncs.com` 上就是一例；鼠标悬停时更明显，因为 EP 悬停时给 td 的也是半透明色）。
-   修法：按表格所在的**那层表面**把覆盖列底色压平成不透明。
-   - 弹窗内的表格 → 弹窗底色 `--v-bg-overlay`（各主题都是实色，可直接用）
-   - 卡片内的表格 → 玻璃卡片色 `--v-glass-bg`（多数主题带 alpha）叠在应用底色 `--v-bg` 上 */
-.el-table .el-table__header-wrapper tr > th.el-table__cell.el-table-fixed-column--left,
-.el-table .el-table__header-wrapper tr > th.el-table__cell.el-table-fixed-column--right,
-.el-table .el-table__body-wrapper tr > td.el-table__cell.el-table-fixed-column--left,
-.el-table .el-table__body-wrapper tr > td.el-table__cell.el-table-fixed-column--right {
-  background-color: var(--table-mask-base, var(--v-bg-overlay));
-  background-image: linear-gradient(var(--table-mask-tint, transparent), var(--table-mask-tint, transparent));
+/* ── 7.1 表格统一不透明表面与行高亮 ────────────────────────────────────
+   fixed="left"/"right" 是 sticky 覆盖层：当列宽之和超过容器或横向滚动时，它会压在
+   相邻列上面。EP 给这类列的默认值是 background: inherit（假定行底色不透明），但我们为了
+   让表格融进玻璃面板，把表格行声明为 transparent；旧实现只给固定列额外压了一层
+   --table-mask-base/--table-mask-tint（卡片内用 --v-bg + --v-glass-bg），而中间列实际显示
+   的是表格/卡片自身的表面，两套算法在不同主题下必然产生色差（例如黑曜主题卡片内，
+   中间列透出 EP 的 --el-fill-color-blank #18181b，固定列压成 #131316，固定列明显更深）。
+   现在让所有 th/td 共用同一套表面（实色底 + 半透明过层，整体不透明），固定列无需任何
+   特殊底色规则；横向滚动时覆盖层与被覆盖层像素颜色一致且不透字。 */
+.el-table.el-table .el-table__header-wrapper .el-table__header tr > th.el-table__cell,
+.el-table.el-table .el-table__body-wrapper .el-table__body tr > td.el-table__cell {
+  background-color: var(--table-surface-base);
+  background-image: linear-gradient(var(--table-surface-tint), var(--table-surface-tint));
 }
 
 .el-dialog .el-table {
-  --table-mask-base: var(--v-bg-overlay);
+  --table-surface-base: var(--v-bg-overlay);
+  --table-surface-tint: transparent;
 }
 
+/* 卡片实际背景是 --v-glass-bg-soft（--v-glass-bg 再兑 22% 透明）叠在 --v-bg 上，
+   这里用同一对令牌压平成不透明的近似卡片底色，避免透字。极光 + 半透明卡片主题
+   （aurora/mint/midnight/nebula）的 padding 区因 backdrop-filter 透出极光，与表格
+   表面仍可能有轻微可测色差，不做像素级追平。 */
 .el-card .el-table {
-  --table-mask-base: var(--v-bg);
-  --table-mask-tint: var(--v-glass-bg);
+  --table-surface-base: var(--v-bg);
+  --table-surface-tint: var(--v-glass-bg-soft);
 }
 
-/* 悬停：EP 用 `tr:hover > td` 把 td 换成半透明 hover 色（特异性 0-4-3），
-   覆盖列必须把同一层色重新压平，否则鼠标移到行上"半透膜"又回来了。
-   叠放顺序：hover 色 → 表面色 → 不透明底。 */
-.el-table--enable-row-hover .el-table__body tr:hover > td.el-table__cell.el-table-fixed-column--left,
-.el-table--enable-row-hover .el-table__body tr:hover > td.el-table__cell.el-table-fixed-column--right,
-.el-table__body tr.hover-row > td.el-table__cell.el-table-fixed-column--left,
-.el-table__body tr.hover-row > td.el-table__cell.el-table-fixed-column--right {
-  background-color: var(--table-mask-base, var(--v-bg-overlay));
+/* 悬停/选中：去掉 EP 在 .el-table--enable-row-transition 下给 td 的
+   `transition: background-color .25s 1ms`。旧实现里中间列走 background-color 过渡（0.25s），
+   固定列走 background-image 渐变（不可过渡、瞬时切换），于是同一行里固定列先亮、中间列
+   慢半拍；此外 EP 的 tr.hover-row 来自 30ms 防抖 + rAF 的 JS 回调，不应成为高亮生效条件。
+   现在所有列共用同一套 background-image 叠层、无过渡，并由 :hover 直接即时命中。
+   条纹行与当前行也按同样方式压平，悬停优先级最高（与 EP 语义一致）。 */
+.el-table.el-table .el-table__body-wrapper .el-table__body td.el-table__cell {
+  transition: none;
+}
+
+.el-table.el-table .el-table__body-wrapper .el-table__body tr.el-table__row--striped > td.el-table__cell {
+  background-color: var(--table-surface-base);
+  background-image: linear-gradient(var(--el-fill-color-lighter), var(--el-fill-color-lighter)),
+    linear-gradient(var(--table-surface-tint), var(--table-surface-tint));
+}
+
+.el-table.el-table .el-table__body-wrapper .el-table__body tr.current-row > td.el-table__cell {
+  background-color: var(--table-surface-base);
+  background-image: linear-gradient(var(--el-table-current-row-bg-color), var(--el-table-current-row-bg-color)),
+    linear-gradient(var(--table-surface-tint), var(--table-surface-tint));
+}
+
+.el-table.el-table .el-table__body-wrapper .el-table__body tr:hover > td.el-table__cell {
+  background-color: var(--table-surface-base);
   background-image: linear-gradient(var(--v-bg-hover), var(--v-bg-hover)),
-    linear-gradient(var(--table-mask-tint, transparent), var(--table-mask-tint, transparent));
+    linear-gradient(var(--table-surface-tint), var(--table-surface-tint));
+}
+
+/* 展开行（Logs 页 MCP 操作日志等）：EP 的 `.el-table__expanded-cell:hover` 带
+   `background-color: #0000 !important`，会把 td 的实底剥成透明、只剩半透明过层。
+   展开单元格固定使用同一套不透明表面，悬停也不切换行高亮色（EP 原本就用透明覆盖
+   来取消展开行 hover 高亮）；选择器与通用 tr:hover 同等特异性且置于其后以压过它。
+   只作用于展开单元格 td 本身，不影响其内部组件/嵌套表格样式。 */
+.el-table.el-table .el-table__body-wrapper .el-table__body td.el-table__expanded-cell,
+.el-table.el-table .el-table__body-wrapper .el-table__body tr:hover > td.el-table__expanded-cell {
+  background-color: var(--table-surface-base) !important;
+  background-image: linear-gradient(var(--table-surface-tint), var(--table-surface-tint));
+  transition: none;
 }
 
 /* ── 8. 标签 / 提示 / 空态 / 分隔线 / 进度 ──────────────────────────── */

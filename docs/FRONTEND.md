@@ -168,31 +168,38 @@ Element Plus 2.x 的 `fixed="left"/"right"` **不是**另起一张克隆表，�
 重叠是必然的，不是 bug。
 
 EP 自己给这类列的规则是 `background: inherit`——继承所在行的底色，等于**假定行是不透明的**。
-但本项目的主题为了让表格融进玻璃面板，把 `--el-table-bg-color` / `--el-table-tr-bg-color` 都设成
-`transparent`（`base.css`）。于是覆盖层变成一层「半透膜」：被压住的文字会**从按钮后面透出来**。
-
+因此只要表格单元格是透明底，覆盖列就会变成一层「半透膜」：被压住的文字会**从按钮后面透出来**。
 症状是「云主机实例列表」里「实例」按钮显示异常（`tmp/cdp_list_rowactions.mjs` 可复现）：
 「地域列表」列宽 地域 ID 120 + 名称 120 + 接入点 220 + 操作 190 = 650 > 弹窗可用 562，
 `el-scrollbar__wrap` 的 `scrollWidth 650 > clientWidth 562` → 220px 的「接入点」列（x 599→819）与
-190px 的「操作」列（x 731→921）**重叠 88px**，而操作列 `background-color: rgba(0, 0, 0, 0)`，
-字符串 `…aliyuncs.com` 的半截就压在绿色「实例」按钮上。鼠标悬停时更糟：EP 的悬停规则
-（`.el-table--enable-row-hover .el-table__body tr:hover > td.el-table__cell`，特异性 **0-4-3**）
-把 **td** 换成半透明 hover 色，半透膜又回来了。
+190px 的「操作」列（x 731→921）**重叠 88px**。
 
-修法（`base.css` 7.1 段）：按表格所在的**那层表面**把覆盖列底色**压平**成不透明——
-`background-color: <不透明底>` 再叠一层 `background-image: linear-gradient(<半透明色>, <半透明色>)`，
-整体不透明、视觉上等价于「半透明色叠在不透明底上」。表面色用 CSS 变量分派：
-`.el-dialog .el-table` 用弹窗底 `--v-bg-overlay`（各主题均为实色）；
-`.el-card .el-table` 用 `--v-bg` + `--v-glass-bg`（玻璃卡片色多数主题带 alpha，故压两层）。
-悬停态必须**再压平一次**（hover 色 → 表面色 → 不透明底三层），否则鼠标一上去又漏。
-修复后 sticky 单元格 `background-color: rgb(24,24,27)`（弹窗内）/ `rgb(9,9,11)`（卡片内），
-悬停时保持不透明底 + `linear-gradient(hover)`。
+现行修法（`base.css` 7 段与 7.1 段）：不再只为固定列单独补不透明底，而是让**所有 th/td 共用
+同一套不透明表面**——`background-color: var(--table-surface-base)` 再叠一层
+`background-image: linear-gradient(var(--table-surface-tint), var(--table-surface-tint))`，
+整体不透明、视觉上等价于「半透明色叠在不透明底上」。表面色按表格所在容器分派：
+默认/`.el-dialog .el-table` 用弹窗底 `--v-bg-overlay`（各主题均为实色）；
+`.el-card .el-table` 用 `--v-bg` 底 + `--v-glass-bg-soft` 过层，把表格统一成不透明的
+近似卡片底色，避免透字。
+因为首/中/尾列计算出的背景完全相同，固定列既不会透出下层文字，也不会比中间列更深。
+注意：在 aurora/mint/midnight/nebula 这类极光 + 半透明卡片主题中，卡片 padding 区实际
+经 `backdrop-filter` 透出并模糊了极光背景，与表格的不透明近似表面之间可能有轻微可测色差
+——这是为避免透字而做的取舍，不追求与卡片 padding 像素级同色，也不为此改动实现。
 
-> 注意 `color-mix()` 做不到这件事——它会把 alpha 平均掉，压不出不透明底。必须用
+> 注意 `color-mix()` 做不到直接把带 alpha 的表面色压成不透明——必须用
 > 「实色底 + 半透明渐变过层」这个写法。
 >
 > 覆盖列仍然会**盖住**相邻列的内容（粘性定位的本质），本修法只保证「盖住 = 干净遮盖」而不是
 > 「透出乱字」。要连内容一起看清，只能重新分配列宽让它不溢出（见下节「任务」表格的老问题）。
+
+行高亮（悬停/条纹/当前行）同样对**所有列**用同一套 `background-image` 叠层规则（hover 色叠在
+表面层之上），并显式关闭 EP `.el-table--enable-row-transition` 给 td 的
+`transition: background-color .25s 1ms`。旧实现里中间列走 0.25s 过渡、固定列靠不可过渡的
+渐变瞬时切换，导致固定列先亮、中间列慢半拍；此外 EP 的 `tr.hover-row` 类来自 30ms 防抖 +
+rAF 的 JS 回调，现在高亮由 `tr:hover` 直接即时命中，不再依赖该 JS 类。为避免 EP 按需样式
+晚于 `base.css` 注入时同特异性覆盖主题令牌，相关选择器统一写成 `.el-table.el-table`
+（同时修正了 EP `html.dark .el-card` 改写 `--el-fill-color-blank` 导致深色卡片内表格
+底色与固定列不一致的问题）。
 
 ### 浮层的包含块：进场动画不能留 `transform`
 
