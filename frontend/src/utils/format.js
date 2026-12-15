@@ -52,49 +52,98 @@ export function formatRelative(value, fallback = '从未') {
   return formatDateTime(date)
 }
 
-const STATUS_TEXT = {
-  valid: '有效',
+// 状态元数据唯一来源：文案 / 主题色令牌 / el-tag 语义 type 都在这里维护。
+// 凭据列表状态徽章、状态筛选下拉、仪表盘状态矩阵 / 类别堆叠条 / 状态环 / 最近活动
+// 全部复用本表，避免各页面各写一份导致文案与配色漂移。
+export const STATUS_META = {
+  valid: { label: '有效', color: 'var(--v-success)', tagType: 'success' },
   // 凭据已认证、但受配额 / IP 白名单 / 权限限制（部分插件明确返回 restricted）
-  restricted: '受限',
-  invalid: '失效',
-  error: '错误',
-  unknown: '未验证',
+  restricted: { label: '受限', color: 'var(--v-restricted)', tagType: 'primary' },
+  invalid: { label: '失效', color: 'var(--v-danger)', tagType: 'danger' },
+  error: { label: '错误', color: 'var(--v-warning)', tagType: 'warning' },
+  unknown: { label: '未验证', color: 'var(--v-info)', tagType: 'info' },
   // 派生状态：凭据所属的**插件**被禁用。它不是 DB 里 status 列的取值——插件启用/禁用只是
   // plugins/.state.json 里的一个开关，重新启用后状态必须能自动回到原值，所以这个状态由前端
   // 按插件启用状态实时派生（见 Credentials.vue 的 effectiveStatus()），绝不写进库。
-  plugin_disabled: '插件禁用',
+  plugin_disabled: { label: '插件禁用', color: 'var(--v-info)', tagType: 'info' },
 }
 
+// 入库状态键（顺序与后端 dashboard_overview 的状态桶 / 仪表盘图例与状态环一致）
+export const STATUS_KEYS = ['valid', 'restricted', 'invalid', 'error', 'unknown']
+
 export function statusText(status) {
-  return STATUS_TEXT[status] || status || '未验证'
+  const meta = STATUS_META[status]
+  if (meta) return meta.label
+  return status || STATUS_META.unknown.label
+}
+
+export function statusColor(status) {
+  return (STATUS_META[status] || STATUS_META.unknown).color
 }
 
 export function statusTagType(status) {
-  switch (status) {
-    case 'valid':
-      return 'success'
-    case 'restricted':
-      // 受限 ≠ 异常：用蓝色（primary）与「异常」的黄色 warning 区分开
-      return 'primary'
-    case 'invalid':
-      return 'danger'
-    case 'error':
-      return 'warning'
-    // 「未验证」与「插件禁用」都是「没有结论」，共用灰色标签；插件禁用另有 tooltip 说明缘由
-    default:
-      return 'info'
-  }
+  return (STATUS_META[status] || STATUS_META.unknown).tagType
 }
 
 // 注意：这里**不含** plugin_disabled。它是前端派生状态，不是 DB 里的值，而这个下拉是直接
 // 递给后端 list_credentials(status=…) 做 SQL 过滤的，加进来只会永远筛出 0 条。
-export const STATUS_OPTIONS = [
-  { label: '有效', value: 'valid' },
-  { label: '受限', value: 'restricted' },
-  { label: '失效', value: 'invalid' },
-  { label: '错误', value: 'error' },
-  { label: '未验证', value: 'unknown' },
-]
+export const STATUS_OPTIONS = STATUS_KEYS.map((value) => ({
+  value,
+  label: STATUS_META[value].label,
+}))
+
+// ── 列表类操作 tag 列语义着色 ───────────────────────────────
+// 仅在 columns[].type === 'tag' 时使用：
+//   · 列声明了 tag_types（{ 值: el-tag type }）→ 以显式映射为准；
+//   · 否则只对状态语义列（key 含 status / state / lifecycle）做值映射，避免把 DNS 记录类型
+//     （A / AAAA / CNAME）、是否、文件类型、平台名等普通枚举误染成状态色；
+//   · 未知值返回 ''，保持 el-tag 默认主色外观。
+const LIST_TAG_STATUS_KEY = /status|state|lifecycle/i
+const EL_TAG_TYPES = new Set(['primary', 'success', 'info', 'warning', 'danger'])
+const TAG_SUCCESS_VALUES = new Set([
+  '运行', '运行中', '可用', '启用', '已启用', '正常', '成功',
+  'active', 'running', 'available', 'enabled', 'valid', 'ok',
+])
+const TAG_DANGER_VALUES = new Set([
+  '失效', '失败', '错误', '禁用', '已禁用', '停用', '已停用', '已删除', '冻结', '终止',
+  '无权限', '凭据无效', '服务端错误',
+  'terminated', 'disabled', 'failed', 'failure', 'invalid', 'error', 'deleted', 'frozen',
+])
+const TAG_WARNING_VALUES = new Set([
+  '启动中', '停止中', '待处理', '额度受限',
+  'pending', 'stopping', 'shutting-down', 'shutting_down', 'shutting down',
+])
+const TAG_INFO_VALUES = new Set([
+  '停止', '已停止', '未启用', '未激活', '未知',
+  'stopped', 'unknown',
+])
+
+function lookupExplicitTagType(map, raw) {
+  if (Object.prototype.hasOwnProperty.call(map, raw)) return map[raw]
+  const lower = raw.toLowerCase()
+  for (const [key, value] of Object.entries(map)) {
+    if (String(key).trim().toLowerCase() === lower) return value
+  }
+  return undefined
+}
+
+export function listTagType(col, value) {
+  if (value === null || value === undefined) return ''
+  const raw = String(value).trim()
+  if (!raw || raw === '—') return ''
+  const explicit = col && col.tag_types
+  if (explicit && typeof explicit === 'object' && !Array.isArray(explicit)) {
+    const mapped = lookupExplicitTagType(explicit, raw)
+    return typeof mapped === 'string' && EL_TAG_TYPES.has(mapped) ? mapped : ''
+  }
+  if (!col || !LIST_TAG_STATUS_KEY.test(String(col.key || ''))) return ''
+  const normalized = raw.toLowerCase()
+  if (TAG_SUCCESS_VALUES.has(normalized)) return 'success'
+  if (TAG_DANGER_VALUES.has(normalized)) return 'danger'
+  if (TAG_WARNING_VALUES.has(normalized)) return 'warning'
+  if (TAG_INFO_VALUES.has(normalized)) return 'info'
+  return ''
+}
 
 /**
  * 归一化 manifest 里 `select` 字段的 options。

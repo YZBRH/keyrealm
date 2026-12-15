@@ -6,7 +6,7 @@ import { ArrowLeft, ArrowRight, Back, Check, CircleClose, CopyDocument, Delete, 
 
 import StatusBadge from '@/components/StatusBadge.vue'
 import { useVaultStore } from '@/stores/vault'
-import { STATUS_OPTIONS, formatDateTimeFull, normalizeOptions, visibleFields } from '@/utils/format'
+import { STATUS_OPTIONS, formatDateTimeFull, listTagType, normalizeOptions, visibleFields } from '@/utils/format'
 import api, { EVENTS } from '@/api'
 import { inlineIcon } from '@/utils/pluginIcon'
 
@@ -579,6 +579,7 @@ function rowOnlyActionIds(actions) {
 }
 
 const actionMenu = ref({ visible: false, x: 0, y: 0, row: null, items: [], all: [], note: '', pending: false })
+const actionMenuGroups = computed(() => groupActionItems(actionMenu.value.items))
 
 function closeActionMenu() {
   actionMenu.value.visible = false
@@ -609,6 +610,51 @@ async function placeActionMenu(anchorRect) {
   }
   actionMenu.value.x = x
   actionMenu.value.y = y
+}
+
+/** 操作声明里的 order（缺省 999，小的在前） */
+function actionOrder(action) {
+  const value = Number(action && action.order)
+  return Number.isFinite(value) ? value : 999
+}
+
+/** 写操作名称里已带的写提示（如「（写操作）」「匿名写探测」），命中后不再追加「（写）」 */
+const WRITE_LABEL_HINT_RE = /[（(]\s*写(?:操作)?\s*[）)]|写/
+
+/** 按 write 标记补「（写）」提示；名称自身已含写提示时不重复追加。 */
+function withWriteHint(label, write) {
+  if (!write) return label
+  const text = label == null ? '' : String(label)
+  return WRITE_LABEL_HINT_RE.test(text) ? text : `${text}（写）`
+}
+
+/** 菜单项文案：write: true 的操作按文档口径加「（写）」提示 */
+function actionDisplayName(action) {
+  const label = (action && (action.name || action.id)) || ''
+  return withWriteHint(label, !!(action && action.write))
+}
+
+/**
+ * 顶层操作菜单分组：按 action.group 分组（空 / 缺失归入无标题分组），
+ * 组间按组内最小 order、同值按首次声明顺序排列，组内按 order 稳定排序。
+ */
+function groupActionItems(actions) {
+  const groups = new Map()
+  ;(actions || []).forEach((action, index) => {
+    const name = String((action && action.group) || '').trim()
+    if (!groups.has(name)) {
+      groups.set(name, { name, items: [], minOrder: actionOrder(action), firstIndex: index })
+    }
+    const group = groups.get(name)
+    group.items.push(action)
+    group.minOrder = Math.min(group.minOrder, actionOrder(action))
+  })
+  return [...groups.values()]
+    .sort((a, b) => (a.minOrder - b.minOrder) || (a.firstIndex - b.firstIndex))
+    .map((group) => ({
+      ...group,
+      items: group.items.slice().sort((a, b) => actionOrder(a) - actionOrder(b)),
+    }))
 }
 
 /** 点「操作」：0 个 → 提示；1 个 → 直接进；≥2 个 → 弹选择菜单 */
@@ -652,13 +698,13 @@ async function openActions(row, event) {
     return
   }
 
-  const sorted = [...topLevel].sort((a, b) => (a.order ?? 999) - (b.order ?? 999))
   actionMenu.value = {
     visible: true,
     x: anchorRect ? anchorRect.left : (event?.clientX ?? 0),
     y: anchorRect ? anchorRect.bottom + 4 : (event?.clientY ?? 0),
     row,
-    items: sorted,
+    // 保留声明顺序，分组与组内 order 排序统一交给 groupActionItems()
+    items: topLevel,
     all: actions,
     note: '',
     pending: true,
@@ -667,7 +713,7 @@ async function openActions(row, event) {
   // 菜单先按声明全列出，权限探测回来再收敛（避免「先显示后消失」的抖动）
   loadCapabilities(row.id).then((caps) => {
     if (!actionMenu.value.visible) return
-    const available = filterActions(sorted, caps)
+    const available = filterActions(topLevel, caps)
     actionMenu.value.items = available
     actionMenu.value.note = caps.note
     actionMenu.value.pending = false
@@ -968,6 +1014,7 @@ function returnToPreviousList() {
 // 由双击直接触发，菜单里只在没有其它可用动作时才补一个「打开」。
 
 const listCtx = ref({ visible: false, x: 0, y: 0, row: null, actions: [] })
+let listCtxToken = 0
 
 /** 下钻面包屑用：取该行最能代表「进入的是哪个容器」的字段，只保留最后一段。 */
 function rowCrumbLabel(row) {
@@ -986,9 +1033,11 @@ function rowCrumbLabel(row) {
   return text.slice(text.lastIndexOf('/') + 1)
 }
 
-function listActionsFor(row) {
-  const enabled = (actionDialog.value.listRowActions || [])
+function listActionsFor(row, caps = null) {
+  let enabled = (actionDialog.value.listRowActions || [])
     .filter((rowAction) => !rowActionDisabled(rowAction, row))
+  // 与顶层操作菜单共用 capabilities 过滤（available === null 时 fail-open 全部可用）
+  if (caps) enabled = filterActions(enabled, caps)
   if (!enabled.length) return []
   const nonNav = enabled.filter((rowAction) => {
     const target = findAction(rowAction.id)
@@ -997,10 +1046,21 @@ function listActionsFor(row) {
   return nonNav.length ? nonNav : enabled
 }
 
-function openListContextMenu(row, column, event) {
-  const actions = listActionsFor(row)
-  if (!actions.length) return
-  event.preventDefault()
+async function openListContextMenu(row, column, event) {
+  const candidate = listActionsFor(row)
+  if (!candidate.length) return
+  // contextmenu 的默认菜单必须在任何 await 之前拦掉，否则异步等到权限探测时浏览器菜单已弹出
+  if (event) event.preventDefault()
+  const token = ++listCtxToken
+  const caps = await loadCapabilities(row.id)
+  // 探测期间菜单被关闭 / 又右键了别的行 → 丢弃过期结果
+  if (token !== listCtxToken) return
+  const actions = listActionsFor(row, caps)
+  if (!actions.length) {
+    closeListContextMenu()
+    ElMessage.info(caps.note || '该凭据暂无可用操作')
+    return
+  }
   const width = 170
   const height = 16 + actions.length * 34
   listCtx.value = {
@@ -1013,6 +1073,7 @@ function openListContextMenu(row, column, event) {
 }
 
 function closeListContextMenu() {
+  listCtxToken += 1
   if (listCtx.value.visible) {
     listCtx.value = { visible: false, x: 0, y: 0, row: null, actions: [] }
   }
@@ -1020,8 +1081,10 @@ function closeListContextMenu() {
 
 function listCtxLabel(rowAction) {
   const target = findAction(rowAction.id)
-  if (target && (target.kind || '') === 'list') return '打开'
-  return rowAction.label || rowAction.id
+  const label = target && (target.kind || '') === 'list'
+    ? '打开'
+    : (rowAction.label || rowAction.id)
+  return withWriteHint(label, !!(target && target.write))
 }
 
 function runListCtxAction(rowAction) {
@@ -1312,7 +1375,13 @@ function isPluginEnabled(type) {
 /** 「操作」按钮不可用的原因；空串 = 可用（tooltip 随之关闭）。 */
 function actionHint(row) {
   if (!isPluginEnabled(row.credential_type)) return '插件已禁用'
-  if (!pluginFor(row.credential_type)?.has_actions) return '暂无可用功能'
+  const plugin = pluginFor(row.credential_type)
+  // 优先用后端按凭据数据算出的行级 has_actions（actions(data) 是否非空）；
+  // 缺失时回退插件级 has_actions，兼容旧数据 / mock。
+  const hasActions = typeof row.has_actions === 'boolean'
+    ? row.has_actions
+    : !!plugin?.has_actions
+  if (!hasActions) return '暂无可用功能'
   return ''
 }
 
@@ -3124,14 +3193,17 @@ onMounted(async () => {
       :style="{ left: `${actionMenu.x}px`, top: `${actionMenu.y}px` }"
       @click.stop
     >
-      <div
-        v-for="item in actionMenu.items"
-        :key="item.id"
-        class="ctx-item"
-        @click="pickFromMenu(item)"
-      >
-        <div>{{ item.name || item.id }}</div>
-      </div>
+      <template v-for="group in actionMenuGroups" :key="group.name || '__ungrouped'">
+        <div v-if="group.name" class="ctx-group-title">{{ group.name }}</div>
+        <div
+          v-for="item in group.items"
+          :key="item.id"
+          class="ctx-item"
+          @click="pickFromMenu(item)"
+        >
+          <div>{{ actionDisplayName(item) }}</div>
+        </div>
+      </template>
       <div v-if="actionMenu.pending" class="ctx-hint">正在检测权限…</div>
       <div v-else-if="actionMenu.note" class="ctx-hint">{{ actionMenu.note }}</div>
     </div>
@@ -3433,7 +3505,12 @@ onMounted(async () => {
           >
             <template #default="{ row }">
               <code v-if="col.mono" class="mono">{{ row[col.key] ?? '—' }}</code>
-              <el-tag v-else-if="col.type === 'tag'" size="small" effect="plain">
+              <el-tag
+                v-else-if="col.type === 'tag'"
+                size="small"
+                effect="plain"
+                :type="listTagType(col, row[col.key])"
+              >
                 {{ row[col.key] ?? '—' }}
               </el-tag>
               <span v-else>{{ row[col.key] ?? '—' }}</span>
@@ -4121,6 +4198,22 @@ onMounted(async () => {
   color: var(--el-text-color-secondary);
 }
 
+.ctx-group-title {
+  margin-top: 2px;
+  padding: 6px 10px 2px;
+  border-top: 1px solid var(--el-border-color-lighter);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: var(--el-text-color-secondary);
+}
+
+.ctx-group-title:first-child {
+  margin-top: 0;
+  padding-top: 4px;
+  border-top: 0;
+}
+
 .sort-field {
   width: 132px;
 }
@@ -4179,10 +4272,10 @@ onMounted(async () => {
   padding: 4px;
   display: flex;
   flex-direction: column;
-  border: 1px solid rgba(255, 255, 255, 0.1);
-  border-radius: 8px;
-  background: #12161c;
-  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
+  background: var(--el-bg-color-overlay);
+  border: 1px solid var(--el-border-color-light);
+  border-radius: 6px;
+  box-shadow: var(--el-box-shadow-light);
 }
 
 .list-ctx-item {
@@ -4197,6 +4290,6 @@ onMounted(async () => {
 }
 
 .list-ctx-item:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--el-fill-color-light);
 }
 </style>

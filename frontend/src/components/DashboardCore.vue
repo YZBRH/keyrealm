@@ -11,6 +11,7 @@
 import {
   computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch,
 } from 'vue'
+import { STATUS_KEYS, statusColor } from '@/utils/format'
 
 const props = defineProps({
   health: { type: Object, default: () => ({ rate: 0, valid: 0, total: 0 }) },
@@ -20,7 +21,7 @@ const props = defineProps({
   active: { type: Boolean, default: true },
 })
 
-const STATUS_ORDER = ['valid', 'restricted', 'invalid', 'error', 'unknown']
+const STATUS_ORDER = STATUS_KEYS
 const VIEW = 360
 const RADIUS = 132
 const CIRC = 2 * Math.PI * RADIUS
@@ -301,6 +302,7 @@ onBeforeUnmount(() => {
         class="core-ring-seg"
         :class="`is-${segment.key}`"
         :cx="VIEW / 2" :cy="VIEW / 2" :r="RADIUS"
+        :stroke="statusColor(segment.key)"
         :stroke-dasharray="`${segment.length} ${Math.max(0, CIRC - segment.length)}`"
         :stroke-dashoffset="-segment.offset"
       />
@@ -406,11 +408,9 @@ onBeforeUnmount(() => {
   transition: stroke-dasharray var(--v-base) var(--v-ease-out);
 }
 
-.core-ring-seg.is-valid { stroke: var(--v-success); }
-.core-ring-seg.is-restricted { stroke: var(--v-restricted); opacity: 0.9; }
-.core-ring-seg.is-invalid { stroke: var(--v-danger); }
-.core-ring-seg.is-error { stroke: var(--v-warning); }
-.core-ring-seg.is-unknown { stroke: var(--v-info); opacity: 0.65; }
+/* 颜色取自 utils/format.js 的 STATUS_META（模板 :stroke），这里只保留各段既有透明度语义 */
+.core-ring-seg.is-restricted { opacity: 0.9; }
+.core-ring-seg.is-unknown { opacity: 0.65; }
 
 .core-ring-inner {
   fill: none;

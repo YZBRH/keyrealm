@@ -18,7 +18,7 @@ import BatchVerifyDialog from '@/components/BatchVerifyDialog.vue'
 import DashboardCore from '@/components/DashboardCore.vue'
 import { api, EVENTS, onEvent } from '@/api'
 import { useVaultStore } from '@/stores/vault'
-import { formatDateTime, formatRelative, statusText } from '@/utils/format'
+import { STATUS_KEYS, STATUS_META, formatDateTime, formatRelative, statusColor, statusText } from '@/utils/format'
 
 const router = useRouter()
 const vaultStore = useVaultStore()
@@ -39,7 +39,7 @@ const MODULES = [
   { key: 'core', row: 'top', label: '健康度核心', desc: '状态环、轨道与健康度' },
   { key: 'system', row: 'top', label: '系统状态', desc: 'MCP / 代理 / TLS / 匿名模式 / 任务' },
   { key: 'categories', row: 'mid', label: '类别分布', desc: '按插件类别的凭据数量与状态构成' },
-  { key: 'risks', row: 'mid', label: '风险队列', desc: '失效、异常、从未验证与长期未验证' },
+  { key: 'risks', row: 'mid', label: '风险队列', desc: '失效、错误、从未验证与长期未验证' },
   { key: 'activity', row: 'bottom', label: '最近活动', desc: '最近验证记录与进行中的后台任务' },
   { key: 'groups', row: 'bottom', label: '分组矩阵', desc: '按分组统计凭据数量' },
 ]
@@ -91,18 +91,10 @@ let clockTimer = null
 let reloadTimer = null
 let unsubs = []
 
-const STATUS_META = {
-  valid: { label: '有效', color: 'var(--v-success)' },
-  restricted: { label: '受限', color: 'var(--v-restricted)' },
-  invalid: { label: '失效', color: 'var(--v-danger)' },
-  error: { label: '异常', color: 'var(--v-warning)' },
-  unknown: { label: '未知', color: 'var(--v-info)' },
-}
-
 const statusList = computed(() => {
   const counts = (overview.value && overview.value.status) || {}
-  return Object.entries(STATUS_META).map(([key, meta]) => ({
-    key, ...meta, count: Number(counts[key]) || 0,
+  return STATUS_KEYS.map((key) => ({
+    key, ...STATUS_META[key], count: Number(counts[key]) || 0,
   }))
 })
 
@@ -129,12 +121,10 @@ const categoryRows = computed(() => {
     return {
       ...item,
       width: `${Math.max(8, Math.round((count / max) * 100))}%`,
-      parts: [
-        { key: 'valid', value: item.valid, color: 'var(--v-success)' },
-        { key: 'invalid', value: item.invalid, color: 'var(--v-danger)' },
-        { key: 'error', value: item.error, color: 'var(--v-warning)' },
-        { key: 'unknown', value: item.unknown, color: 'var(--v-info)' },
-      ].filter((part) => part.value > 0)
+      // 状态段顺序与状态矩阵图例 / 状态环一致，且包含后端 categories 桶里的 restricted
+      parts: STATUS_KEYS.map((key) => ({
+        key, value: item[key], color: STATUS_META[key].color,
+      })).filter((part) => part.value > 0)
         .map((part) => ({ ...part, width: `${(part.value / count) * 100}%` })),
     }
   })
@@ -562,7 +552,7 @@ onBeforeUnmount(() => {
           </header>
           <ul v-if="recentRows.length" class="activity-list">
             <li v-for="item in recentRows" :key="item.id" @click="openRecent(item)">
-              <i :style="{ background: (STATUS_META[item.status] || STATUS_META.unknown).color }" />
+              <i :style="{ background: statusColor(item.status) }" />
               <span class="activity-name">{{ item.name }}</span>
               <span class="activity-status">{{ statusText(item.status) }}</span>
               <span class="activity-time" :title="formatDateTime(item.at)">

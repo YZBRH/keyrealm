@@ -10,6 +10,7 @@
 
 import { PLUGIN_ICON_IMAGES } from './pluginIcons'
 import { MOCK_PLUGINS } from './mockPlugins'
+import { STATUS_KEYS, STATUS_META } from '../utils/format'
 
 const MOCK_PASSWORD = 'demo1234'
 const LATENCY = 120
@@ -595,7 +596,7 @@ export function createMockApi() {
     async set_credential_status(id, status, note = '') {
       await delay(80)
       requireUnlocked()
-      const labels = { valid: '有效', invalid: '失效', error: '错误', unknown: '未验证' }
+      const labels = Object.fromEntries(STATUS_KEYS.map((key) => [key, STATUS_META[key].label]))
       if (!labels[status]) throw new Error(`不支持的状态：${status}`)
       const target = state.credentials.find((item) => item.id === Number(id))
       if (!target) throw new Error(`凭据 #${id} 不存在`)

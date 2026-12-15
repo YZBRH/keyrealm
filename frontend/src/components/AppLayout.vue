@@ -238,7 +238,7 @@ const batchBannerVisible = computed(
   () => vaultStore.batch.running || !!vaultStore.batch.result,
 )
 
-/** 完成后横幅的配色：有异常要一眼看出来，正常则是成功色。 */
+/** 完成后横幅的配色：有错误要一眼看出来，正常则是成功色。 */
 const batchBannerType = computed(() => {
   const result = vaultStore.batch.result
   if (!result || result.canceled) return 'info'
@@ -252,7 +252,7 @@ const batchSummary = computed(() => {
     return `批量验证已取消（已处理 ${result.done ?? 0}/${result.total ?? 0}）`
   }
   const skipped = result.skipped ? `（跳过 ${result.skipped}）` : ''
-  return `批量验证完成：有效 ${result.valid} · 无效 ${result.invalid} · 异常 ${result.error}${skipped}`
+  return `批量验证完成：有效 ${result.valid} · 无效 ${result.invalid} · 错误 ${result.error}${skipped}`
 })
 
 /** 运行中横幅的抬头：区分「自己点的」与「背后跑起来的」，用户才知道界面为什么被锁/没被锁。 */
