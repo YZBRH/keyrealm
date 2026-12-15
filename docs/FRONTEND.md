@@ -527,8 +527,8 @@ App.vue
 中文名用 `Intl.Collator('zh-Hans-CN', { numeric: true })` 比较，避免按 UTF-16 码点乱序。
 
 > 实现上每个排序依据只写**升序方向**的比较函数（`SORT_COMPARATORS`），方向由外层统一乘 ±1；
-> 「状态」的升序即「问题优先」（`invalid` → `error` → `unknown` → `valid` → `plugin_disabled`；
-> 末位那个是派生状态「插件禁用」，见上）。
+> 「状态」的升序即「问题优先」（`invalid` → `error` → `restricted` → `unknown` → `valid` →
+> `plugin_disabled`；末位那个是派生状态「插件禁用」，见上）。
 
 **分页**：列表默认**每页 10 条**，预设 **5 / 10 / 20 / 50**，但下拉允许**手输自定义条数**
 （`filterable` + `allow-create`）。控件在**筛选框**里（与「搜索 / 分组 / 状态」同一个 `el-card`，
@@ -574,8 +574,9 @@ App.vue
   **「暂无可用功能」**。原本的做法是 `v-if="…has_actions"` 直接隐藏，于是同一列里「有操作的行」
   多一枚按钮、「没操作的行」少一枚，**每行的按钮位置都对不齐**。
   判断依据优先用后端凭据列表行里的 `has_actions`（`_decorate_credentials` 解密该行数据后调用
-  `actions(data)` 是否非空计算；结果按 key 指纹 + 密文摘要 + 插件启用状态缓存，插件禁用或
-  `actions` 异常均记 false；列表 / 分页 / 按 id 取行都带该布尔字段，响应不夹带明文或密文）。
+  `actions(data)` 是否非空计算；结果按 key 指纹 + 密文摘要 + 插件启用状态 + 插件代际缓存，
+  插件禁用或 `actions` 异常均记 false，插件重载 / 卸载 / 删除会推进插件代际使缓存自动失效；
+  列表 / 分页 / 按 id 取行都带该布尔字段，响应不夹带明文或密文）。
   行级字段缺失时回退插件记录的 `has_actions`（后端 `list_plugins()` 写入，= 模块存在且声明了
   `actions`），兼容旧数据 / mock。
 - 置灰与提示由 `actionHint(row)` 一处收口：插件禁用 → 「插件已禁用」；插件启用但无操作 →
@@ -593,6 +594,8 @@ App.vue
 | `chat` | 对话气泡；模型下拉**常驻一个「获取/刷新模型列表」按钮** |
 | `form` | 动态表单 + `<pre>` 文本输出；`write: true` 时提交前二次确认 |
 | `list` | **表格 + 右键菜单 + 双击下钻**：工具栏有面包屑与「返回」「刷新」，可执行动作由 `row_actions` 声明，右键唤出菜单；双击执行下钻动作 |
+| `console` | SSH 交互控制台（`components/SshConsole.vue`）：打开即连接，按 Enter 执行命令，关闭弹窗自动断开；默认使用非交互 `sh` 静默会话并自动关闭目标端历史记录，输出不含提示符 / 回显；可切换「交互模式（PTY）」申请伪终端，切换后自动重连。输入行左侧的 `user@host:路径` 在路径过长时只保留尾部（悬停可看完整路径），`$` 固定显示，不挤占命令输入框 |
+| `files` | SSH 文件管理（`components/SshFiles.vue`）：经 SFTP 浏览目录、预览 / 编辑文本、预览图片、下载、上传、新建文件 / 文件夹与重命名、删除文件或目录（列表右键唤出子功能栏）；会话只认证、不启动 shell，关闭弹窗自动断开。服务器用 GB18030 等**非 UTF-8** 编码文件名时按宽松解码显示，读写 / 删除 / 重命名会回传原始字节（否则这类目录会因 UTF-8 解码异常整个列不出来） |
 
 **列表 `type: "tag"` 列语义色**：`Credentials.vue` 渲染 `el-tag` 时传 `:type="listTagType(col, value)"`
 （`utils/format.js`）。列自带 `tag_types`（`{ 值: "success"|"warning"|"danger"|"info" }`）时以显式
@@ -602,8 +605,6 @@ App.vue
 pending / stopping / shutting-down / 启动中 / 停止中 / 待处理 / 额度受限 → `warning`；
 stopped / unknown / 未启用 / 未激活 / 停止 / 未知 → `info`）。未知值、空值与 `—` 返回 `''`
 保持默认主色；DNS 记录类型、文件类型、是否、平台名等非状态枚举列不会被染色。
-| `console` | SSH 交互控制台（`components/SshConsole.vue`）：打开即连接，按 Enter 执行命令，关闭弹窗自动断开；默认使用非交互 `sh` 静默会话并自动关闭目标端历史记录，输出不含提示符 / 回显；可切换「交互模式（PTY）」申请伪终端，切换后自动重连。输入行左侧的 `user@host:路径` 在路径过长时只保留尾部（悬停可看完整路径），`$` 固定显示，不挤占命令输入框 |
-| `files` | SSH 文件管理（`components/SshFiles.vue`）：经 SFTP 浏览目录、预览 / 编辑文本、预览图片、下载、上传、新建文件 / 文件夹与重命名、删除文件或目录（列表右键唤出子功能栏）；会话只认证、不启动 shell，关闭弹窗自动断开。服务器用 GB18030 等**非 UTF-8** 编码文件名时按宽松解码显示，读写 / 删除 / 重命名会回传原始字节（否则这类目录会因 UTF-8 解码异常整个列不出来） |
 
 > **带进度的操作**（action 声明 `progress: true`，如 OSS 下载 / 前缀打包）：表单弹窗改走
 > `api.streamCredentialAction`，后端在下载过程中推 `vault:action_stream` 的
@@ -630,7 +631,7 @@ stopped / unknown / 未启用 / 未激活 / 停止 / 未知 → `info`）。未�
 - **权限探测**：点「操作」时懒加载 `api.credentialCapabilities(id)`，会话内按凭据缓存（**不落 localStorage**）；
   没权限的操作被隐藏，一个都没有时用 `ElMessageBox.alert` 显示插件的 `note`。
   探测失败 → fail-open（全都展示），三种状态互不混淆。列表行右键菜单复用同一条过滤链路：
-  右键时先 `loadCapabilities(row.id)` 再过滤 `row_actions`，`available === null` 时 fail-open；
+  右键时先 `loadCapabilities(actionDialog.credentialId)` 再过滤 `row_actions`，`available === null` 时 fail-open；
   过滤后若没有可执行动作则不弹菜单并给出提示（插件 `note` 优先），执行期 `runRowAction`
   仍保留权限兜底；双击下钻逻辑不变。
 - **列表的加载/空/错**三种态各有表现：`v-loading`、表格 `#empty` 插槽（用插件的 `empty_text`）、

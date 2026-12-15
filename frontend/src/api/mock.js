@@ -865,7 +865,7 @@ export function createMockApi() {
     async dashboard_overview() {
       await delay(80)
       const now = Date.now()
-      const status = { valid: 0, invalid: 0, error: 0, unknown: 0, plugin_disabled: 0 }
+      const status = { valid: 0, restricted: 0, invalid: 0, error: 0, unknown: 0, plugin_disabled: 0 }
       const freshness = { never: 0, day: 0, week: 0, month: 0, older: 0 }
       const categories = new Map()
       const categoryTypes = new Map()
@@ -888,7 +888,7 @@ export function createMockApi() {
           category: (plugin && plugin.category) || '',
           name: (plugin && plugin.category_name) || '未分类',
           types: [...(categoryTypes.get((plugin && plugin.category) || '') || [])].sort(),
-          count: 0, valid: 0, invalid: 0, error: 0, unknown: 0,
+          count: 0, valid: 0, restricted: 0, invalid: 0, error: 0, unknown: 0,
         }
         cat.count += 1
         cat[value] += 1
@@ -896,7 +896,7 @@ export function createMockApi() {
         const groupKey = cred.group_id == null ? 'none' : cred.group_id
         const grp = groups.get(groupKey) || {
           id: cred.group_id ?? null, name: cred.group_name || '未分组',
-          color: '', count: 0, valid: 0, invalid: 0, error: 0, unknown: 0,
+          color: '', count: 0, valid: 0, restricted: 0, invalid: 0, error: 0, unknown: 0,
         }
         grp.count += 1
         grp[value] += 1

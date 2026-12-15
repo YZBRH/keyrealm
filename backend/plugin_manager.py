@@ -525,14 +525,22 @@ def sync_plugins(*, load_modules: bool = True):
     启用/禁用的唯一事实来源是 plugins/.state.json；DB 的 plugins.enabled 列只是它的
     **只读镜像**，不参与任何功能判定（真正的闸门是 get_module）。
     """
+    try:
+        _sync_plugins(load_modules=load_modules)
+    finally:
+        # 即便本轮没有重载任何模块，插件记录（含删除/启用镜像）也可能变化，统一推进代际。
+        # 必须在所有模块替换 / 卸载与 DB 写入完成之后推进：若提前推进，并发读取会
+        # 把旧模块的结果缓存到递增后的代际下，同步完成后也不会自动失效。
+        _bump_plugins_generation()
+
+
+def _sync_plugins(*, load_modules: bool = True):
     _invalidate_plugin_list_cache()
     _invalidate_resolution_caches()
     _icon_image_cache.clear()
     _icon_lift_cache.clear()
     _category_icon_cache.clear()
     _plugin_source_cache.clear()
-    # 即便本轮没有重载任何模块，插件记录（含删除/启用镜像）也可能变化，统一推进代际。
-    _bump_plugins_generation()
     disabled = _read_disabled()
     found: set[str] = set()
     for plugin_dir, category, cat_meta in _scan_plugin_dirs():
@@ -598,9 +606,10 @@ def sync_plugins(*, load_modules: bool = True):
 
 
 def _unload_plugin(credential_type: str):
-    _bump_plugins_generation()
     _loaded_modules.pop(credential_type, None)
     sys.modules.pop(f"_vault_plugin_{credential_type}", None)
+    # 代际在模块移除之后推进，避免并发读取把旧模块结果缓存到新代际下。
+    _bump_plugins_generation()
 
 
 def set_plugin_enabled(credential_type: str, enabled: bool) -> dict:
@@ -672,25 +681,28 @@ def _resolve_plugin_path(record: dict) -> Path:
 
 def load_plugin(credential_type: str) -> Optional[Any]:
     """加载插件模块到内存（被禁用的插件不加载）"""
-    _bump_plugins_generation()
-    if not is_plugin_enabled(credential_type):
-        return None
-    record = db.get_plugin_by_type(credential_type)
-    if not record:
-        _record_load_error(credential_type, "数据库中没有该插件的记录")
-        return None
-    plugin_path = _resolve_plugin_path(record)
     try:
-        module = load_plugin_module(plugin_path, credential_type)
-        _loaded_modules[credential_type] = module
-        _load_errors.pop(credential_type, None)
-        return module
-    except Exception as e:
-        # 记下具体原因，好让「插件未安装或加载失败」这条前端提示能带上真实缘由，
-        # 否则用户只看到一句无从下手的笼统报错。
-        _record_load_error(credential_type, f"{type(e).__name__}: {e}")
-        _log.error("加载插件失败 %s (%s): %s", credential_type, plugin_path, e)
-        return None
+        if not is_plugin_enabled(credential_type):
+            return None
+        record = db.get_plugin_by_type(credential_type)
+        if not record:
+            _record_load_error(credential_type, "数据库中没有该插件的记录")
+            return None
+        plugin_path = _resolve_plugin_path(record)
+        try:
+            module = load_plugin_module(plugin_path, credential_type)
+            _loaded_modules[credential_type] = module
+            _load_errors.pop(credential_type, None)
+            return module
+        except Exception as e:
+            # 记下具体原因，好让「插件未安装或加载失败」这条前端提示能带上真实缘由，
+            # 否则用户只看到一句无从下手的笼统报错。
+            _record_load_error(credential_type, f"{type(e).__name__}: {e}")
+            _log.error("加载插件失败 %s (%s): %s", credential_type, plugin_path, e)
+            return None
+    finally:
+        # 代际在模块替换 / 失败状态写入之后推进，避免并发读取把旧模块结果缓存到新代际下。
+        _bump_plugins_generation()
 
 
 def get_module(credential_type: str) -> Optional[Any]:

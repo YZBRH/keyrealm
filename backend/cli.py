@@ -1367,7 +1367,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = _sub(sub, "list", aliases=["ls"], help="列出凭据")
     p.add_argument("--type", help="按插件类型过滤（如 api_fofa）")
     p.add_argument("--group", help="按分组 ID 或名称过滤")
-    p.add_argument("--status", choices=("valid", "invalid", "error", "unknown"),
+    p.add_argument("--status", choices=("valid", "restricted", "invalid", "error", "unknown"),
                    help="按验证状态过滤")
     p.add_argument("--search", help="按名称 / 非敏感字段搜索")
     p.set_defaults(func=cmd_list)

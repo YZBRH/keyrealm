@@ -614,7 +614,11 @@ async function placeActionMenu(anchorRect) {
 
 /** 操作声明里的 order（缺省 999，小的在前） */
 function actionOrder(action) {
-  const value = Number(action && action.order)
+  const raw = action && action.order
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return 999
+  if (typeof raw !== 'number' && typeof raw !== 'string') return 999
+  if (typeof raw === 'string' && !raw.trim()) return 999
+  const value = Number(raw)
   return Number.isFinite(value) ? value : 999
 }
 
@@ -1052,7 +1056,7 @@ async function openListContextMenu(row, column, event) {
   // contextmenu 的默认菜单必须在任何 await 之前拦掉，否则异步等到权限探测时浏览器菜单已弹出
   if (event) event.preventDefault()
   const token = ++listCtxToken
-  const caps = await loadCapabilities(row.id)
+  const caps = await loadCapabilities(actionDialog.value.credentialId)
   // 探测期间菜单被关闭 / 又右键了别的行 → 丢弃过期结果
   if (token !== listCtxToken) return
   const actions = listActionsFor(row, caps)
