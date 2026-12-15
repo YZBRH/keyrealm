@@ -648,7 +648,7 @@ export function createMockApi() {
       target.status = status
       target.status_detail = { message, duration_ms: 200 + Math.round(Math.random() * 300) }
       target.last_verified_at = now
-      if (status === 'valid') target.last_valid_at = now
+      if (status === 'valid' || status === 'restricted') target.last_valid_at = now
       target.updated_at = now
       emit('vault:credential_updated', clone(decorate(target)))
       return { status, message, account_info: status === 'valid' ? { organization: 'Mock Org' } : null }
@@ -682,8 +682,8 @@ export function createMockApi() {
         target.status = status
         target.status_detail = { message: status === 'valid' ? '验证通过' : status === 'invalid' ? '401 Unauthorized' : '连接超时', duration_ms: 220 }
         target.last_verified_at = now
-        if (status === 'valid') target.last_valid_at = now
-        if (status === 'valid') valid += 1
+        if (status === 'valid' || status === 'restricted') target.last_valid_at = now
+        if (status === 'valid' || status === 'restricted') valid += 1
         else if (status === 'invalid') invalid += 1
         else error += 1
         emit('vault:batch_verify_progress', {

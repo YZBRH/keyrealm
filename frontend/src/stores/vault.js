@@ -358,7 +358,7 @@ export const useVaultStore = defineStore('vault', {
         target.status_detail = { ...(target.status_detail || {}), message: result.message }
         if (result.account_info) target.status_detail.account_info = result.account_info
         target.last_verified_at = now
-        if (result.status === 'valid') target.last_valid_at = now
+        if (result.status === 'valid' || result.status === 'restricted') target.last_valid_at = now
       }
       return result
     },

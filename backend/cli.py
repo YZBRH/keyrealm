@@ -567,7 +567,8 @@ def cmd_verify(args) -> int:
     for cred in creds:
         res = api.verify_credential(int(cred["id"]))
         status = (res or {}).get("status") or "error"
-        if status != "valid":
+        # 与调度器 / 批量验证同口径：restricted = 凭据已认证但受限，计入有效而非失败。
+        if status not in ("valid", "restricted"):
             failed += 1
         results.append({
             "id": cred["id"],
@@ -579,7 +580,7 @@ def cmd_verify(args) -> int:
             "duration_ms": (res or {}).get("duration_ms"),
         })
         if not getattr(args, "json", False):
-            mark = {"valid": "✓", "invalid": "✗"}.get(status, "!")
+            mark = {"valid": "✓", "restricted": "✓", "invalid": "✗"}.get(status, "!")
             line = (f"{mark} {cred['id']} {cred.get('name')} [{cred.get('credential_type')}] "
                     f"{_STATUS_CN.get(status, status)}")
             msg = (res or {}).get("message")
