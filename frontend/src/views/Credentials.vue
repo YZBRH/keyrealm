@@ -578,10 +578,12 @@ function rowOnlyActionIds(actions) {
   return ids
 }
 
+let actionMenuToken = 0
 const actionMenu = ref({ visible: false, x: 0, y: 0, row: null, items: [], all: [], note: '', pending: false })
 const actionMenuGroups = computed(() => groupActionItems(actionMenu.value.items))
 
 function closeActionMenu() {
+  actionMenuToken += 1
   actionMenu.value.visible = false
 }
 
@@ -664,6 +666,8 @@ function groupActionItems(actions) {
 /** 点「操作」：0 个 → 提示；1 个 → 直接进；≥2 个 → 弹选择菜单 */
 async function openActions(row, event) {
   closeActionMenu()
+  // 每次打开/关闭都递增序号；异步探测回来时序号已变说明用户又开了别的行或关了菜单，丢弃旧结果。
+  const token = ++actionMenuToken
   // 锚点矩形必须在**任何 await 之前**同步取走：事件派发一结束，event.currentTarget 就被置为 null，
   // 放到下面的 await api.listCredentialActions(...) 之后再读只能拿到 null，
   // 菜单会退化成用 event.clientX/clientY 定位（贴光标而非贴按钮左下角）。
@@ -672,9 +676,11 @@ async function openActions(row, event) {
   try {
     actions = await api.listCredentialActions(row.id)
   } catch (err) {
+    if (token !== actionMenuToken) return
     ElMessage.error(err.message || '获取操作失败')
     return
   }
+  if (token !== actionMenuToken) return
   actions = Array.isArray(actions) ? actions : []
   // 只被行内下钻用、自身又无可填字段的操作（github「仓库详情」、dnspod「解析记录」等）
   // 不进顶层菜单；完整的 actions 仍经 all 传给对话框，供行内按钮解析下钻目标。
@@ -688,6 +694,7 @@ async function openActions(row, event) {
   // 单个操作直接进，保住原有的一键体验；只有实现 capabilities 的插件才会真的联网探测
   if (topLevel.length === 1) {
     const caps = await loadCapabilities(row.id)
+    if (token !== actionMenuToken) return
     // 与多操作菜单一致：按 capabilities 过滤（available === null 时 fail-open 全部可用），
     // 唯一操作被排除时不能直接执行，走「无可用操作」提示。
     const available = filterActions([topLevel[0]], caps)
@@ -716,7 +723,9 @@ async function openActions(row, event) {
   placeActionMenu(anchorRect)
   // 菜单先按声明全列出，权限探测回来再收敛（避免「先显示后消失」的抖动）
   loadCapabilities(row.id).then((caps) => {
-    if (!actionMenu.value.visible) return
+    // 迟到的旧行响应不得覆盖新打开的另一行菜单（也不能把它重新定位到旧行按钮）
+    if (token !== actionMenuToken || !actionMenu.value.visible) return
+    if (!actionMenu.value.row || actionMenu.value.row.id !== row.id) return
     const available = filterActions(topLevel, caps)
     actionMenu.value.items = available
     actionMenu.value.note = caps.note
