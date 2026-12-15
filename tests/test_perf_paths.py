@@ -211,7 +211,7 @@ def test_sync_plugins_can_skip_module_imports():
 
 
 def test_has_actions_static_without_import():
-    """插件页查询 has_actions 不应导入插件模块（76 个模块约 80ms / 数 MB）。
+    """插件页查询 has_actions 不应导入插件模块（74 个模块约 80ms / 数 MB）。
 
     只能拿**当前启用**的插件做静态断言：插件被 plugins/.state.json 禁用时
     has_actions 会直接返回 False，会让「无 actions」断言失去意义。

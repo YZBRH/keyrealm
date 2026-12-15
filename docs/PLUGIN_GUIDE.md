@@ -261,7 +261,7 @@ plugins/
 >    （alpha 不动）——否则缩到 16px 时透明区的黑 RGB 会被插值污染，在深色底上留一圈深灰边
 >    （图标本身的深色可见度另由 `backend/icon_ink.py` 判定）。
 > 4. **位图长边压在 128px 以内**——渲染位最大 22px，640×640 纯属浪费（当初 20 张 640² 缩到 128² 后，
->    冷启动分析总耗时从 232 ms 降至 66 ms；**当前 76 插件 / 69 张 logo 实测约 76 ms**）。
+>    冷启动分析总耗时从 232 ms 降至 66 ms；**当前 74 插件 / 69 张 logo 实测约 76 ms**）。
 >    位图一律缩到 **128×128**（LANCZOS，保 alpha）；
 >    例外是原生就小的图（如 `qq_bot` 官方 favicon 只有 62×62 且无更高清源，原样保留，不做假放大）。
 
@@ -609,7 +609,7 @@ def quota_probe(data: dict):
 「用哪个代理」是**每个凭据的通用设置**，默认所有插件都会出现该选项——判据是插件**默认走代理**
 （对应 `backend/plugin_manager.plugin_uses_proxy()`，默认 `True`）。
 
-确实**完全不走网络**的插件在模块级显式声明即可把它从界面上隐去（如 `plugins/pki/apns`——本地解析 `.p8`、试签 ES256，全程不联网）：
+确实**完全不走网络**的插件在模块级显式声明即可把它从界面上隐去（框架仍支持该声明；当前没有内置插件完全不走网络）：
 
 ```python
 USES_PROXY = False   # 本插件无出网请求，代理选项没有意义
@@ -618,11 +618,11 @@ USES_PROXY = False   # 本插件无出网请求，代理选项没有意义
 插件里只有**部分能力**纯本地时，另有两个模块级标记，让匿名模式不误拦这些调用（联网操作仍照常受约束）：
 
 ```python
-LOCAL_VERIFY = True            # verify() 纯本地，不发请求
-LOCAL_ACTIONS = {"cert_info"}  # 这些 action 纯本地
+LOCAL_VERIFY = True             # verify() 纯本地，不发请求（当前无内置插件使用）
+LOCAL_ACTIONS = {"token_info"}  # 这些 action 纯本地
 ```
 
-例：`wechat_pay` 的 `verify` / `cert_info`（解析私钥与证书）与 `telegram_apihash` 的 `session_info`（本地解码会话串）。
+例：`telegram_apihash` 的 `session_info`（本地解码会话串）、`llm_openai` / `llm_codebuddy` 的 `token_info`（本地解析登录态）。
 
 若 `verify` 是否联网**取决于凭据数据**（如 `telegram_apihash`：只填会话串时纯本地，带 `api_id`/`api_hash` 时会联网），
 再定义一个模块级函数按本次数据动态判定：
@@ -1202,12 +1202,6 @@ smtp 的 TLS 版本**交给框架的「TLS 版本」策略**（`plugin_sdk.ssl_c
 安全级别，否则旧套件协商不出来。降级会让授权码走在更弱的信道上，故须确认服务器可信再改。
 SMTP 与 IMAP 两条路径共用同一策略。
 
-**pki/ 类别（2 个）**：wechat_pay（微信支付商户——商户号 + 商户私钥 `apiclient_key`、商户证书
-`apiclient_cert` 或 PKCS#12；本地核对公私钥模数、证书序列号与有效期，可选按 APIv3 的
-`WECHATPAY2-SHA256-RSA2048` 规则签名、只读获取平台证书）、apns（Apple APNs 令牌鉴权 AuthKey
-`.p8`——本地解析 EC P-256 私钥并试签 ES256 JWT，全程不联网、不发送推送）。除 wechat_pay 的
-「获取平台证书」外，二者都不发起网络请求。
-
 **remote/ 类别（4 个）**：ssh（SSH 密码 / 私钥，私钥可选口令；私钥验证默认走 PK_OK 静默校验、
 不完成登录，服务器不支持时回退正常认证，可开 `known_hosts` 严格校验主机密钥）、
 ftp（FTP / FTPS，TLS 方式可选 none / 显式 AUTH TLS / 隐式 990，支持匿名登录与被动模式；
@@ -1228,7 +1222,7 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
 > 批量并发取 token 会互相作废、还可能打断同一账号下其它正在运行的系统
 > （插件本身走 `stable_token` + `force_refresh=false`，只在账号当前没有可用 token 时才新签发）。
 
-> 本节共 **76 个**、**13 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
+> 本节共 **74 个**、**12 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
 > 「插件管理」里的**禁用**即可（状态记在 `plugins/.state.json`，见 §1.1），无需删除目录——
 > 禁用后其功能选项在界面置灰、批量验证自动跳过，其凭据**状态显示为「插件禁用」（派生，重新启用
 > 即回弹）、且不许再给它添加凭据**，而编辑 / 删除与已有数据照常保留。
@@ -1372,9 +1366,6 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
   > `_simple_command` 在 AUTH 态会抛 `command ID illegal in state AUTH`），
   > 且**尽力而为、失败放过**（服务器 CAPABILITY 里没有 `ID` 就跳过，发送异常一律吞掉——不引入新失败点）。
   > 在 163 与 126 邮箱上验证过：不发 `ID` 必现该错，发出后正常打开 INBOX。
-- **pki**：wechat_pay —— 证书信息（本地解析私钥 / 证书 / PKCS#12 是否配套、是否过期）·
-  获取平台证书（`get_platform_certs`，按 APIv3 签名只读联网）；apns —— 密钥信息（本地解析
-  EC P-256 私钥并试签 ES256）· JWT 预览（`jwt_preview`，只用本地私钥签发、不发送推送）
 - **remote**：ftp —— 目录浏览（`list_dir`）· 下载文件（`download`，`save_to`，带进度、可取消）·
   telnet —— Banner（`banner`）· ssh —— SSH 控制台（`console`）与文件管理（`files`）
 

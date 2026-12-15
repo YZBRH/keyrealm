@@ -1,6 +1,6 @@
 """CLI ``action`` 人类可读输出对结构化 columns 的渲染契约。
 
-插件（S3 / 匿名桶 / APNs 等）的 ``list`` 操作返回的 ``columns`` 是对象数组
+插件（S3 / 匿名桶 等）的 ``list`` 操作返回的 ``columns`` 是对象数组
 ``[{"key": ..., "label": ...}]``，而纯字符串 columns 的既有插件仍沿用行字典键名。
 这里直接调用 ``cli.cmd_action`` 并打桩 API 层，覆盖两种形态与 ``--json`` 不变式。
 
@@ -34,7 +34,7 @@ _STRUCTURED = {
 
 _PLAIN = {
     "ok": True,
-    "rows": [{"item": "曲线", "value": "P-256"}],
+    "rows": [{"item": "字段", "value": "示例值"}],
     "columns": ["item", "value"],
     "total": 1,
 }
@@ -80,7 +80,7 @@ def test_plain_string_columns_still_work(monkeypatch, capsys):
     out = capsys.readouterr().out
     assert rc == 0
     assert "item" in out and "value" in out
-    assert "曲线" in out and "P-256" in out
+    assert "字段" in out and "示例值" in out
 
 
 def test_columns_missing_falls_back_to_row_keys(monkeypatch, capsys):

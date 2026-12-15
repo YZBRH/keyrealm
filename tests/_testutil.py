@@ -90,11 +90,13 @@ def cli_env(password: str | None = "TestPass!123") -> dict:
 
 def run_cli(data_dir: str | Path, *args: str, password: str | None = "TestPass!123",
             timeout: float = 90, with_data_dir: bool = True,
-            state_file: str | Path | None = None) -> subprocess.CompletedProcess:
+            state_file: str | Path | None = None,
+            plugins_dir: str | Path | None = None) -> subprocess.CompletedProcess:
     """以子进程跑 CLI。``state_file``（或环境变量 ``KEYREALM_TEST_STATE_FILE``）非空时，
     通过本文件的 runner 启动：先按 ``--data-dir`` 配置数据目录，再把
     ``plugin_manager.STATE_FILE`` 指到隔离路径，最后才执行 main.py，避免测试写仓库级
-    ``plugins/.state.json``。
+    ``plugins/.state.json``。``plugins_dir`` 非空时，runner 会把 ``PLUGINS_DIR`` 指到
+    该临时目录（供测试用临时 fake 插件，不触碰仓库 ``plugins/``）。
     """
     isolated_state = (str(state_file) if state_file is not None
                       else os.environ.get("KEYREALM_TEST_STATE_FILE", "").strip())
@@ -106,8 +108,11 @@ def run_cli(data_dir: str | Path, *args: str, password: str | None = "TestPass!1
     if with_data_dir:
         cmd += ["--data-dir", str(data_dir)]
     cmd += list(args)
+    env = cli_env(password)
+    if plugins_dir is not None:
+        env["KEYREALM_TEST_PLUGINS_DIR"] = str(plugins_dir)
     return subprocess.run(
-        cmd, cwd=str(ROOT), env=cli_env(password), capture_output=True, text=True,
+        cmd, cwd=str(ROOT), env=env, capture_output=True, text=True,
         encoding="utf-8", errors="replace", timeout=timeout,
     )
 
@@ -153,6 +158,10 @@ def _run_main_with_isolated_state(root: str, state_file: str, argv: list[str]) -
     paths.configure_data_dir(argv)
 
     import backend.plugin_manager as plugin_manager
+
+    plugins_override = os.environ.get("KEYREALM_TEST_PLUGINS_DIR", "").strip()
+    if plugins_override:
+        plugin_manager.PLUGINS_DIR = Path(plugins_override)
 
     state_path = Path(state_file)
     state_path.parent.mkdir(parents=True, exist_ok=True)

@@ -1,25 +1,23 @@
 # Keyrealm 插件能力与操作审计
 
-- 日期：2026-12-12
+- 日期：2026-12-12（2026-12-15 复核更新）
 - 仓库：`/home/kali/vibecoding/Keyrealm`
 - 范围：`plugins/` 下全部 `manifest.json` 与各 `plugin.py` 的 `actions()` / `run_action()`
 
 ## 一、范围与方法
 
-1. 扫描 `plugins/` 下全部 76 个插件的 `manifest.json`，共 13 个类别（api、cloud、dev、dns、exchange、im、llm、mail、map、netdisk、pki、remote、storage）。
+1. 扫描 `plugins/` 下全部 74 个插件的 `manifest.json`，共 12 个类别（api、cloud、dev、dns、exchange、im、llm、mail、map、netdisk、remote、storage）。
 2. 按框架的加载方式（插件目录 + 类别父目录临时加入 `sys.path`）动态导入每个 `plugin.py`，构造覆盖全部字段的 dummy data，并枚举所有 `select` 选项，调用 `actions(data)` 取并集；再逐项核对 `run_action()` 的 `id` 分支。
 3. 操作名从源码 `actions()` 真实返回中提取（不是从文档转抄）；条件性操作在表内注明触发条件。
 4. 统计口径：同一插件内因模式互斥而不会同时出现的操作也分别列出（如百度 AI 新旧平台、钉钉/企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态）。
 
 ## 二、总结
 
-- 共 **76 个插件 / 13 个类别**；**74 个插件有操作**，操作声明合计 **224 条**（含互斥模式）。
-- 本轮新增 **5 个服务**：
+- 共 **74 个插件 / 12 个类别**；**72 个插件有操作**，操作声明合计 **220 条**（含互斥模式）。
+- 本轮新增 **3 个服务**：
   1. 百度智能云千帆 v2（`api_baidu_ai` 增加 `bce_v3` 认证模式与「模型列表」）
   2. Langfuse（`api_langfuse`）
   3. TikHub（`api_tikhub`）
-  4. 微信支付商户证书（`pki_wechat_pay`，新增「证书与密钥」类别）
-  5. Apple APNs（`pki_apns`）
 - **2 个插件没有安全只读操作面**（`actions()` 未定义，按钮置灰）：
   - `api/google_api_credentials`：API Key 与 OAuth 客户端密钥是应用级密钥，没有可枚举资源，也没有除「验证本身」之外的只读查询端点；强行做列表/读取只会产生假操作。
   - `remote/rdp`：RDP 没有无副作用的读接口；任何操作都是登录尝试，会在目标侧留下认证记录，因此只做凭据验证，不提供操作。
@@ -146,14 +144,7 @@
 |---|---|---|
 | 百度网盘（`netdisk_baidu`） | 1.1.1 | `uinfo`（账号信息）；`list_files`（文件列表）；`search`（文件搜索）；`file_meta`（文件详情）；`download`（下载文件） |
 
-### 3.11 证书与密钥（2 个插件 / 4 条操作）
-
-| 插件（credential_type） | 版本 | 操作 id（中文名） |
-|---|---|---|
-| Apple APNs（`pki_apns`） | 1.0.0 | `key_info`（密钥信息，本地）；`jwt_preview`（JWT 预览，本地，需 team_id） |
-| 微信支付商户（`pki_wechat_pay`） | 1.0.0 | `cert_info`（证书信息，本地）；`get_platform_certs`（获取平台证书，联网只读，需 serial_no） |
-
-### 3.12 主机管理（4 个插件 / 5 条操作）
+### 3.11 主机管理（4 个插件 / 5 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
@@ -162,7 +153,7 @@
 | SSH（`remote_ssh`） | 1.0.0 | `console`（SSH 控制台）；`files`（文件管理） |
 | Telnet（`remote_telnet`） | 1.2.0 | `banner`（Banner） |
 
-### 3.13 对象存储（2 个插件 / 8 条操作）
+### 3.12 对象存储（2 个插件 / 8 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
@@ -196,35 +187,17 @@
 - **操作**：`user_info`（当前用户信息，同一端点）；`video_detail`（作品详情，按作品 ID 走 `/api/v1/tiktok/app/v3/fetch_one_video`，按分享链接走 `.../fetch_one_video_by_share_url`）。两者均只读，但按调用计费。
 - **测试情况**：离线单测 `tests/test_tikhub_plugin.py`（约 43 项）。live 实测无效 Key：verify 判 invalid（HTTP 401），`user_info` 操作返回「鉴权失败：API Key 无效」。有效 Key 未反复 live 调用（按调用计费），以单测 + 官方契约核对；`video_detail` 官方明确按次扣费，未做 live。
 
-### 4.4 微信支付商户证书（`pki_wechat_pay` 1.0.0，新增「证书与密钥」类别）
-
-- **字段**：`mch_id`（text，必填，商户号）；`serial_no`（text，可选，证书序列号）；`apiclient_key_pem`（password，必填，sensitive，商户私钥）；`apiclient_cert_pem`（password，可选，sensitive，商户证书）；`apiclient_cert_p12`（password，可选，sensitive，PKCS#12 的 base64）；`p12_password`（password，可选，sensitive，留空用商户号尝试）；`api_v3_key`（password，可选，sensitive，仅用于解密平台证书）；`notes`。
-- **验证方式**：**纯本地**。解析 RSA 私钥，可选解析 X.509 证书 / PKCS#12；核对公私钥模数是否匹配、证书序列号是否一致、证书有效期。不发网络请求。
-- **判定口径**：私钥与证书匹配且证书在有效期内 → valid；证书已过期或尚未生效 → **invalid**；只提供私钥、未提供证书 → **restricted**（密钥结构有效，但无法核验商户身份）；公私钥不匹配 / 序列号不一致 / 解析失败 → invalid；缺少 `cryptography` → error。
-- **操作**：`cert_info`（证书信息，本地，绝不回显私钥）；`get_platform_certs`（获取平台证书，`GET https://api.mch.weixin.qq.com/v3/certificates`，按 APIv3 `WECHATPAY2-SHA256-RSA2048` 规则签名，需 `serial_no`，用 `api_v3_key` 解密）。
-- **测试情况**：离线单测 `tests/test_wechat_pay_plugin.py`（约 28 项）。本地实测真实商户私钥样本（样本集中共 7 套，脚本抽验前 2 套）：均判 restricted（RSA 2048 位解析成功、未提供证书），`cert_info` 正常且不回显私钥；未填序列号时 `get_platform_certs` 返回明确错误。证书过期 / 不匹配分支由单测覆盖。
-
-### 4.5 Apple APNs（`pki_apns` 1.0.0）
-
-- **字段**：`key_id`（text，必填，`AuthKey_<KEYID>.p8` 文件名中的 Key ID）；`team_id`（text，可选，JWT 的 `iss`）；`bundle_id`（text，可选，仅展示）；`auth_key_p8`（password，必填，sensitive，PEM 私钥全文）；`environment`（select，`production` / `development`，仅展示）；`notes`。`batch_verify=true`。
-- **验证方式**：**纯本地、不联网**（`USES_PROXY = False`，不调用 `make_client`）。还原被单行框压扁的 PEM（多行 / 压成一行 / 字面 `\n` / CRLF），解析私钥，要求 EC P-256（`prime256v1` / `secp256r1`，256 位），并用该私钥本地试签一次 ES256 再验签。
-- **判定口径**：P-256 且 ES256 试签通过 → valid；非 EC / 曲线不对 / PEM 不完整 / 无法签名 → invalid；缺少 `cryptography` → error。全程不向 APNs 发请求，更不发送推送。
-- **操作**：`key_info`（密钥信息，本地：曲线、位长、kid、能否组 JWT）；`jwt_preview`（JWT 预览，本地生成 ES256 JWT，展示 header / payload / 签名长度，token 掩码，需填 `team_id`）。
-- **测试情况**：离线单测 `tests/test_apns_plugin.py`（约 20 项）。本地冒烟：现场生成 P-256 密钥判 valid；**封死 socket 后仍判 valid**（证明不联网）；加密 PEM、P-384、RSA、公钥等判 invalid；verify 与 JWT 展示均未泄露私钥。
-
 ## 五、特殊说明
 
 1. **Firecrawl v1 → v2**：官方已下线整套 v1（`/v1/*` 返回 410 `ENDPOINT_REMOVED`）。插件的验证与 `scrape` / `map` / `search` 全部改走 `/v2/...`；额度查询先试 `/v2/team/credit-usage`（camelCase `remainingCredits` / `planCredits`），取不到再回退 v1 的 snake_case，都取不到就不显示。v2 的 `map.links` 是对象数组、`search.data` 是 `{web: [...]}` 信封。
 2. **Langfuse traces → v2 observations / scores v3**：Langfuse Cloud 已移除旧的 traces / scores 读取端点（访问返回 HTTP 410）。插件改用 `GET /api/public/v2/observations` 与 `GET /api/public/v3/scores`；自建实例若返回 404，会按端点提示改用 v1 的 `/api/public/observations` 等兼容接口。
 3. **TikHub 402 欠费判 valid**：402 或响应正文明确提示余额不足 / 欠费时，状态仍为 **valid**，message 写明「凭证有效，但账户余额不足（欠费）」；欠费不是凭据失效。只有响应明确指向 Key 无效 / 过期才判 invalid。
-4. **微信支付证书**：证书过期（或尚未生效）→ **invalid**（证书本身不可用）；只提供私钥、未提供证书 → **restricted**（结构有效、身份未核验）；公私钥不匹配 / 序列号不一致 → invalid。
-5. **APNs 纯本地校验**：不联网、不发送推送；`environment` 与 `bundle_id` 仅用于展示，不参与远端校验。
-6. **QQ 频道机器人官方主机**：验证与频道接口以 `https://api.bot.qq.com` 为主（`POST /app/getAppAccessToken`、`GET /users/@me/guilds` 等）；仅当官方主机不可达（网络异常、404/405）时才回退旧域名 `api.sgroup.qq.com` / `bots.qq.com`。
+4. **QQ 频道机器人官方主机**：验证与频道接口以 `https://api.bot.qq.com` 为主（`POST /app/getAppAccessToken`、`GET /users/@me/guilds` 等）；仅当官方主机不可达（网络异常、404/405）时才回退旧域名 `api.sgroup.qq.com` / `bots.qq.com`。
 
 ## 六、已知限制
 
 1. **部分服务未做在线实测**：OKX、Binance、HuggingFace、GCP 等因本机出网限制（网络不可达 / 无可用代理）未做在线实测，结论以离线单测 + 官方接口契约核对为准；其余标注「环境不通」的插件同理。
 2. **发送类与写操作未做 live**：`send_mail`、`webhook_send`（钉钉 / 企业微信）、QQ `send_message`、Discord `send_message`、短信实际发送、DNS 新增 / 修改、Cloudflare `set_dns_record`、`storage_anon.write_probe` 等均未对真实目标执行，避免产生真实消息、修改远端数据或费用。写操作均带 `write: true` 与二次确认。
 3. **TikHub 按调用计费**：`user_info` / `video_detail` 每次调用都会发起请求，`video_detail` 官方明确按次扣费；有效 Key 未反复 live 调用，避免消耗额度。
-4. **统计口径**：224 条操作声明包含互斥模式（百度 AI 新旧平台、钉钉 / 企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态），同一凭据实际可用的操作是该插件的子集。
+4. **统计口径**：220 条操作声明包含互斥模式（百度 AI 新旧平台、钉钉 / 企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态），同一凭据实际可用的操作是该插件的子集。
 5. **本文不含任何密钥 / 真实凭据**；live 测试仅记录判定结果，不记录凭据值。

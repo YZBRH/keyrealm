@@ -1432,8 +1432,6 @@ const ACCOUNT_INFO_LABELS = {
   client_email: '服务账号',
   project_id: '项目 ID',
   private_key_id: '密钥 ID',
-  // APNs AuthKey 验证回传的 Key ID（pki/apns）
-  key_id: 'Key ID',
   firebase_state: '项目状态',
   hostingSite: 'Hosting 站点',
   token_expires_in: '令牌有效期（秒）',

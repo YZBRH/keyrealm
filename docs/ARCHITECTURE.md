@@ -195,7 +195,6 @@ plugins/
 ├── exchange/                 # 交易所：okx / binance / guosen（Skill 网关与开放 API 两类密钥）
 ├── storage/                  # 对象存储：s3（任意 S3 兼容 / MinIO）/ anon（匿名桶探测）（另含 storage_s3v4.py、storage_common.py 类别共享模块）
 ├── netdisk/                  # 网盘：baidu（百度网盘 access_token，只读查询）
-├── pki/                      # 证书与密钥：wechat_pay（微信支付商户证书）/ apns（Apple APNs AuthKey）
 ├── remote/                   # 主机管理：ssh / telnet / rdp / ftp（另含 remote_common.py 类别共享模块）
 └── mail/                     # 邮箱 / 短信：smtp（通用 SMTP）/ gateway（短信网关 / 接码服务商）
 ```
@@ -203,8 +202,8 @@ plugins/
 > `mail/gateway` 是短信网关 / 接码服务商（一个插件内按 manifest 的 `vendor` 分派校验），它调用的就是普通
 > HTTPS API；放在 `mail/` 与 SMTP 同类别，不再单开类别。
 
-> 十三个类别共 76 个子插件：llm 20 / api 10 / im 10 / cloud 12 / storage 2 / dns 3 / dev 4 / map 3 /
-> exchange 3 / mail 2 / netdisk 1 / pki 2 / remote 4。
+> 十二个类别共 74 个子插件：llm 20 / api 10 / im 10 / cloud 12 / storage 2 / dns 3 / dev 4 / map 3 /
+> exchange 3 / mail 2 / netdisk 1 / remote 4。
 > 类别目录**不再强制**带共享模块——通用原语已上收 `backend/plugin_sdk.py`（框架暴露给插件的唯一接口层）；
 > 只有类别确有「类别特有」工具时才建一个（现仅 `llm/llm_common.py`、`mail/mail_common.py`、
 > `storage/storage_common.py + storage/storage_s3v4.py`、`remote/remote_common.py` 四例；**类别级共享模块必须带类别前缀**，

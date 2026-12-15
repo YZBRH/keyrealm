@@ -1,6 +1,8 @@
 # Keyrealm 新插件 / 凭据类型推荐（公共服务优先版）
 
 - 更新日期：2026-12-12
+  - 历史快照说明：`pki_wechat_pay`（微信支付商户）与 `pki_apns`（Apple APNs）插件已于 2026-12-15 移除，
+    本文相关条目仅保留为历史记录。
 - 方法：两轮只读扫描本机往期记录——`~/penetration`（34 条候选）与 `~/vibecoding` 等 code 目录
   （16 条候选），合并去重后按**公共服务优先**重排；自建服务统一降级。
 - 范围与限制：只统计记录中出现过的凭据形态，未对全量二进制逐字节扫描；未主动验证的项已标注；
@@ -36,7 +38,7 @@
   `llm_anthropic` 目前只有 api_key，Claude Code 订阅 OAuth 是独立形态，需扩展。
 - 代表证据：`~/penetration/dsh/delivery/DSH-2026-11-04-Round2/deepdive/keyrealm-unsupported-2026-11-04.md`
 
-### 3. 微信支付商户 — `pki_wechat_pay` · 已实现（2026-12-12）
+### 3. 微信支付商户 — `pki_wechat_pay` · 已实现（2026-12-12）· 已于 2026-12-15 移除
 
 - 字段：`mch_id!, serial_no, apiclient_key_pem!, apiclient_cert_pem, apiclient_cert_p12, p12_password, api_v3_key, notes`（证书 / P12 / api_v3_key 均可选）
 - 只读验证：本地 `openssl x509 -noout -modulus` 与 `openssl rsa -noout -modulus` 比对；
@@ -45,7 +47,7 @@
   现有 Keyrealm 无微信支付类型；只做本地证书校验，价值极高。
 - 代表证据：`~/penetration/dsh/delivery/DSH-2026-12-01-Round3/08-云存储证书与私钥.md`
 
-### 4. Apple Push Notification service (APNs) — `pki_apns` · 已实现（2026-12-12）
+### 4. Apple Push Notification service (APNs) — `pki_apns` · 已实现（2026-12-12）· 已于 2026-12-15 移除
 
 - 字段：`key_id!, team_id, bundle_id, auth_key_p8!, environment, notes`
 - 只读验证：本地 `openssl ec -in AuthKey_<KEYID>.p8 -check -noout`；解析 JWT header 的 `kid/iss`；
@@ -220,7 +222,7 @@ GitHub PAT、Dify、百度网盘、Discord Webhook、Tavily、SMS 网关等。
 ## 七、建议批次与裁定
 
 1. **第一批（P0，公共服务核心）**：Google 用户态 OAuth、Anthropic Claude Code OAuth、
-   微信支付商户证书、APNs `.p8`。
+   微信支付商户证书、APNs `.p8`（后两项对应的 `pki_wechat_pay` / `pki_apns` 已于 2026-12-15 移除）。
 2. **第二批（P1，真实且易验证）**：火山引擎 STS 扩展（原腾讯云 STS 误归）、Stripe、住宅代理账号、Langfuse、
    百度千帆 bce-v3、ngrok、360 Quake、微信开放平台组件。
 3. **第三批（P2，长尾）**：Supabase、DashVector、Cloudflare Tunnel、Discord OAuth、Meta Graph、
@@ -247,8 +249,8 @@ GitHub PAT、Dify、百度网盘、Discord Webhook、Tavily、SMS 网关等。
 | Langfuse Cloud | 1 套 pk-lf/sk-lf | **valid**（projects 200） | `GET /api/public/projects` |
 | TikHub | 1 枚 Bearer | **valid**（接口 200） | 用户信息/视频查询（会耗配额） |
 | 住宅代理 | Bright Data ×2、IPWO ×4、Decodo ×1 | **实测出口有效**（部分需印度出口） | 经代理解析 IP 回显；FOXYIP 当前拒连 |
-| 微信支付商户证书 | 7 套 `apiclient_key.pem` + 部分 p12 | **本地可验**（p12 可解；1 张证书 2026-01-11 过期） | `openssl` 模数比对 / p12 解密；不调用支付 API |
-| APNs `.p8` | 2 个同名不同 key_id，内容相同 | **本地结构有效**（ES256） | `openssl ec -check`；缺 team_id/bundle_id，无法组 JWT 在线校验 |
+| 微信支付商户证书（已于 2026-12-15 移除） | 7 套 `apiclient_key.pem` + 部分 p12 | **本地可验**（p12 可解；1 张证书 2026-01-11 过期） | `openssl` 模数比对 / p12 解密；不调用支付 API |
+| APNs `.p8`（已于 2026-12-15 移除） | 2 个同名不同 key_id，内容相同 | **本地结构有效**（ES256） | `openssl ec -check`；缺 team_id/bundle_id，无法组 JWT 在线校验 |
 
 ### 8.2 有真实值、可只读验证，但尚未实测
 

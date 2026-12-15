@@ -123,7 +123,7 @@ _icon_lift_cache: dict[str, bool] = {}
 _category_icon_cache: dict[str, Optional[str]] = {}
 
 # 插件列表的静态部分缓存（db 行 + category_icon + rel_path）。
-# sync=False 的调用方（MCP vault_list_plugins、UI 的 list_plugins）每次都要解析 76 个插件的
+# sync=False 的调用方（MCP vault_list_plugins、UI 的 list_plugins）每次都要解析 74 个插件的
 # fields_schema 并逐个 resolve 插件路径（实测约 5~7ms）。这些内容只在插件安装/删除/启停/
 # 类别元数据变化时变，而**所有**这类入口都汇到 sync_plugins()（set_plugin_enabled /
 # set_disabled 也会先调它），所以在 sync_plugins() 里整块失效即可，无需版本号细粒度失效。
@@ -406,7 +406,7 @@ def icon_needs_lift(record: dict) -> bool:
     icon 不是图片文件名（emoji 等）时恒为 False —— 那种情况前端根本不走 <img>。
     分析失败时返回 True：垫了只是不好看，不垫就直接看不见。
 
-    分析本身是纯 Python 像素扫描（69 张图片 logo / 76 个插件约 110ms），结果按「源文件 mtime + 尺寸」
+    分析本身是纯 Python 像素扫描（69 张图片 logo / 74 个插件约 110ms），结果按「源文件 mtime + 尺寸」
     落盘缓存到 ``data/.icon_cache``，同一份图标跨进程只算一次。
     """
     ct = record.get("credential_type", "")
@@ -503,7 +503,7 @@ def sync_plugins(*, load_modules: bool = True):
     - 磁盘上已消失的目录 → 移除模块、删除数据库记录、清理状态文件里的残余键
       （删除即卸载，凭据保留）。
 
-    ``load_modules=False`` 只同步注册表、不导入 76 个插件模块——启动时用这个模式：
+    ``load_modules=False`` 只同步注册表、不导入 74 个插件模块——启动时用这个模式：
     锁屏态 / CLI 一次性命令用不到它们，省掉约 80ms 启动时间与十几 MB 常驻内存。
     模块在任何调用 ``get_module`` 时都会懒加载；插件页「刷新」走默认值，仍会重载。
 
@@ -918,8 +918,9 @@ def plugin_uses_proxy(credential_type: str) -> bool:
     它用 `mail_common` 的自建 socket 读 `plugin_sdk.proxy()`、穿 SOCKS / HTTP CONNECT 隧道。
 
     真正**无出网请求**的插件在**模块级显式**声明 `USES_PROXY = False` 即可排除
-    （见 `docs/PLUGIN_GUIDE.md` §2.5，目前 `plugins/pki/apns` 就是这样）。**别照着旧版本
-    的注释去给邮箱 / 微信 iLink 加这个声明**，那会把有用的「使用代理」选项藏掉。
+    （见 `docs/PLUGIN_GUIDE.md` §2.5；框架仍支持该声明，当前没有内置插件完全不走网络）。
+    **别照着旧版本的注释去给邮箱 / 微信 iLink 加这个声明**，那会把有用的「使用代理」
+    选项藏掉。
     """
     module = get_module(credential_type)
     if module is None:
@@ -1196,7 +1197,7 @@ def has_actions(credential_type: str) -> bool:
     """该插件是否声明了「简易操作」（可选能力）。
 
     已加载模块时直接看属性（最准）；否则只**静态解析** plugin.py 的顶层定义，
-    不导入模块——插件列表页会给 76 个插件各查一次，导入全部模块会多花 ~80ms
+    不导入模块——插件列表页会给 74 个插件各查一次，导入全部模块会多花 ~80ms
     与十几 MB 内存。真正的 ``actions()`` 仍在打开操作菜单时按需加载。
     """
     if not is_plugin_enabled(credential_type):
@@ -1216,7 +1217,7 @@ _plugin_source_cache: dict[str, tuple[tuple[int, int], frozenset[str]]] = {}
 def _plugin_source_names(credential_type: str) -> frozenset[str]:
     """静态判断 plugin.py 顶层是否定义了 ``actions``（按 mtime+size 缓存）。
 
-    用行首正则而不是 ``ast.parse``：插件文件有的两千多行，AST 解析 76 个要 180ms，
+    用行首正则而不是 ``ast.parse``：插件文件有的两千多行，AST 解析 74 个要 180ms，
     比导入模块还慢；顶层定义一定从第 0 列开始，正则只认行首，又快又不会被缩进的
     内部函数误命中。
     """
@@ -1268,7 +1269,7 @@ def plugin_capabilities(credential_type: str, data: dict) -> dict:
         data, credential_type, local=not plugin_uses_proxy(credential_type))
     if reason:
         # mixed 插件（本地操作 + 联网操作）：匿名模式只放行本地操作，
-        # capabilities 不能返回空列表，否则界面会把 cert_info / session_info 一起藏掉。
+        # capabilities 不能返回空列表，否则界面会把本地操作（如 session_info）一起藏掉。
         # 必须与 actions() 求交：同一插件在不同模式下可用的操作不同（如 OpenAI 的
         # api_key 模式没有 token_info），不能把 LOCAL_ACTIONS 原样报出去。
         local_actions = getattr(module, "LOCAL_ACTIONS", ()) or ()

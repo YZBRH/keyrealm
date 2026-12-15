@@ -236,35 +236,74 @@ def test_global_proxy_in_db_is_used_even_without_env_sync():
         _clear_env()
 
 
-def _rsa_key_pem():
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import rsa
-
-    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    return key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ).decode()
-
-
-def _ec_key_pem():
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    key = ec.generate_private_key(ec.SECP256R1())
-    return key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ).decode()
-
-
 def _telegram_session():
     """按 Telethon StringSession 布局构造一段合法会话串。"""
     blob = struct.pack(
         ">B4sH256s", 2, socket.inet_aton("149.154.167.51"), 443, b"\x11" * 256)
     return "1" + base64.urlsafe_b64encode(blob).decode().rstrip("=")
+
+
+_FAKE_PURE_LOCAL_CT = "test_local_offline"
+_FAKE_MIXED_CT = "test_local_actions"
+
+_FAKE_PURE_LOCAL_SOURCE = '''
+from backend.plugin_sdk import VerifyResult
+
+NAME = "Test Pure Local"
+USES_PROXY = False
+
+
+def verify(data):
+    return VerifyResult(status="valid", message="本地校验通过")
+
+
+def actions(data):
+    return [{"id": "local_op", "name": "本地操作"}]
+
+
+def run_action(action_id, params, data):
+    if action_id == "local_op":
+        return {"ok": True, "output": "local"}
+    return {"ok": False, "error": "未知操作"}
+'''
+
+_FAKE_MIXED_SOURCE = '''
+from backend.plugin_sdk import VerifyResult
+
+NAME = "Test Local Actions"
+LOCAL_VERIFY = True
+LOCAL_ACTIONS = {"local_only"}
+
+
+def verify(data):
+    return VerifyResult(status="restricted", message="本地校验（未核验身份）")
+
+
+def actions(data):
+    return [
+        {"id": "local_only", "name": "本地操作"},
+        {"id": "remote_op", "name": "联网操作"},
+    ]
+
+
+def run_action(action_id, params, data):
+    return {"ok": True, "output": action_id}
+'''
+
+
+def _install_fake_plugin(credential_type, source):
+    """在沙箱里落一个临时插件并注册进内存模块表，不改仓库 plugins/ 目录。"""
+    plugin_dir = SANDBOX / "fake_plugins" / credential_type
+    plugin_dir.mkdir(parents=True, exist_ok=True)
+    (plugin_dir / "plugin.py").write_text(source, encoding="utf-8")
+    module = plugin_manager.load_plugin_module(plugin_dir, credential_type)
+    plugin_manager._loaded_modules[credential_type] = module
+    return module
+
+
+def _remove_fake_plugin(credential_type):
+    plugin_manager._loaded_modules.pop(credential_type, None)
+    sys.modules.pop(f"_vault_plugin_{credential_type}", None)
 
 
 def test_local_plugins_and_actions_are_not_blocked():
@@ -273,33 +312,37 @@ def test_local_plugins_and_actions_are_not_blocked():
     api.set_anonymous_mode(True)
     plugin_manager.sync_plugins()
 
-    # pki_apns：纯本地插件（USES_PROXY=False），verify 与 key_info 都可用。
-    apns_data = {
-        "key_id": "F45HWHCVJV",
-        "auth_key_p8": _ec_key_pem(),
-        "environment": "production",
-    }
-    apns_verify = plugin_manager.verify_credential("pki_apns", apns_data)
-    assert apns_verify.status == "valid", apns_verify
-    assert "匿名模式" not in apns_verify.message
-    key_info = plugin_manager.run_plugin_action("pki_apns", "key_info", {}, apns_data)
-    assert key_info.get("ok") is True, key_info
+    _install_fake_plugin(_FAKE_PURE_LOCAL_CT, _FAKE_PURE_LOCAL_SOURCE)
+    _install_fake_plugin(_FAKE_MIXED_CT, _FAKE_MIXED_SOURCE)
+    try:
+        # USES_PROXY=False：整个插件纯本地，verify / action / capabilities 均不被拦截。
+        assert plugin_manager.plugin_uses_proxy(_FAKE_PURE_LOCAL_CT) is False
+        local_verify = plugin_manager.verify_credential(_FAKE_PURE_LOCAL_CT, {})
+        assert local_verify.status == "valid", local_verify
+        assert "匿名模式" not in local_verify.message
+        local_action = plugin_manager.run_plugin_action(
+            _FAKE_PURE_LOCAL_CT, "local_op", {}, {})
+        assert local_action.get("ok") is True, local_action
+        local_caps = plugin_manager.plugin_capabilities(_FAKE_PURE_LOCAL_CT, {})
+        assert local_caps.get("error") is False, local_caps
+        assert "匿名模式" not in local_caps.get("note", ""), local_caps
 
-    # pki_wechat_pay：verify / cert_info 纯本地放行，get_platform_certs 仍联网被拦。
-    pay_data = {"mch_id": "1900000001", "apiclient_key_pem": _rsa_key_pem()}
-    pay_verify = plugin_manager.verify_credential("pki_wechat_pay", pay_data)
-    assert pay_verify.status == "restricted", pay_verify
-    assert "匿名模式" not in pay_verify.message
-    cert_info = plugin_manager.run_plugin_action("pki_wechat_pay", "cert_info", {}, pay_data)
-    assert cert_info.get("ok") is True, cert_info
-    platform = plugin_manager.run_plugin_action(
-        "pki_wechat_pay", "get_platform_certs", {}, pay_data)
-    assert platform.get("ok") is False, platform
-    assert "匿名模式" in platform.get("error", "")
-    # 匿名模式下 capabilities 仍要暴露本地操作，否则界面会把它们隐藏。
-    pay_caps = plugin_manager.plugin_capabilities("pki_wechat_pay", pay_data)
-    assert pay_caps.get("available") == ["cert_info"], pay_caps
-    assert "仅显示本地操作" in pay_caps.get("note", ""), pay_caps
+        # LOCAL_VERIFY / LOCAL_ACTIONS：本地 verify 与本地 action 放行，联网 action 仍被拦，
+        # capabilities 仍暴露本地操作，否则界面会把它们隐藏。
+        mixed_verify = plugin_manager.verify_credential(_FAKE_MIXED_CT, {})
+        assert mixed_verify.status == "restricted", mixed_verify
+        assert "匿名模式" not in mixed_verify.message
+        local_only = plugin_manager.run_plugin_action(_FAKE_MIXED_CT, "local_only", {}, {})
+        assert local_only.get("ok") is True, local_only
+        remote = plugin_manager.run_plugin_action(_FAKE_MIXED_CT, "remote_op", {}, {})
+        assert remote.get("ok") is False, remote
+        assert "匿名模式" in remote.get("error", "")
+        mixed_caps = plugin_manager.plugin_capabilities(_FAKE_MIXED_CT, {})
+        assert mixed_caps.get("available") == ["local_only"], mixed_caps
+        assert "仅显示本地操作" in mixed_caps.get("note", ""), mixed_caps
+    finally:
+        _remove_fake_plugin(_FAKE_PURE_LOCAL_CT)
+        _remove_fake_plugin(_FAKE_MIXED_CT)
 
     # im_telegram_apihash：session_info 只本地解析会话串（不联网）。
     tg_data = {"session_string": _telegram_session()}

@@ -423,7 +423,7 @@ export const useVaultStore = defineStore('vault', {
     },
 
     /** 页面挂载时用：已有插件列表就不重复拉。
-     *  插件列表带 76 个插件的完整字段表 + 图标 data URL（约 350KB），每次切页都重拉
+     *  插件列表带 74 个插件的完整字段表 + 图标 data URL（约 350KB），每次切页都重拉
      *  会让切换明显发卡；插件增改删有 ``vault:plugins_changed`` 事件统一刷新。 */
     async ensurePlugins() {
       if (this.plugins && this.plugins.length) return this.plugins

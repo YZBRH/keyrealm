@@ -126,7 +126,7 @@ const proxyId = ref(null)
 // 注意：邮箱虽然用标准库 smtplib，但它读 plugin_sdk.proxy() 穿 SOCKS / HTTP CONNECT 隧道、
 // 也用 plugin_sdk.ssl_context() 取框架的 TLS 版本——**两项都适用**，故照常显示。
 // 只有真正无出网请求的插件才会经后端 USES_PROXY=False 把它们隐藏
-// （例如 plugins/pki/apns；声明后会隐藏代理/TLS 选项）。
+// （框架仍支持该声明，当前内置插件均会出网，故默认照常显示代理/TLS 选项）。
 const usesProxy = ref(true)
 // 后端按「子模块预设 > 上层模块预设 > 全局」算好的实际出口，用于下拉里那项的括注
 const inheritedProxy = ref('')

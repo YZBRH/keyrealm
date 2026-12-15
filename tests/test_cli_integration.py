@@ -612,42 +612,62 @@ def test_verify_all_skips_disabled_plugin_credentials():
 
 def test_verify_all_mixed_enabled_and_disabled_plugins():
     """混合启停时 verify --all 只验证启用中的凭据。"""
-    from cryptography.hazmat.primitives import serialization
-    from cryptography.hazmat.primitives.asymmetric import ec
-
-    key = ec.generate_private_key(ec.SECP256R1())
-    pem = key.private_bytes(
-        serialization.Encoding.PEM,
-        serialization.PrivateFormat.PKCS8,
-        serialization.NoEncryption(),
-    ).decode("ascii")
-
     with tempfile.TemporaryDirectory(prefix="kr-cli-verify-mixed-") as tmp:
         state = _verify_state(tmp)
-        assert run_cli(tmp, "init", password=PASSWORD, state_file=state).returncode == 0
+        # 临时插件目录：只放本测试用到的 api_fofa 与一个离线返回 valid 的 fake 插件，
+        # 避免依赖真实网络或已删除插件，同时不触碰仓库 plugins/。
+        plugins_dir = Path(tmp) / "plugins"
+        shutil.copytree(
+            ROOT / "plugins" / "api" / "fofa", plugins_dir / "api" / "fofa",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        shutil.copy2(
+            ROOT / "plugins" / "api" / "category.json", plugins_dir / "api" / "category.json")
+        fake = plugins_dir / "offline_valid"
+        fake.mkdir(parents=True)
+        (fake / "manifest.json").write_text(json.dumps({
+            "name": "离线测试插件",
+            "version": "1.0.0",
+            "credential_type": "test_offline_valid",
+            "fields": [{
+                "key": "token", "label": "Token", "type": "password",
+                "required": True, "sensitive": True,
+            }],
+        }, ensure_ascii=False), encoding="utf-8")
+        (fake / "plugin.py").write_text(
+            "from backend.plugin_sdk import VerifyResult\n\n\n"
+            "def verify(data):\n"
+            "    return VerifyResult(status='valid', message='离线校验通过')\n",
+            encoding="utf-8",
+        )
+
+        assert run_cli(tmp, "init", password=PASSWORD, state_file=state,
+                       plugins_dir=plugins_dir).returncode == 0
         res = run_cli(tmp, "add", "--type", "api_fofa", "--name", "fofa1",
                       "-f", "api_key=secret-123", "--no-verify",
-                      password=PASSWORD, state_file=state)
+                      password=PASSWORD, state_file=state, plugins_dir=plugins_dir)
         assert res.returncode == 0, res.stderr
-        res = run_cli(tmp, "add", "--type", "pki_apns", "--name", "apns1",
-                      "-f", "key_id=KEY1234567", "-f", f"auth_key_p8={pem}",
-                      "--no-verify", password=PASSWORD, state_file=state)
+        res = run_cli(tmp, "add", "--type", "test_offline_valid", "--name", "offline1",
+                      "-f", "token=dummy-token", "--no-verify",
+                      password=PASSWORD, state_file=state, plugins_dir=plugins_dir)
         assert res.returncode == 0, res.stderr
         res = run_cli(tmp, "plugin", "disable", "api_fofa",
-                      password=PASSWORD, state_file=state)
+                      password=PASSWORD, state_file=state, plugins_dir=plugins_dir)
         assert res.returncode == 0, res.stderr
 
-        before = _json(run_cli(tmp, "--json", "list", password=PASSWORD, state_file=state))
+        before = _json(run_cli(tmp, "--json", "list", password=PASSWORD,
+                               state_file=state, plugins_dir=plugins_dir))
         fofa_before = next(c for c in before if c["name"] == "fofa1")
 
         res = run_cli(tmp, "--json", "verify", "--all",
-                      password=PASSWORD, state_file=state)
+                      password=PASSWORD, state_file=state, plugins_dir=plugins_dir)
         assert res.returncode == 0, (res.stdout, res.stderr)
         rows = json.loads(res.stdout)
-        assert [r["type"] for r in rows] == ["pki_apns"], rows
+        assert [r["type"] for r in rows] == ["test_offline_valid"], rows
         assert rows[0]["status"] == "valid", rows
 
-        after = _json(run_cli(tmp, "--json", "list", password=PASSWORD, state_file=state))
+        after = _json(run_cli(tmp, "--json", "list", password=PASSWORD,
+                              state_file=state, plugins_dir=plugins_dir))
         fofa_after = next(c for c in after if c["name"] == "fofa1")
         assert fofa_after == fofa_before, (fofa_before, fofa_after)
 

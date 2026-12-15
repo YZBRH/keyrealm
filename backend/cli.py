@@ -106,7 +106,7 @@ def _normalize_columns(columns: Any, rows: list) -> list[tuple[str, str]]:
     """把插件返回的 ``columns`` 归一化为 ``[(取值键, 表头)]``。
 
     插件既可能返回纯字符串列表（沿用行字典的键名），也可能返回结构化对象，
-    如 ``{"key": "name", "label": "桶名", ...}``（S3 / 匿名桶 / APNs 等）。
+    如 ``{"key": "name", "label": "桶名", ...}``（S3 / 匿名桶 等）。
     CLI 人类可读表格统一按 ``key`` 取值、按 ``label`` 显示表头；无法解析出
     取值键的项直接跳过，避免把 dict 当作行键导致 ``TypeError``。
     """
