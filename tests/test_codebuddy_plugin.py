@@ -146,6 +146,50 @@ def _jwt(payload):
     return f"eyJhbGciOiJub25lIn0.{raw}."
 
 
+def _verify(status, body, access=None):
+    response = FakeResponse(status, body)
+    access = access or _jwt({"exp": 4102444800})   # 2100 年，尚未过期
+    with patch.object(plugin, "make_client", lambda *a, **k: FakeClient(response)):
+        return plugin._verify({"access_token": access, "uid": "uid-1",
+                               "domain": "www.codebuddy.cn"})
+
+
+def test_json_machine_code_evidence_is_auth_failed():
+    """JSON 响应中的机器码凭据无效证据与纯文本兜底同口径命中。"""
+    for marker in ("invalid_api_key", "invalid_client", "invalid_grant",
+                   "unauthorized_client", "invalid_credentials"):
+        for status in (401, 403):
+            for body in (json.dumps({"error": marker}),
+                         json.dumps({"error": {"code": marker}}),
+                         json.dumps([marker])):
+                verdict, _quota, _domain, code = _probe(status, body)
+                assert verdict == "auth_failed", (status, marker, body, verdict)
+                assert code == status, (status, marker, body, code)
+                result = _verify(status, body)
+                assert result.status == "invalid", (status, marker, body, result)
+                assert f"上游返回 {status}" in result.message, result.message
+
+
+def test_top_level_json_array_and_string_evidence():
+    """顶层 JSON 数组 / 字符串解析后的值参与证据匹配（含 Unicode 转义）。"""
+    for status in (401, 403):
+        for body in (
+            '["\\u767b\\u5f55\\u6001\\u65e0\\u6548"]',
+            '["invalid token"]',
+            '"\\u767b\\u5f55\\u6001\\u65e0\\u6548"',
+            '"invalid token"',
+        ):
+            verdict, _quota, _domain, code = _probe(status, body)
+            assert verdict == "auth_failed", (status, body, verdict)
+            assert code == status, (status, body, code)
+            result = _verify(status, body)
+            assert result.status == "invalid", (status, body, result)
+    # 非 JSON 自然语言仍不认；合法但无证据的 JSON 值仍 unknown
+    for body in ("invalid token", "token expired", "123", "true", "null",
+                 '""', "[]"):
+        assert _probe(401, body)[0] == "unknown", body
+
+
 def test_verify_message_uses_actual_upstream_status():
     for code in (401, 403):
         access = _jwt({"exp": 4102444800})   # 2100 年，尚未过期

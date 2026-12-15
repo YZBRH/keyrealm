@@ -77,10 +77,11 @@ class FakeResponse:
 class FakeClient:
     """记录每次请求 URL / 方法，绝不联网。"""
 
-    def __init__(self, get_responses=None):
+    def __init__(self, get_responses=None, request_responses=None):
         self.calls = []
         self.stream_urls = []
         self._get_responses = list(get_responses or [])
+        self._request_responses = list(request_responses or [])
 
     def __enter__(self):
         return self
@@ -94,6 +95,8 @@ class FakeClient:
 
     def request(self, method, url, **kwargs):
         self.calls.append({"method": method, "url": url})
+        if self._request_responses:
+            return self._request_responses.pop(0)
         return FakeResponse(status=403)
 
     def stream(self, method, url, headers=None, **kwargs):
@@ -163,6 +166,34 @@ def test_anon_write_probe_request_path():
     raw = _raw_path(client.calls[0]["url"])
     assert raw.startswith("/bucket/a/%2E%2E/x/.keyrealm-write-probe-"), raw
     assert client.calls[0]["method"] == "PUT"
+
+
+def test_anon_write_probe_prefix_slash_normalization():
+    """前缀尾斜杠不生成空段；前导 / 与中间连续斜杠保持字面。"""
+    cases = (
+        ("probes/", "/bucket/probes/"),
+        ("/", "/bucket/"),
+        ("probes//", "/bucket/probes/"),
+        ("/probes/", "/bucket//probes/"),
+        ("a//b/", "/bucket/a//b/"),
+    )
+    for prefix, url_prefix in cases:
+        put_resp = FakeResponse(status=200, text="")
+        put_resp.headers = {"ETag": '"x"'}
+        client = FakeClient(request_responses=[
+            put_resp, FakeResponse(status=204, text="")])
+        with _patched_client(ANON, client):
+            result = ANON._run_write_probe(
+                "https://s3.example.com/bucket", {}, {"prefix": prefix})
+        assert result["ok"] is True, (prefix, result)
+        put_raw = _raw_path(client.calls[0]["url"])
+        delete_raw = _raw_path(client.calls[1]["url"])
+        assert put_raw.startswith(url_prefix + ".keyrealm-write-probe-"), (
+            prefix, put_raw)
+        assert put_raw == delete_raw, (prefix, put_raw, delete_raw)
+        probe_key = put_raw[len("/bucket/"):]
+        assert f"探针键：{probe_key}" in result["output"], (prefix, result)
+        assert "//.keyrealm-write-probe-" not in put_raw, (prefix, put_raw)
 
 
 def test_anon_download_prefix_all_unsafe_keys_reports_clear_error():

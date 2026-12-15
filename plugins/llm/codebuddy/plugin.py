@@ -242,6 +242,11 @@ _AUTH_INVALID_MARKERS = (
     "invalid_token",
     "token expired",
     "token_expired",
+    "invalid_api_key",
+    "invalid_client",
+    "invalid_grant",
+    "unauthorized_client",
+    "invalid_credentials",
     "登录态无效",
     "令牌无效",
     "令牌已过期",
@@ -288,15 +293,23 @@ def _collect_strings(value) -> list[str]:
     return out
 
 
+def _json_response_body(response):
+    """解析响应体为 JSON 顶层值（对象 / 数组 / 字符串等）；非 JSON 返回 None。"""
+    try:
+        return response.json()
+    except Exception:
+        return None
+
+
 def _json_auth_evidence(body, snippet: str) -> bool:
     """401/403 响应体是否明确指向登录态无效。
 
-    可解析的 JSON（dict / list）递归遍历所有字符串值，避免 Unicode 转义
+    可解析的 JSON（dict / list / 顶层字符串）递归遍历字符串值，避免 Unicode 转义
     （如 ``\\u767b\\u5f55\\u6001\\u65e0\\u6548``）在原始 snippet 里匹配不到；
     非 JSON 响应的 snippet 兜底只认机器码形状的标记（不认自然语言短语）。
     大小写不敏感。
     """
-    if isinstance(body, (dict, list)):
+    if isinstance(body, (dict, list, str)):
         markers = _AUTH_INVALID_MARKERS
         texts = _collect_strings(body)
     else:
@@ -335,7 +348,7 @@ def _probe_quota(endpoint: str, token: str, uid: str, enterprise_id: str,
         if resp.status_code in (401, 403):
             # 401 虽常见于无 token / 伪造 token，但网关 / WAF / 代理同样会回 401/403；
             # 只有正文明确指向登录态无效才认，否则不覆盖本地 JWT 结论。
-            if _json_auth_evidence(safe_json(resp), body_snippet(resp)):
+            if _json_auth_evidence(_json_response_body(resp), body_snippet(resp)):
                 last = "auth_failed"
                 last_status = resp.status_code
             continue

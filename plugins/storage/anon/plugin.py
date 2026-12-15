@@ -627,7 +627,9 @@ def _run_write_probe(base: str, data: dict, params: dict) -> dict:
     不像 S3（HTML / 门户页、缺 ``ETag`` 且无 S3 写结果 XML）按「无法确认」
     处理，不据此判可写，也不去 DELETE。DELETE 只用于清理，不单独作为可写证据。
     """
-    prefix = str(params.get("prefix") or "")
+    # 前缀作为文件夹路径去掉尾部斜杠，避免拼接探针键时出现空段；
+    # 保留前导斜杠与中间连续斜杠（按字面对象路径处理，不做 strip）。
+    prefix = str(params.get("prefix") or "").rstrip("/")
     key = f"{prefix + '/' if prefix else ''}{_PROBE_PREFIX}{uuid.uuid4().hex}"
     url = _object_url(base, key)
 
