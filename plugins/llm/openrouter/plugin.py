@@ -79,11 +79,11 @@ def _collect_strings(value) -> list[str]:
 
 
 def _invalid_key_evidence(payload) -> bool:
-    """401/403 响应体是否明确指向 API Key 无效（递归收集所有字符串值）。"""
+    """401/403 响应体是否明确指向 API Key 无效（逐个字符串值独立匹配，不跨字段拼接）。"""
     if not isinstance(payload, dict):
         return False
-    text = " ".join(_collect_strings(payload)).lower()
-    return any(marker in text for marker in _INVALID_KEY_MARKERS)
+    texts = [text.lower() for text in _collect_strings(payload)]
+    return any(marker in text for text in texts for marker in _INVALID_KEY_MARKERS)
 
 
 def _auth_key_success(payload) -> bool:

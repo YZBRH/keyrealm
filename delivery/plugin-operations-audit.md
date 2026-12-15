@@ -102,32 +102,32 @@
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| Anthropic（`llm_anthropic`） | 1.0.3 | `chat`（简单对话） |
-| 火山方舟（`llm_ark`） | 1.1.4 | `chat`（简单对话） |
-| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.6 | `token_info`（登录态信息，需 access_token） |
-| 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.3 | `chat`（简单对话） |
-| DeepSeek（`llm_deepseek`） | 1.0.4 | `chat`（简单对话） |
+| Anthropic（`llm_anthropic`） | 1.0.4 | `chat`（简单对话） |
+| 火山方舟（`llm_ark`） | 1.1.5 | `chat`（简单对话） |
+| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.8 | `token_info`（登录态信息，需 access_token） |
+| 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.4 | `chat`（简单对话） |
+| DeepSeek（`llm_deepseek`） | 1.0.5 | `chat`（简单对话） |
 | Google Gemini（`llm_gemini`） | 1.1.4 | `chat`（简单对话） |
-| 智谱 GLM（`llm_glm`） | 1.3.5 | `chat`（简单对话） |
-| 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.3 | `chat`（简单对话） |
-| LiteLLM API（`llm_litellm`） | 1.0.4 | `chat`（简单对话） |
-| 小米 MiMo（`llm_mimo`） | 1.1.3 | `chat`（简单对话） |
-| MiniMax（`llm_minimax`） | 1.1.3 | `chat`（简单对话） |
-| 月之暗面 Moonshot（`llm_moonshot`） | 1.0.4 | `chat`（简单对话） |
-| New API（`llm_newapi`） | 1.1.3 | `chat`（简单对话） |
-| NVIDIA NIM（`llm_nvidia`） | 1.1.3 | `chat`（简单对话） |
-| OpenAI（`llm_openai`） | 1.0.4 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
-| 兼容接口（`llm_openai_compatible`） | 1.2.4 | `chat`（简单对话） |
-| OpenRouter（`llm_openrouter`） | 1.0.7 | `chat`（简单对话） |
-| 商汤 SenseNova（`llm_sensenova`） | 1.0.3 | `chat`（简单对话） |
-| 硅基流动 SiliconFlow（`llm_siliconflow`） | 1.0.3 | `chat`（简单对话） |
-| 百度文心（`llm_wenxin`） | 1.1.4 | `chat`（简单对话） |
+| 智谱 GLM（`llm_glm`） | 1.3.6 | `chat`（简单对话） |
+| 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.4 | `chat`（简单对话） |
+| LiteLLM API（`llm_litellm`） | 1.0.5 | `chat`（简单对话） |
+| 小米 MiMo（`llm_mimo`） | 1.1.4 | `chat`（简单对话） |
+| MiniMax（`llm_minimax`） | 1.1.4 | `chat`（简单对话） |
+| 月之暗面 Moonshot（`llm_moonshot`） | 1.0.5 | `chat`（简单对话） |
+| New API（`llm_newapi`） | 1.1.4 | `chat`（简单对话） |
+| NVIDIA NIM（`llm_nvidia`） | 1.1.4 | `chat`（简单对话） |
+| OpenAI（`llm_openai`） | 1.0.5 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
+| 兼容接口（`llm_openai_compatible`） | 1.2.5 | `chat`（简单对话） |
+| OpenRouter（`llm_openrouter`） | 1.0.8 | `chat`（简单对话） |
+| 商汤 SenseNova（`llm_sensenova`） | 1.0.4 | `chat`（简单对话） |
+| 硅基流动 SiliconFlow（`llm_siliconflow`） | 1.0.4 | `chat`（简单对话） |
+| 百度文心（`llm_wenxin`） | 1.1.5 | `chat`（简单对话） |
 
 ### 3.8 邮箱 / 短信（2 个插件 / 4 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| 短信服务商（`sms_gateway`） | 1.1.2 | `account_info`（查看账户 / 余额，仅对支持只读余额接口的厂商） |
+| 短信服务商（`sms_gateway`） | 1.1.3 | `account_info`（查看账户 / 余额，仅对支持只读余额接口的厂商） |
 | 通用 SMTP 邮箱（`mail_smtp`） | 1.2.0 | `inbox`（查看收件箱）；`read_mail`（看正文）；`send_mail`（发送邮件，写操作） |
 
 ### 3.9 地图（3 个插件 / 21 条操作）

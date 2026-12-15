@@ -1007,16 +1007,22 @@ def _credential_invalid_evidence(payload, snippet: str) -> bool:
     """4xx 响应体是否**明确**指向凭据无效。
 
     - 可解析的 JSON：递归收集其中所有字符串值（含顶层 ``error`` 字符串、嵌套
-      list/dict 内的错误码与文案），查找机器可读错误码 / 明确点名 API Key 的文案；
-      泛化的 ``unauthorized`` / ``unauthenticated`` 等自然语言不算证据；
+      list/dict 内的错误码与文案），**逐个字符串值独立匹配**机器可读错误码 / 明确点名
+      API Key 的文案，不跨字段拼接（避免 ``{"error":"invalid","field":"api key"}``
+      拼出 ``invalid api key``）；泛化的 ``unauthorized`` / ``unauthenticated`` 等自然语言
+      不算证据；
     - 非 JSON（HTML / 纯文本）：只接受 ``invalid_api_key`` / ``invalid_client`` 这类
       不可能出现在普通 WAF 页面上的短语。
 
     空正文、只有状态码的裸 401/403 一律**不算**证据，交由调用方判 error。
     """
     if isinstance(payload, (dict, list)):
-        text = " ".join(_collect_json_strings(payload)).lower()
-        return any(marker in text for marker in _CREDENTIAL_INVALID_MARKERS)
+        texts = [text.lower() for text in _collect_json_strings(payload)]
+        return any(
+            marker in text
+            for text in texts
+            for marker in _CREDENTIAL_INVALID_MARKERS
+        )
     lowered = (snippet or "").lower()
     return any(marker in lowered for marker in (
         "invalid_api_key", "invalid_client", "invalid_token", "invalid_credentials",

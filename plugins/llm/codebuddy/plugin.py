@@ -172,7 +172,7 @@ def _short_id(value) -> str:
 def _read(data: dict) -> dict:
     """将分字段登录态转换为内部结构，不执行有效性判定。
 
-    过期时间只取 access_token JWT 的 ``exp``；refresh_token 仅保存，不用于刷新。
+    过期时间只取 access_token JWT 的 ``exp``；refresh_token 仅保存，不参与验证也不用于刷新。
     """
     data = data or {}
 
@@ -304,8 +304,10 @@ def _json_response_body(response):
 def _json_auth_evidence(body, snippet: str) -> bool:
     """401/403 响应体是否明确指向登录态无效。
 
-    可解析的 JSON（dict / list / 顶层字符串）递归遍历字符串值，避免 Unicode 转义
-    （如 ``\\u767b\\u5f55\\u6001\\u65e0\\u6548``）在原始 snippet 里匹配不到；
+    可解析的 JSON（dict / list / 顶层字符串）递归遍历字符串值并逐个独立匹配，
+    不跨字段拼接（避免 ``{"error":"invalid","field":"token"}`` 这类跨字段拼出
+    人为短语），同时避免 Unicode 转义（如
+    ``\\u767b\\u5f55\\u6001\\u65e0\\u6548``）在原始 snippet 里匹配不到；
     非 JSON 响应的 snippet 兜底只认机器码形状的标记（不认自然语言短语）。
     大小写不敏感。
     """
@@ -315,8 +317,7 @@ def _json_auth_evidence(body, snippet: str) -> bool:
     else:
         markers = _AUTH_NON_JSON_INVALID_MARKERS
         texts = [snippet or ""]
-    text = " ".join(texts).lower()
-    return any(marker in text for marker in markers)
+    return any(marker in text.lower() for text in texts for marker in markers)
 
 
 def _probe_quota(endpoint: str, token: str, uid: str, enterprise_id: str,
@@ -460,7 +461,6 @@ def _verify(data: dict) -> VerifyResult:
     auth = _read(data)
     access = auth["access_token"]
     uid = auth["uid"]
-    refresh = auth["refresh_token"]
     domain = auth["domain"]
     enterprise_id = auth["enterprise_id"]
     if not access:
@@ -469,12 +469,10 @@ def _verify(data: dict) -> VerifyResult:
         return VerifyResult(status="invalid", message="缺少 uid（＝登录态里的 account.uid）")
 
     claims = _decode_jwt_payload(access) or {}
-    refresh_claims = _decode_jwt_payload(refresh) or {}
 
     phone = str(claims.get("preferred_username") or "").strip()
     now = time.time()
     access_exp = _normalize_epoch(claims.get("exp"))
-    refresh_exp = _normalize_epoch(refresh_claims.get("exp"))
 
     endpoint = _endpoint_for(domain)
     # X-Domain 在不同端点实现中可能要求认证域或上游 host，依次尝试两种值。
@@ -491,16 +489,9 @@ def _verify(data: dict) -> VerifyResult:
         )
 
     if verdict == "auth_failed":
-        # 网关明确拒绝：可能只是 accessToken 过期，也可能整个登录态失效。
-        # 文案保留上游实际状态码（401/403），不能一律写成 401。
+        # 网关明确拒绝且响应体给出凭据无效证据：直接判失效；refresh_token 只保存，
+        # 不参与验证结论。文案保留上游实际状态码（401/403），不能一律写成 401。
         code = status_code or 401
-        if refresh_exp and refresh_exp > now:
-            return VerifyResult(
-                status="valid",
-                message=(f"accessToken 已过期（上游返回 {code}），但 refreshToken 仍有效至 "
-                         f"{_fmt_time(refresh_exp)}，在客户端重新请求即可续期"),
-                account_info=_account_info(claims, phone, uid, access_exp=access_exp),
-            )
         if access_exp and access_exp > now:
             # accessToken 本身没过期却被拒 → 确实失效（被吊销 / 环境不匹配）
             return VerifyResult(
@@ -510,24 +501,19 @@ def _verify(data: dict) -> VerifyResult:
             )
         return VerifyResult(
             status="invalid",
-            message=f"登录态已失效（上游返回 {code}，accessToken 与 refreshToken 均已过期或无法解析）",
+            message=f"登录态已失效（上游返回 {code}，accessToken 已过期或无法解析）",
             account_info=_account_info(claims, phone, uid, access_exp=access_exp),
         )
 
-    # 未知：退回本地 JWT 结论，并如实标注未联网
+    # 未知：退回本地 JWT 结论，并如实标注未联网（refresh_token 只保存，不参与判定）
     log("codebuddy 联网校验未得出结论，退回本地 JWT 校验")
     if access_exp and access_exp > now:
         status, message = "valid", (
             f"本地校验（未联网）：登录态有效，accessToken 有效期至 "
             f"{_fmt_time(access_exp)}（剩余 {_human_delta(access_exp - now)}）"
         )
-    elif refresh_exp and refresh_exp > now:
-        status, message = "valid", (
-            f"本地校验（未联网）：accessToken 已过期，refreshToken 仍有效至 "
-            f"{_fmt_time(refresh_exp)}，可在客户端续期"
-        )
-    elif access_exp or refresh_exp:
-        status, message = "invalid", "登录态已过期（本地校验：accessToken 与 refreshToken 均已过期）"
+    elif access_exp:
+        status, message = "invalid", "登录态已过期（本地校验：accessToken 已过期）"
     else:
         status, message = "error", "本地校验（未联网）：无法解析 JWT 到期时间，未能确认登录态"
     return VerifyResult(

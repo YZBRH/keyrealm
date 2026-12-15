@@ -190,6 +190,33 @@ def test_top_level_json_array_and_string_evidence():
         assert _probe(401, body)[0] == "unknown", body
 
 
+def test_json_cross_field_concatenation_is_not_evidence():
+    """JSON 证据按单个字符串值匹配，不得跨字段拼接出人为短语。"""
+    for status in (401, 403):
+        for body in (
+            '{"error":"invalid","field":"token"}',
+            '{"error":"token","field":"expired"}',
+            '{"error":"invalid","details":{"reason":"token"}}',
+            '["invalid", "token"]',
+            '["token", "expired"]',
+        ):
+            verdict, _quota, _domain, code = _probe(status, body)
+            assert verdict == "unknown", (status, body, verdict)
+            assert code == 0, (status, body, code)
+            result = _verify(status, body)
+            assert result.status == "valid", (status, body, result)
+            assert "本地校验（未联网）：登录态有效" in result.message, (
+                status, body, result.message)
+        # 单个字符串值内命中（大小写不敏感、可嵌在更长文案中）仍是证据
+        for body in (
+            '{"error":"INVALID TOKEN"}',
+            '{"error":{"detail":"Token Expired"}}',
+            '{"error":"invalid","detail":"invalid token"}',
+            '["token expired"]',
+        ):
+            assert _probe(status, body)[0] == "auth_failed", (status, body)
+
+
 def test_verify_message_uses_actual_upstream_status():
     for code in (401, 403):
         access = _jwt({"exp": 4102444800})   # 2100 年，尚未过期
@@ -212,6 +239,57 @@ def test_verify_message_uses_actual_upstream_status():
     assert result.status == "invalid", result
     assert "上游返回 403" in result.message, result.message
     assert "401" not in result.message, result.message
+
+
+def test_refresh_token_does_not_override_auth_failed():
+    """携带未过期 refresh_token 时，401/403 明确凭据无效证据仍判 invalid。"""
+    unexpired = _jwt({"exp": 4102444800})
+    expired = _jwt({"exp": 1})
+    for status in (401, 403):
+        for body in (json.dumps({"error": "invalid_client"}),
+                     json.dumps({"error": {"code": "invalid_token"}}),
+                     json.dumps(["invalid_grant"])):
+            response = FakeResponse(status, body)
+            with patch.object(plugin, "make_client",
+                              lambda *a, **k: FakeClient(response)):
+                for access, access_expired in ((unexpired, False), (expired, True)):
+                    result = plugin._verify({
+                        "access_token": access, "refresh_token": unexpired,
+                        "uid": "uid-1", "domain": "www.codebuddy.cn"})
+                    assert result.status == "invalid", (
+                        status, body, access, result)
+                    assert f"上游返回 {status}" in result.message, result.message
+                    assert "refreshToken" not in result.message, result.message
+                    if access_expired:
+                        assert "accessToken 已过期" in result.message, (
+                            result.message)
+                    else:
+                        assert "accessToken 已过期" not in result.message, (
+                            result.message)
+                    assert unexpired not in json.dumps(
+                        {"message": result.message,
+                         "account_info": result.account_info},
+                        ensure_ascii=False)
+
+
+def test_local_fallback_ignores_refresh_token():
+    """联网未知时仅按 access_token 的 exp 回退，refresh_token 不改变结论。"""
+    unexpired = _jwt({"exp": 4102444800})
+    expired = _jwt({"exp": 1})
+    cases = (
+        (unexpired, unexpired, "valid", "本地校验（未联网）"),
+        (expired, unexpired, "invalid", "accessToken 已过期"),
+        ("not-a-jwt", unexpired, "error", "无法解析 JWT 到期时间"),
+    )
+    for access, refresh, expected, needle in cases:
+        with patch.object(plugin, "_probe_quota",
+                          lambda *a, **k: ("unknown", None, "", 0)):
+            result = plugin._verify({
+                "access_token": access, "refresh_token": refresh,
+                "uid": "uid-1", "domain": "www.codebuddy.cn"})
+        assert result.status == expected, (access, refresh, result)
+        assert needle in result.message, result.message
+        assert "refreshToken" not in result.message, result.message
 
 
 def main():

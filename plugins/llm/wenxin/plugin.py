@@ -76,16 +76,15 @@ _INVALID_CLIENT_HINTS = (
 
 
 def _client_auth_evidence(payload) -> bool:
-    """响应体是否明确指向「API Key / Secret Key 无效」。"""
+    """响应体是否明确指向「API Key / Secret Key 无效」（逐字段独立匹配，不跨字段拼接）。"""
     if not isinstance(payload, dict):
         return False
     code = str(payload.get("error") or "").strip().lower()
     if code in _INVALID_CLIENT_ERRORS:
         return True
-    parts = [str(payload.get(key) or "") for key in
+    parts = [str(payload.get(key) or "").lower() for key in
              ("error", "error_description", "message", "msg", "detail")]
-    text = " ".join(parts).lower()
-    return any(hint in text for hint in _INVALID_CLIENT_HINTS)
+    return any(hint in part for part in parts for hint in _INVALID_CLIENT_HINTS)
 
 
 def _probe(base_url: str, client_id: str, client_secret: str) -> VerifyResult:

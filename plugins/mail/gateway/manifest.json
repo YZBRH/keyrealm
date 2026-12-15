@@ -1,6 +1,6 @@
 {
   "name": "短信服务商",
-  "version": "1.1.2",
+  "version": "1.1.3",
   "credential_type": "sms_gateway",
   "author": "Keyrealm",
   "description": "短信网关 / 接码服务商凭据；字段按各厂商叫法通用化，选定服务商后用它的只读接口校验",

@@ -43,7 +43,7 @@ def test_manifest_has_token_plan_presets():
     assert PLAN_BJ in values
     assert PLAN_SG in values
     assert STD in values
-    assert manifest["version"] == "1.1.3"
+    assert manifest["version"] == "1.1.4"
 
 
 def test_plan_key_with_standard_base_is_actionable_error():

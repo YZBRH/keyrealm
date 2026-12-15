@@ -233,11 +233,15 @@ _EXPLICIT_JSON_AUTH_MARKS = (
 
 
 def _json_auth_rejected(payload) -> bool:
-    """解析后的 JSON 是否带明确凭据失效证据（HTML / 纯文本正文不参与判定）。"""
+    """解析后的 JSON 是否带明确凭据失效证据（HTML / 纯文本正文不参与判定）。
+
+    各字符串值逐个独立匹配，不跨字段拼接（避免
+    ``{"error":"invalid","field":"token"}`` 拼出 ``invalid token``）。
+    """
     if not isinstance(payload, (dict, list)):
         return False
-    text = " ".join(_collect_json_strings(payload)).lower()
-    return any(mark in text for mark in _EXPLICIT_JSON_AUTH_MARKS)
+    texts = [text.lower() for text in _collect_json_strings(payload)]
+    return any(mark in text for text in texts for mark in _EXPLICIT_JSON_AUTH_MARKS)
 
 
 def _engagelab_templates(payload) -> list | None:
