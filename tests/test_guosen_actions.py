@@ -39,7 +39,7 @@ def _patched(payload, status_code=200):
 
 def test_manifest_version_bumped():
     manifest = json.loads((PLUGIN_PATH.parent / "manifest.json").read_text())
-    assert manifest["version"] == "1.1.1"
+    assert manifest["version"] == "1.1.2"
 
 
 def test_actions_only_for_skill_gateway():

@@ -365,10 +365,11 @@ def test_metaso_top_level_json_evidence():
 
     for status in (401, 403):
         for body in ('["Unauthorized"]', '"Unauthorized"',
-                     '"\\u0069nvalid"'):
+                     '"invalid api key"', '"\\u0069nvalid api key"'):
             assert verify(status, body).status == "invalid", (status, body)
         for body in ("Unauthorized", "<html>Unauthorized</html>",
-                     '{"message":"Forbidden"}'):
+                     '{"message":"Forbidden"}', '"invalid request"',
+                     '["invalid request"]'):
             assert verify(status, body).status == "error", (status, body)
 
 
