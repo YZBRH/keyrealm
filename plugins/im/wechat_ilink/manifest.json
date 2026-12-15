@@ -1,6 +1,6 @@
 {
   "name": "微信 iLink Bot",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "credential_type": "im_wechat_ilink",
   "author": "Keyrealm",
   "description": "验证微信 iLink Bot 凭据（getupdates 只读探测），并可拉取消息、下载消息附件",

@@ -57,10 +57,18 @@ CODE_SESSION_EXPIRED = -14
 
 # 正常回包至少带其中一项；HTML / {} / 陌生 JSON 都不算预期形状。
 _EXPECTED_KEYS = ("ret", "errcode", "msgs", "get_updates_buf")
-# 4xx 判 invalid 需要正文里出现这些明确的登录态失效特征
+# 4xx 判 invalid 需要正文里出现这些明确的登录态失效短语；不收录裸
+# token / session / auth / expired / unauthorized 等泛化词，避免限流与网关 JSON 误判。
 _AUTH_FAIL_MARKS = (
-    "token", "session", "expired", "unauthorized", "auth",
-    "登录", "失效", "过期",
+    "session expired", "session has expired", "session is expired",
+    "session invalid", "invalid session", "session revoked",
+    "token expired", "token has expired", "token is expired",
+    "token invalid", "invalid token", "token is invalid",
+    "token_expired", "invalid_token", "authentication expired",
+    "登录态失效", "登录态已失效", "登录态无效", "登录失效", "登录已失效",
+    "登录已过期", "登录过期", "会话过期", "会话已过期", "会话失效",
+    "会话已失效", "请重新登录", "重新扫码登录", "重新登录",
+    "令牌无效", "令牌已过期", "令牌过期", "token无效", "token 无效",
 )
 
 # item.type → 展示名
@@ -151,15 +159,19 @@ def _collect_strings(value) -> list[str]:
 def _auth_failed(payload, code: int | None, detail: str) -> bool:
     """4xx / 401 / 403 是否带明确的登录态失效证据（而非 WAF / 代理页）。
 
-    已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配，不跨字段拼接。
+    已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配明确登录态失效短语，
+    不跨字段拼接；限流 / 服务不可用 / 缓存未命中等泛化错误不算证据。
     """
     if code == CODE_SESSION_EXPIRED:
         return True
     if not isinstance(payload, (dict, list, str)):
         return False
+    texts = _collect_strings(payload)
+    if detail:
+        texts.append(detail)
     return any(
         mark in text.lower()
-        for text in _collect_strings(payload)
+        for text in texts
         for mark in _AUTH_FAIL_MARKS
     )
 

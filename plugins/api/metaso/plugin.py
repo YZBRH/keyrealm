@@ -45,7 +45,21 @@ ERR_INVALID_KEY = 2005     # API密钥无效
 ERR_INSUFFICIENT = 3000    # 余额不足
 
 # 错误文案关键词：错误码表不全，按文案兜底归类。
-_INVALID_HINTS = ("密钥", "api key", "认证", "鉴权", "授权", "unauthorized", "invalid", "token")
+# 只收明确点名凭据失效的短语：``invalid`` / ``token`` / ``认证`` 单独出现分不清
+# 请求参数错误、限流或认证服务不可用，不能据此判凭据无效。
+_INVALID_HINTS = (
+    "invalid api key", "invalid api_key", "invalid apikey",
+    "api key invalid", "api key is invalid", "api key not valid",
+    "invalid token", "invalid_token", "token invalid", "token is invalid",
+    "token过期", "token 过期", "token已过期", "token 已过期",
+    "invalid credential", "invalid_credentials",
+    "invalid client", "invalid_client", "invalid grant", "invalid_grant",
+    "unauthorized",
+    "密钥无效", "密钥失效", "密钥错误", "密钥已失效",
+    "令牌无效", "令牌失效", "令牌过期",
+    "鉴权失败", "认证失败", "认证无效", "鉴权无效", "授权失败",
+    "token无效", "token 无效",
+)
 _INSUFFICIENT_HINTS = ("余额", "额度", "欠费", "点数", "积分", "credit", "balance",
                        "insufficient", "exhaust", "欠款")
 _RATE_HINTS = ("频繁", "限流", "rate", "too many", "throttl")
@@ -124,12 +138,10 @@ def _json_error_text(payload) -> str:
 
 # 裸 401/403 只有在 JSON 错误体**明确**表达鉴权失败时才可判 invalid；
 # HTML / 空体 / 非 JSON 常见于 WAF / 反向代理，不能据此否定 Key。
-# 这里刻意不用 200 业务错误那套宽泛的 ``_INVALID_HINTS``：其中的 "token" /
-# "api key" / "密钥" 单独出现不足以证明是「无效」。
-_AUTH_INVALID_HINTS = (
-    "invalid", "unauthorized", "鉴权", "认证", "授权",
-    "密钥无效", "密钥失效", "token无效", "token 无效",
-)
+# 与业务错误共用同一套「点名凭据失效」短语，不收裸 ``invalid`` / ``token`` /
+# ``认证``：``invalid request`` 是请求无效，``authentication service unavailable``
+# 是服务不可用，都不是凭据无效证据。
+_AUTH_INVALID_HINTS = _INVALID_HINTS
 
 
 def _collect_json_strings(value) -> list[str]:

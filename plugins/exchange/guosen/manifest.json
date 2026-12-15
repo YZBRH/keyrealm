@@ -1,6 +1,6 @@
 {
   "name": "国信证券",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "credential_type": "exchange_guosen",
   "author": "Keyrealm",
   "description": "管理并验证国信证券 Skill 网关 API Key 与开放 API AK/SK",

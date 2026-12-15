@@ -164,10 +164,15 @@ def _quote_params(data: dict) -> dict:
     })
 
 
-# 响应体里能明确指向「凭据本身无效」的字样；只有命中这些才把 401/403 判成 invalid。
+# 响应体里能明确指向「凭据本身无效」的固定短语；只有命中这些才把 401/403 判成 invalid。
+# 不收录裸 ``invalid`` / ``unauthorized`` / ``无效`` / ``未授权``：通用 JSON 错误
+# （``invalid request`` / ``invalid parameter``）和权限语义也会含这些词，不能据此否定凭据。
 _CREDENTIAL_REJECT_RE = re.compile(
-    r"(invalid|unauthori[sz]ed|bad\s*api\s*key|api\s*key\s*(error|invalid)|"
-    r"无效|未授权|密钥.*(错误|无效|拒绝))",
+    r"(?:bad|invalid|incorrect|wrong)\s*[_\s-]*(?:api[\s_-]*key|apikey)\b"
+    r"|(?:api[\s_-]*key|apikey)\s*(?:is\s+)?(?:invalid|error|not\s+valid|expired|disabled|revoked)"
+    r"|(?:invalid|incorrect|wrong)\s*[_\s-]*(?:credential|token)s?\b"
+    r"|(?:api[\s_-]*key|apikey|密钥|gs_api_key)\s*(?:is\s+)?(?:无效|错误|失效|被拒|拒绝)"
+    r"|(?:无效|错误|非法).{0,6}(?:api[\s_-]*key|apikey|密钥)",
     re.IGNORECASE,
 )
 
@@ -190,7 +195,8 @@ def _credential_rejected_evidence(code: str, message: str = "", payload=None) ->
     """判断 401/403 响应体是否给出「凭据无效」的明确证据。
 
     401/403 也可能只是权限不足或网关策略拦截（Key 未必无效），此时不能判 invalid。
-    已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配，不跨字段拼接。
+    已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配明确凭据短语，
+    不跨字段拼接，也不收裸 ``invalid`` / ``unauthorized`` / ``无效`` 等泛化词。
     """
     if code in (CODE_BAD_KEY, "401", "403"):
         return True
