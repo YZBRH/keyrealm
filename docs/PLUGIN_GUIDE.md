@@ -811,12 +811,12 @@ def get_display_summary(data):
 |------|------|------|
 | `id` / `name` | 全部 | 标识与显示名（`run_action` 按 id 分发） |
 | `kind` | 全部 | **前端渲染方式：`chat`（对话气泡）/ `form`（动态表单）/ `list`（表格 + 右键菜单，双击下钻）/ `console`（SSH 交互控制台，宿主据凭据 id 建立会话）/ `files`（SSH SFTP 文件管理）** |
-| `group` / `order` / `description` | 全部 | 可选。多个操作时弹选择菜单，按 `group` 分组、`order` 排序（小的在前） |
+| `group` / `order` / `description` | 全部 | 可选。多个操作时弹选择菜单，按 `group` 分组（空 / 缺失归入无标题分组，具名分组前渲染分组标题）、组间按最小 `order` / 首次声明顺序、组内按 `order`（缺省 999）排序（小的在前） |
 | `fields` | `form` / `list` | 输入项：`[{key,label,type(text/password/select/textarea/number),default,placeholder,options,required}]`。**`list` 也能带 fields**：点「拉取/刷新」时把表单值作为 `params` 传进 `run_action`。**`required: true` 会在操作表单里渲染红色星号并在提交前校验**（空着点提交会被拦下，`form` 与 `list` 两处同规则） |
 | `submit` | `form` / `list` | 提交/刷新按钮文案（默认「运行」） |
 | `write` | 全部 | 可选布尔，声明为**会改动远端数据**。前端在**提交前**弹二次确认（只列非敏感字段值） |
 | `model` | `chat` | 模型输入框的**初始值**（用户可改）。**推荐留空 `""`**——前端打开时自动填运行时清单首项（见上「规则」），**不要在这里写死模型名** |
-| `columns` | `list` | `[{key,label,width?,mono?(等宽),type?("text"/"number"/"tag")}]` |
+| `columns` | `list` | `[{key,label,width?,mono?(等宽),type?("text"/"number"/"tag"),tag_types?}]`。`type: "tag"` 列可选 `tag_types`（`{ "状态值": "success"|"warning"|"danger"|"info" }`）显式指定 `el-tag` 语义色，优先级高于按列 key（含 status / state / lifecycle）自动推断；非状态列（DNS 记录类型等）默认主色，不会被误染。详见 `docs/FRONTEND.md` |
 | `row_actions` | `list` | 每行的按钮，见 §3.1.2 |
 | `empty_text` | `list` | 空列表文案 |
 | `save_to` | `form` / `list` | 下载类操作，见 §3.1.3 |

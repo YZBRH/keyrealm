@@ -54,6 +54,17 @@
 
 ### 修复
 
+- **凭据列表菜单与状态展示一致性**：
+  - 列表行右键菜单（`list-ctx-menu`）改用与同页菜单一致的主题变量，浅色主题下不再深底深字；
+  - 状态文案 / 颜色 / el-tag 语义 type 收敛到 `utils/format.js` 的 `STATUS_META` 唯一来源
+    （统一口径为「错误」「未验证」），`StatusBadge.vue`、`Dashboard.vue`、`DashboardCore.vue`
+    全部复用，仪表盘类别堆叠条补上 `restricted` 受限段；
+  - 列表类操作 `type: "tag"` 列按状态语义自动着色（仅 `status` / `state` / `lifecycle` 列或
+    显式 `tag_types` 映射，DNS 记录类型等普通枚举保持默认色）；
+  - 顶层操作菜单按 `group` 分组并显示分组标题、按 `order` 排序，`write: true` 操作标注
+    「（写）」；列表行右键菜单补齐 `capabilities` 权限过滤；后端凭据列表行新增按凭据数据计算的
+    `has_actions`（插件禁用或 `actions` 异常为 false，按密文摘要 / key 指纹 / 插件启用状态缓存，
+    不泄漏明文），前端据此准确置灰「操作」按钮。
 - **OKX / Coze / Tavily / Binance 验证假绿**：HTTP 状态优先，非 2xx 一律不判有效；200 但业务码
   报鉴权失败时判 `invalid`（其它业务错误判 `error`），响应形状不对（HTML / 空对象 / 陌生字段）
   时判 `error`；Binance 另按业务码区分：`-2015/-1022/-1102` 判 `restricted`（密钥可能无效、
