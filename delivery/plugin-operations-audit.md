@@ -104,10 +104,10 @@
 |---|---|---|
 | Anthropic（`llm_anthropic`） | 1.0.6 | `chat`（简单对话） |
 | 火山方舟（`llm_ark`） | 1.1.7 | `chat`（简单对话） |
-| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.10 | `token_info`（登录态信息，需 access_token） |
+| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.11 | `token_info`（登录态信息，需 access_token） |
 | 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.6 | `chat`（简单对话） |
 | DeepSeek（`llm_deepseek`） | 1.0.7 | `chat`（简单对话） |
-| Google Gemini（`llm_gemini`） | 1.1.6 | `chat`（简单对话） |
+| Google Gemini（`llm_gemini`） | 1.1.7 | `chat`（简单对话） |
 | 智谱 GLM（`llm_glm`） | 1.3.8 | `chat`（简单对话） |
 | 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.6 | `chat`（简单对话） |
 | LiteLLM API（`llm_litellm`） | 1.0.7 | `chat`（简单对话） |
@@ -127,7 +127,7 @@
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| 短信服务商（`sms_gateway`） | 1.1.4 | `account_info`（查看账户 / 余额，仅对支持只读余额接口的厂商） |
+| 短信服务商（`sms_gateway`） | 1.1.5 | `account_info`（查看账户 / 余额，仅对支持只读余额接口的厂商） |
 | 通用 SMTP 邮箱（`mail_smtp`） | 1.2.0 | `inbox`（查看收件箱）；`read_mail`（看正文）；`send_mail`（发送邮件，写操作） |
 
 ### 3.9 地图（3 个插件 / 21 条操作）

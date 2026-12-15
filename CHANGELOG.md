@@ -78,10 +78,15 @@
   解析后同样按 JSON 证据匹配，非 JSON 响应只认 `invalid_token` / `token_expired` 等机器码
   形状标记，HTML / WAF 页里的 `invalid token` / `token expired` 自然语言短语不再误判为
   `invalid`；未过期 JWT 在无明确证据时回退本地校验，`refresh_token` 只保存、不参与验证结论，
-  不再把 401/403 明确证据或联网未知改判为 `valid`。华为 MaaS Token Plan 与文心欠费探测同步
+  不再把 401/403 明确证据或联网未知改判为 `valid`。模型列表 / 对话 / Responses 探针的
+  HTTP 400 统一按同一套鉴权证据（含顶层非对象 JSON、Unicode 转义与机器码）判 `invalid`；
+  CodeBuddy 额度探测依次尝试 X-Domain 候选域名时，任一候选已收到 401/403 明确无效证据后，
+  后续候选的网络错误 / 5xx / 非预期 200 不再覆盖该证据（仍判 `invalid`，不再回退本地 JWT
+  判有效）；Gemini `/models` 的凭据无效文案改为按解析后的 JSON 字符串值逐个匹配（覆盖
+  Unicode 转义与顶层非对象 JSON）。华为 MaaS Token Plan 与文心欠费探测同步
   收紧（文心另改为逐字段匹配欠费错误码 / 文案，且非 2xx 的 `result` 不再判可用）。
-  涉及版本：`llm_anthropic` 1.0.6、`llm_ark` 1.1.7、`llm_codebuddy` 1.0.10、
-  `llm_dashscope` 1.1.6、`llm_deepseek` 1.0.7、`llm_gemini` 1.1.6、`llm_glm` 1.3.8、
+  涉及版本：`llm_anthropic` 1.0.6、`llm_ark` 1.1.7、`llm_codebuddy` 1.0.11、
+  `llm_dashscope` 1.1.6、`llm_deepseek` 1.0.7、`llm_gemini` 1.1.7、`llm_glm` 1.3.8、
   `llm_huawei_maas` 1.0.6、`llm_litellm` 1.0.7、`llm_mimo` 1.1.6、`llm_minimax` 1.1.6、
   `llm_moonshot` 1.0.7、`llm_newapi` 1.1.6、`llm_nvidia` 1.1.6、`llm_openai` 1.0.7、
   `llm_openai_compatible` 1.2.7、`llm_openrouter` 1.0.10、`llm_sensenova` 1.0.6、
@@ -100,12 +105,14 @@
   Bot（401/403 顶层 JSON，仅明确登录态失效短语或 ret=-14 判 invalid，token 限流 / 认证服务不可用 /
   session cache miss 等泛化 JSON 判 error）、国信证券（401/403 顶层 JSON，仅点名 API Key / 凭据
   无效的固定短语判 invalid，`invalid request` / `invalid parameter` / 跨字段拆分不再误判）、
-  短信网关 `_json_auth_rejected`（laaffic / buka 的 2xx JSON 与 401/403 逐值匹配）。
+  短信网关 `_json_auth_rejected`（laaffic / buka 的 2xx JSON 与 401/403 逐值匹配）、
+  Ultramsg 4xx 凭据失效证据（按解析后的 JSON 字符串值逐值匹配，键名不再误当证据，覆盖
+  Unicode 转义与顶层数组 / 字符串，verify 与账户查询同口径）。
   `_business_auth_error`、Gemini 错误提示与京东云签名原因文案同样改为逐字段匹配，不再跨字段拼出
   `access key` / `invalid secret` 等短语。涉及版本：`api_baidu_ai` 1.2.2、`api_coze` 1.1.1、
   `api_tikhub` 1.0.2、`api_metaso` 1.0.3、`exchange_okx` 1.1.1、`dev_wandb` 1.1.1、
   `cloud_ctyun` 1.0.4、`cloud_jdcloud` 1.0.2、`im_wechat_ilink` 1.0.3、`exchange_guosen` 1.1.2、
-  `sms_gateway` 1.1.4、`im_dingtalk` 1.1.2。
+  `sms_gateway` 1.1.5、`im_dingtalk` 1.1.2。
 - **钉钉验证判定**：钉钉换 token 的 `_token_failure` 此前把 JSON 各字符串值用空格拼接后再
   归一化匹配 `invalidAppKey` 等标记，`{"error":"invalid","field":"appkey"}` 或
   `["invalid","appkey"]` 会跨字段拼出 `invalidappkey` 而误判凭据无效（401/403/400 均受影响，
@@ -141,7 +148,7 @@
   2xx（或 401）按 `status=9` 判 invalid，500 正文即使 `status=9` 也判 error；Ultramsg 200 必须
   是非空 dict 且含预期状态字段（`status` / `instance` 等），`{}` / `[]` / 缺字段判 error。
   Engagelab 的 `Basic base64(apiKey:apiSecret)` 若被上游错误正文回显，verify 与账户查询会把
-  派生令牌原样带进提示；现与标识 / 密钥一起替换为 `***`（`sms_gateway` 1.1.4）。
+  派生令牌原样带进提示；现与标识 / 密钥一起替换为 `***`（`sms_gateway` 1.1.5）。
 - **操作菜单权限探测竞态**：`Credentials.vue` 的 `openActions` 异步探测 `capabilities` 时
   缺少请求序号 / 行校验，旧行迟到的探测结果会覆盖新打开的另一行菜单（把旧行才允许的操作重新
   显示给新行并重新定位到旧行按钮）；现与列表行右键菜单同样用递增序号丢弃过期响应，并校验菜单
@@ -163,6 +170,10 @@
 - **CLI `verify --all` 尊重禁用插件**：此前遍历全部凭据，对禁用插件逐条写入 `error` 并退出码 1；
   现与界面批量验证同口径（`batchable_types`），跳过禁用插件及 `batch_verify=false` 插件对应的
   凭据，不修改这些凭据状态、不计失败、退出码 0；全部被跳过时输出明确提示，单条 `verify` 行为不变。
+- **restricted（有效但受限）状态在 CLI / 前端验证回填的一致性**：CLI `verify` 不再把
+  `restricted` 计为失败（计入有效数、退出码 0、逐条标记与有效一致），与调度器 / 界面批量验证
+  口径一致；前端单条验证（含开发模式 Mock）在 `restricted` 结果时同步刷新「最后有效时间」
+  `last_valid_at`，与后端落库语义一致。
 - **CLI 备份导入**：解密失败等整份导入失败时保留并展示底层原因，不再输出「新增 None 条」。
 - **CLI 去重 `--remove` 边界**：`dedupe --remove` 遇到名称本身含逗号且重名时，整串解析报出的
   「对应多条凭据」歧义曾被误当成未命中并拆成逗号，删除了同名的无关凭据；且「整串歧义不拆分」
