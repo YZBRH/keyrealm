@@ -106,7 +106,7 @@
 |---|---|---|
 | Anthropic（`llm_anthropic`） | 1.0.3 | `chat`（简单对话） |
 | 火山方舟（`llm_ark`） | 1.1.4 | `chat`（简单对话） |
-| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.5 | `token_info`（登录态信息，需 access_token） |
+| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.6 | `token_info`（登录态信息，需 access_token） |
 | 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.3 | `chat`（简单对话） |
 | DeepSeek（`llm_deepseek`） | 1.0.4 | `chat`（简单对话） |
 | Google Gemini（`llm_gemini`） | 1.1.4 | `chat`（简单对话） |
@@ -166,7 +166,7 @@
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| 匿名对象存储（`storage_anon`） | 1.0.12 | `list_objects`（匿名浏览对象）；`download_object`（匿名下载对象）；`download_prefix`（匿名打包下载（zip））；`write_probe`（匿名写探测，写操作） |
+| 匿名对象存储（`storage_anon`） | 1.0.13 | `list_objects`（匿名浏览对象）；`download_object`（匿名下载对象）；`download_prefix`（匿名打包下载（zip））；`write_probe`（匿名写探测，写操作） |
 | S3 兼容存储（`storage_s3`） | 1.0.10 | `list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
 
 ## 四、新增服务详情

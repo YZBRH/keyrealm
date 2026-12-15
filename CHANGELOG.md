@@ -85,7 +85,7 @@
   证据时才 `invalid`，裸 401/403 判 `error`），业务码只接受契约内形状（高德字符串 `"1"`，
   百度 / 腾讯整数 `0`），布尔 / 浮点 / 整数 `1` 等异常形状视为「无法确认」。百度网盘先判
   2xx 再读业务信封，非 2xx 即使正文伪造 `{"errno": 0}` 也不采信。
-  涉及版本：`llm_anthropic` 1.0.3、`llm_ark` 1.1.4、`llm_codebuddy` 1.0.5、`llm_dashscope`
+  涉及版本：`llm_anthropic` 1.0.3、`llm_ark` 1.1.4、`llm_codebuddy` 1.0.6、`llm_dashscope`
   1.1.3、`llm_deepseek` 1.0.4、`llm_gemini` 1.1.4、`llm_glm` 1.3.5、`llm_huawei_maas`
   1.0.3、`llm_litellm` 1.0.4、`llm_mimo` 1.1.3、`llm_minimax` 1.1.3、`llm_moonshot`
   1.0.4、`llm_newapi` 1.1.3、`llm_nvidia` 1.1.3、`llm_openai` 1.0.4、
@@ -138,13 +138,13 @@
   含反斜杠 `\` 的 key 直接拒绝（不再把 `\` 归一化成 `/`，避免 `a\b.txt` 与 `a/b.txt` 在 zip
   内同名），并拒绝空段、`.` / `..` 穿越以及含 Windows 盘符 / 冒号（`C:`、`C:evil`）的段；
   匿名桶写入探测接受「2xx + `ETag` + 空正文」（真实 S3 / MinIO 的 PUT Object 响应），
-  同时继续排除 HTML / 门户页（`storage_s3` 1.0.9、`storage_anon` 1.0.11、`cloud_aliyun`
-  1.1.6、`cloud_aws` 1.0.6、`cloud_huaweicloud` 1.0.6、`cloud_tencentcloud` 1.1.6）。
+  同时继续排除 HTML / 门户页（`storage_s3` 1.0.10、`storage_anon` 1.0.13、`cloud_aliyun`
+  1.1.7、`cloud_aws` 1.0.7、`cloud_huaweicloud` 1.0.7、`cloud_tencentcloud` 1.1.7）。
 - **S3 / 匿名桶对象 key 的前导 `/`**：对象 URL 不再用 `lstrip("/")` 去掉前导斜杠；
   `/a/b.txt` 与 `a/b.txt` 是两个不同对象，保留首段空串按字面请求，避免下载 / 写入探测落到
   另一个对象；根地址 / 虚拟主机模式下请求行实测保持 `//a.txt`，不被折叠成 `/a.txt`
-  （storage_s3 1.0.9、storage_anon 1.0.11、cloud_aliyun 1.1.6、cloud_aws 1.0.6、
-  cloud_tencentcloud 1.1.6、cloud_huaweicloud 1.0.6）。
+  （storage_s3 1.0.10、storage_anon 1.0.13、cloud_aliyun 1.1.7、cloud_aws 1.0.7、
+  cloud_tencentcloud 1.1.7、cloud_huaweicloud 1.0.7）。
 - **GoDaddy 新增 / 修改解析误判失败**：`record-add`（PATCH）与 `record-replace`（PUT）的官方
   成功响应为空正文（204 No Content，部分响应列 200 Empty），此前 `resp.json()` 解析失败被判
   「响应不是预期的 JSON」，用户重试 PATCH 会重复追加记录；现 2xx + 空正文判成功，2xx + 非空正文
@@ -193,21 +193,21 @@
   歧义而跳过逗号拆分；现改用专用异常类型区分，文案与退出码不变。
 - **S3 / 匿名桶打包前缀提示**：`download_prefix` 表单此前复用对象浏览的「留空为桶根」提示，
   但空前缀会被明确拒绝；现「前缀（文件夹）」独立为必填字段，提示填写如 `dir/` 的文件夹前缀
-  且不支持打包整个桶，`run_action` 的拒绝文案与之一致（s3 1.0.9、anon 1.0.11）。
+  且不支持打包整个桶，`run_action` 的拒绝文案与之一致（s3 1.0.10、anon 1.0.13）。
 - **S3 / 匿名桶打包前缀按路径段匹配**：前缀没有尾 `/` 时（如 `dir`），此前用
   `startswith(prefix)` 截 key，会把 `dirty/a.txt` 截成 `ty/a.txt`；现先归一化为带尾 `/`
   的前缀，只去掉 `dir/` 部分（或恰好等于 `dir` 的对象本身），不匹配时保留完整 key
-  （s3 1.0.9、anon 1.0.11）。
+  （s3 1.0.10、anon 1.0.13）。
 - **云厂商打包前缀按路径段匹配**：阿里云 / AWS / 腾讯云 / 华为云的 `download_prefix` 此前同样用
   `startswith(prefix)` 截 key，`prefix=dir` 会把 `dirty/b.txt` 截成 `ty/b.txt`、把 `dira.txt`
   截成 `a.txt`，还可能让不同对象在 zip 里重名；现与 S3 / 匿名桶一致，只去掉 `dir/` 这一段
   （或恰好等于 `dir` 的对象本身），不匹配时保留完整 key
-  （aliyun 1.1.6、aws 1.0.6、tencentcloud 1.1.6、huaweicloud 1.0.6）。
+  （aliyun 1.1.7、aws 1.0.7、tencentcloud 1.1.7、huaweicloud 1.0.7）。
 - **匿名桶验证把 WAF / 代理页当「桶存在」**：此前任意 HTTP 403 都判 `invalid`「桶存在但未开放
   匿名列举」，HTML / 空正文也会命中；现仅当响应体是 S3 XML `<Error>` 且错误码为
   `AccessDenied` / `AllAccessDisabled` 时才判 `invalid`，其它 403 判 `error`「无法确认
   （可能是 WAF / 代理）」；200 `ListBucketResult` 判定不变；5xx / 401 等非 403 状态即使正文
-  是 `AccessDenied` XML 也只判 `error`，不再被 XML 错误码改写成「桶存在但私有」（anon 1.0.11）。
+  是 `AccessDenied` XML 也只判 `error`，不再被 XML 错误码改写成「桶存在但私有」（anon 1.0.13）。
 - **企业微信 Webhook 响应判定**：HTTP 200 时区分三种「无法确认」——响应不是可解析的 JSON
   （HTML / 空正文）、合法 JSON 但缺少 `errcode`、`errcode` 类型不可接受（布尔 / 浮点 /
   `null` 等）；缺业务码时不再笼统提示「不是可解析的 JSON」，改为提示「缺少 errcode 业务码」
@@ -215,29 +215,29 @@
 - **AWS / 阿里云 / 腾讯云「打包下载」前缀未标必填**：三家的 `download_prefix` 表单前缀此前
   不标 `required`、沿用「如 dir/sub/」占位，与 `list_objects` 的「可留空」提示混淆，但后端
   实际拒绝空前缀；现与 S3 / 匿名桶口径一致，标记「前缀（文件夹）」为必填，提示明确
-  「填写要打包的文件夹前缀（如 dir/；不支持留空打包整个桶）」（aws 1.0.6、aliyun 1.1.6、
-  tencentcloud 1.1.6）。
+  「填写要打包的文件夹前缀（如 dir/；不支持留空打包整个桶）」（aws 1.0.7、aliyun 1.1.7、
+  tencentcloud 1.1.7）。
 - **S3 / 匿名桶下载对象失败被吞**：`download_object` 在非 200 时直接读取流式响应的
   `text` 而没先 `read()`，httpx 抛 `ResponseNotRead`，异常被边界兜成「执行异常：
   ResponseNotRead」，真实的 404 / 403 错误码与消息丢失；现先读取错误体再解析（读不出来
   退回 HTTP 状态码），返回「请求失败：NoSuchKey / AccessDenied / HTTP 404」等明确失败，
-  成功下载仍保持流式、不预读错误体（s3 1.0.9、anon 1.0.11）。
+  成功下载仍保持流式、不预读错误体（s3 1.0.10、anon 1.0.13）。
 - **华为云打包前缀字段缺提示**：`download_prefix` 的「前缀（文件夹）」此前缺 `hint`、
   占位为「如 dir/sub/」，与其余五家不一致；现与 S3 / 匿名桶 / AWS / 阿里云 / 腾讯云一致
   （必填、占位「如 dir/」、提示不支持留空打包整个桶），六家表单字段逐项一致
-  （huaweicloud 1.0.6）。
+  （huaweicloud 1.0.7）。
 - **打包下载 zip 条目空段重名**：六个 `download_prefix` 的 `_zip_entry_name` 此前对相对路径做
   `lstrip("/")`，会把连续斜杠产生的前导空段吞掉（`dir//dup.txt` 与 `dir/dup.txt` 变成同名
   条目、`dir///a.txt` 变成 `a.txt`）；现不再吞并空段，交由既有空段校验拒绝并跳过，根前缀
   `/` 仍只去掉一层前导斜杠（`/a` → `a`）；zip-slip / 盘符 / `.` / `..` 规则不变
-  （s3 1.0.9、anon 1.0.11、aliyun 1.1.6、aws 1.0.6、tencentcloud 1.1.6、huaweicloud 1.0.6）。
+  （s3 1.0.10、anon 1.0.13、aliyun 1.1.7、aws 1.0.7、tencentcloud 1.1.7、huaweicloud 1.0.7）。
 - **对象 key 首尾空白被裁剪**：六个对象存储实现（S3 兼容 / 匿名桶 / 阿里云 / AWS / 腾讯云 /
   华为云）此前在 XML 解析 `<Key>` 与读取 `key` / `prefix` 参数时 `.strip()`，导致列表显示的
   ` a.txt ` 被写成 `a.txt`、下载请求落到 `/a.txt`、打包 zip 条目名也被裁掉空格；现 `<Key>`
   与 `<Prefix>` 保留原文（XML 实体仍解码但不 trim），`key` / `prefix` 参数只把空字符串当
   缺失、保留前导 `/`、连续斜杠与 `.`/`..` 编码，下载 URL 中的空格编码为 `%20`
   （`/%20a.txt%20`），zip 条目保留 key 首尾空格；空 key 仍报「缺少对象 Key」，既有 zip
-  安全规则不变（s3 1.0.10、anon 1.0.12、aliyun 1.1.7、aws 1.0.7、tencentcloud 1.1.7、
+  安全规则不变（s3 1.0.10、anon 1.0.13、aliyun 1.1.7、aws 1.0.7、tencentcloud 1.1.7、
   huaweicloud 1.0.7）。
 - **CLI 分组重名报错**：`group add` 或 `group update --name` 使用已存在的分组名时，此前直接
   透传 SQLite `IntegrityError: UNIQUE constraint failed: groups.name`；现 API 层先检查同名
@@ -262,6 +262,15 @@
   `status=-2` 仅在 2xx JSON 契约下判 valid；CM 仅在 2xx（或 401）按 `status=9` 判 invalid，
   500 正文即使 `status=9` 也判 error；Ultramsg 200 必须是非空 dict 且含预期状态字段
   （`status` / `instance` 等），`{}` / `[]` / 缺字段判 error（sms_gateway 1.1.2）。
+- **CodeBuddy 401/403 JSON 证据漏判**：JSON 响应分支缺少 `invalid_api_key` /
+  `invalid_client` / `invalid_grant` / `unauthorized_client` / `invalid_credentials`
+  机器码，同一正文改成纯文本反能命中，未过期 JWT 还会回落为本地校验有效；顶层 JSON 数组 /
+  字符串响应此前被 `safe_json` 当作非 JSON，Unicode 转义的「登录态无效」无法命中；现 JSON
+  分支纳入机器码，顶层数组 / 字符串解析后按 JSON 证据匹配，上游状态码保留
+  （`llm_codebuddy` 1.0.6）。
+- **匿名桶写探测前缀尾斜杠**：`write_probe` 的 `prefix` 以 `/` 结尾（如 `probes/`）或为 `/`
+  时无条件再拼 `/`，生成 `probes//` / `///` 探针键；现拼接前去掉尾部斜杠，保留前导 `/` 与
+  中间连续斜杠的字面处理（`storage_anon` 1.0.13）。
 
 ## [1.7.0] - 2026-12-12
 
