@@ -250,13 +250,13 @@ def batch_verify(
             _log.info("批量验证已取消（触发: %s）：已处理 %d/%d", trigger_type, done, total)
             return
 
-        summary = (f"共 {total} 条：有效 {valid}，无效 {invalid}，异常 {error}"
+        summary = (f"共 {total} 条：有效 {valid}，无效 {invalid}，错误 {error}"
                    + (f"，跳过 {skipped}" if skipped else ""))
         tasks.finish(task_id, ok=True, output=summary)
         _push_event("vault:batch_verify_done", {
             "total": total, "valid": valid, "invalid": invalid, "error": error, "skipped": skipped,
         })
-        _log.info("批量验证完成（触发: %s）：共 %d 条，有效 %d，无效 %d，异常 %d，跳过 %d",
+        _log.info("批量验证完成（触发: %s）：共 %d 条，有效 %d，无效 %d，错误 %d，跳过 %d",
                   trigger_type, total, valid, invalid, error, skipped)
 
     _executor.submit(_run)

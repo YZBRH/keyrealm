@@ -75,6 +75,21 @@ _state_mtime: Optional[float] = None
 # 内存中的插件模块缓存  credential_type -> module
 _loaded_modules: dict[str, Any] = {}
 
+# 插件代际：任何可能改变已加载模块行为或插件记录的变更（加载 / 重载 / 卸载 / 同步）
+# 都会递增。外部结果缓存（如 api._actions_cache）把代际纳入键，插件热刷新、卸载或
+# 删除后下一次查询会自动重算，无需重启或手工清缓存。
+_plugins_generation = 0
+
+
+def plugins_generation() -> int:
+    """当前插件代际（只增不减）；供结果缓存做失效判定。"""
+    return _plugins_generation
+
+
+def _bump_plugins_generation() -> None:
+    global _plugins_generation
+    _plugins_generation += 1
+
 # 每个凭据类型最近一次加载失败的原因（成功则清除），用于把笼统的
 # 「插件未安装或加载失败」补成带真实缘由的提示（见 verify_credential / run_credential_action）。
 #
@@ -516,6 +531,8 @@ def sync_plugins(*, load_modules: bool = True):
     _icon_lift_cache.clear()
     _category_icon_cache.clear()
     _plugin_source_cache.clear()
+    # 即便本轮没有重载任何模块，插件记录（含删除/启用镜像）也可能变化，统一推进代际。
+    _bump_plugins_generation()
     disabled = _read_disabled()
     found: set[str] = set()
     for plugin_dir, category, cat_meta in _scan_plugin_dirs():
@@ -581,6 +598,7 @@ def sync_plugins(*, load_modules: bool = True):
 
 
 def _unload_plugin(credential_type: str):
+    _bump_plugins_generation()
     _loaded_modules.pop(credential_type, None)
     sys.modules.pop(f"_vault_plugin_{credential_type}", None)
 
@@ -654,6 +672,7 @@ def _resolve_plugin_path(record: dict) -> Path:
 
 def load_plugin(credential_type: str) -> Optional[Any]:
     """加载插件模块到内存（被禁用的插件不加载）"""
+    _bump_plugins_generation()
     if not is_plugin_enabled(credential_type):
         return None
     record = db.get_plugin_by_type(credential_type)
@@ -1250,6 +1269,26 @@ def plugin_actions(credential_type: str, data: dict) -> list:
     """该插件对给定凭据可用的操作列表。"""
     module = get_module(credential_type)
     return call_actions(module, data) if module else []
+
+
+def credential_has_actions(credential_type: str, data: dict) -> bool:
+    """按某条凭据的数据判断插件 ``actions(data)`` 是否非空（列表行置灰用）。
+
+    - 插件被禁用 / 未声明 ``actions`` → False（先走 ``has_actions`` 静态检查，避免为
+      没有操作的插件加载模块）；
+    - 真正调用 ``actions(data)`` 由 ``call_actions`` 兜住异常并返回 []，这里即 False；
+      调用方列表装饰不需要再包 try（外层仍会按 false 兜底）；
+    - ``actions`` 约定为纯声明、不联网、无副作用（见 PLUGIN_GUIDE），但列表行会按
+      凭据数据区分（如 amap 的 key_type、openai 的认证方式），所以必须解密后调用。
+    """
+    if not is_plugin_enabled(credential_type):
+        return False
+    if not has_actions(credential_type):
+        return False
+    module = get_module(credential_type)
+    if module is None:
+        return False
+    return bool(call_actions(module, data))
 
 
 def plugin_capabilities(credential_type: str, data: dict) -> dict:

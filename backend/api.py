@@ -684,19 +684,37 @@ def count_credentials(
 
 
 def _decorate_credentials(creds: list) -> list:
-    """补敏感字段掩码，并去掉前端用不到的密文列（就地修改并返回）。"""
+    """补敏感字段掩码与行级 has_actions，并去掉前端用不到的密文列（就地修改并返回）。
+
+    ``has_actions`` 按该行凭据数据调用插件 ``actions(data)`` 是否非空计算——前端「操作」
+    按钮据此准确置灰（例如 amap 非 Web 服务 Key、openai 缺令牌时没有操作）。缓存与掩码
+    同源，按 key 指纹 + 密文摘要 + 插件启用状态 + 插件代际失效（插件热刷新 / 卸载 /
+    删除后会递增代际，下一次列表自动重算）；本次调用内临时解密结果只用于计算
+    masks / has_actions，不会进入响应。
+    """
     key = _get_key()
     if key:
+        from . import plugin_manager
         schema_map = {p["credential_type"]: p for p in db.list_plugins()}
         key_fp = hashlib.sha1(key).hexdigest()[:12]
         # 预览开关一次读清：列表刷新 / 切页时逐条读 settings 会在 2000 条时
         # 产生大量小查询；这里传给每条凭据，缓存键仍包含该值。
         preview = read_secret_preview()
+        enabled_by_type: dict[str, bool] = {}
+        decrypted: dict[int, dict] = {}
         for cred in creds:
+            digest = _encrypted_digest(cred)
             cred["data_masked"] = _cached_masked_fields(
-                key, key_fp, cred, schema_map, preview)
-        _prune_mask_cache({c.get("id") for c in creds})
-    # 密文只用于上面的掩码计算，前端列表用不到；去掉后 2000 条凭据的响应从
+                key, key_fp, cred, schema_map, preview, digest, decrypted)
+            ctype = cred["credential_type"]
+            if ctype not in enabled_by_type:
+                enabled_by_type[ctype] = plugin_manager.is_plugin_enabled(ctype)
+            cred["has_actions"] = _cached_has_actions(
+                key, key_fp, cred, enabled_by_type[ctype], digest, decrypted)
+        seen_ids = {c.get("id") for c in creds}
+        _prune_mask_cache(seen_ids)
+        _prune_actions_cache(seen_ids)
+    # 密文只用于上面的掩码 / 操作判定计算，前端列表用不到；去掉后 2000 条凭据的响应从
     # ~1.3MB 降到 ~0.9MB，也避免把整个保险库的密文每页刷新一次送进 JS 堆。
     for cred in creds:
         cred.pop("data_encrypted", None)
@@ -710,15 +728,44 @@ def _decorate_credentials(creds: list) -> list:
 _mask_cache: dict[int, tuple[str, str, bool, dict]] = {}
 _MASK_CACHE_LIMIT = 4096
 
+# 行级 has_actions 缓存：cred id -> (key 指纹, 密文摘要, 插件启用状态, 插件代际, bool)。
+# 旁挂在掩码缓存旁边，失效条件（数据更新 → 密文摘要变化；插件启停 → 第三位变化；
+# 换密钥 / 改主密码 → key 指纹变化；插件热刷新 / 卸载 / 删除 → 代际变化），绝不缓存明文。
+_actions_cache: dict[int, tuple[str, str, bool, int, bool]] = {}
+_ACTIONS_CACHE_LIMIT = 4096
+
+
+def _encrypted_digest(cred: dict) -> str:
+    blob = str(cred.get("data_encrypted") or "")
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest() if blob else ""
+
+
+def _decrypted_data(key: bytes, cred: dict, cache: Optional[dict] = None) -> dict:
+    """解密凭据数据；``cache`` 用于同一次列表装饰里 masked 与 has_actions 共用一次解密。"""
+    cid = cred.get("id")
+    if cache is not None and cid in cache:
+        return cache[cid]
+    try:
+        data = decrypt_dict(key, cred.get("data_encrypted") or "")
+        if not isinstance(data, dict):
+            data = {}
+    except Exception:
+        data = {}
+    if cache is not None and cid is not None:
+        cache[cid] = data
+    return data
+
 
 def _cached_masked_fields(key: bytes, key_fp: str, cred: dict, schema_map: dict,
-                          preview: bool) -> dict:
-    blob = str(cred.get("data_encrypted") or "")
-    digest = hashlib.sha1(blob.encode("utf-8")).hexdigest() if blob else ""
+                          preview: bool, digest: Optional[str] = None,
+                          decrypted: Optional[dict] = None) -> dict:
+    if digest is None:
+        digest = _encrypted_digest(cred)
     cached = _mask_cache.get(cred["id"])
     if cached and cached[0] == key_fp and cached[1] == digest and cached[2] == preview:
         return cached[3]
-    masked = _masked_fields(key, cred, schema_map.get(cred["credential_type"]), preview)
+    masked = _masked_fields(
+        key, cred, schema_map.get(cred["credential_type"]), preview, decrypted)
     _mask_cache[cred["id"]] = (key_fp, digest, preview, masked)
     return masked
 
@@ -731,16 +778,46 @@ def _prune_mask_cache(seen_ids: set) -> None:
         _mask_cache.pop(cred_id, None)
 
 
+def _cached_has_actions(key: bytes, key_fp: str, cred: dict, enabled: bool,
+                        digest: str, decrypted: Optional[dict] = None) -> bool:
+    from . import plugin_manager
+    cid = cred["id"]
+    generation = plugin_manager.plugins_generation()
+    cached = _actions_cache.get(cid)
+    if (cached and cached[0] == key_fp and cached[1] == digest
+            and cached[2] == enabled and cached[3] == generation):
+        return cached[4]
+    if not enabled:
+        value = False
+    else:
+        data = _decrypted_data(key, cred, decrypted)
+        try:
+            value = bool(plugin_manager.credential_has_actions(cred["credential_type"], data))
+        except Exception as exc:  # noqa: BLE001 - 判定失败退化为不可用，不能影响列表
+            _log.warning("计算凭据 %s 的 has_actions 失败: %s", cid, exc)
+            value = False
+    # 计算期间若触发了懒加载 / 同步（代际前进），只有代际未变时才缓存本次结果。
+    if plugin_manager.plugins_generation() == generation:
+        _actions_cache[cid] = (key_fp, digest, enabled, generation, value)
+    return value
+
+
+def _prune_actions_cache(seen_ids: set) -> None:
+    if len(_actions_cache) <= _ACTIONS_CACHE_LIMIT:
+        return
+    for cred_id in [cid for cid in _actions_cache if cid not in seen_ids]:
+        _actions_cache.pop(cred_id, None)
+
+
 def _masked_fields(key: bytes, cred: dict, plugin_record: Optional[dict],
-                   preview: Optional[bool] = None) -> dict:
+                   preview: Optional[bool] = None, decrypted: Optional[dict] = None) -> dict:
     sensitive = [
         f["key"] for f in (plugin_record or {}).get("fields_schema", []) if f.get("sensitive")
     ]
     if not sensitive:
         return {}
-    try:
-        data = decrypt_dict(key, cred["data_encrypted"])
-    except Exception:
+    data = _decrypted_data(key, cred, decrypted)
+    if not data:
         return {}
     return {k: display_secret(str(data[k]), preview) for k in sensitive if data.get(k)}
 
