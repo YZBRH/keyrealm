@@ -63,8 +63,8 @@
     显式 `tag_types` 映射，DNS 记录类型等普通枚举保持默认色）；
   - 顶层操作菜单按 `group` 分组并显示分组标题、按 `order` 排序，`write: true` 操作标注
     「（写）」；列表行右键菜单补齐 `capabilities` 权限过滤；后端凭据列表行新增按凭据数据计算的
-    `has_actions`（插件禁用或 `actions` 异常为 false，按密文摘要 / key 指纹 / 插件启用状态缓存，
-    不泄漏明文），前端据此准确置灰「操作」按钮。
+    `has_actions`（插件禁用或 `actions` 异常为 false，按密文摘要 / key 指纹 / 插件启用状态 /
+    插件代际缓存，插件重载 / 卸载 / 删除后自动失效，不泄漏明文），前端据此准确置灰「操作」按钮。
 - **OKX / Coze / Tavily / Binance 验证假绿**：HTTP 状态优先，非 2xx 一律不判有效；200 但业务码
   报鉴权失败时判 `invalid`（其它业务错误判 `error`），响应形状不对（HTML / 空对象 / 陌生字段）
   时判 `error`；Binance 另按业务码区分：`-2015/-1022/-1102` 判 `restricted`（密钥可能无效、
@@ -92,12 +92,12 @@
   证据时才 `invalid`，裸 401/403 判 `error`），业务码只接受契约内形状（高德字符串 `"1"`，
   百度 / 腾讯整数 `0`），布尔 / 浮点 / 整数 `1` 等异常形状视为「无法确认」。百度网盘先判
   2xx 再读业务信封，非 2xx 即使正文伪造 `{"errno": 0}` 也不采信。
-  涉及版本：`llm_anthropic` 1.0.3、`llm_ark` 1.1.4、`llm_codebuddy` 1.0.6、`llm_dashscope`
-  1.1.3、`llm_deepseek` 1.0.4、`llm_gemini` 1.1.4、`llm_glm` 1.3.5、`llm_huawei_maas`
-  1.0.3、`llm_litellm` 1.0.4、`llm_mimo` 1.1.3、`llm_minimax` 1.1.3、`llm_moonshot`
-  1.0.4、`llm_newapi` 1.1.3、`llm_nvidia` 1.1.3、`llm_openai` 1.0.4、
-  `llm_openai_compatible` 1.2.4、`llm_openrouter` 1.0.7、`llm_sensenova` 1.0.3、
-  `llm_siliconflow` 1.0.3、`llm_wenxin` 1.1.4、`map_amap` 1.2.1、`map_baidu` 1.1.1、
+  涉及版本：`llm_anthropic` 1.0.4、`llm_ark` 1.1.5、`llm_codebuddy` 1.0.8、`llm_dashscope`
+  1.1.4、`llm_deepseek` 1.0.5、`llm_gemini` 1.1.4、`llm_glm` 1.3.6、`llm_huawei_maas`
+  1.0.4、`llm_litellm` 1.0.5、`llm_mimo` 1.1.4、`llm_minimax` 1.1.4、`llm_moonshot`
+  1.0.5、`llm_newapi` 1.1.4、`llm_nvidia` 1.1.4、`llm_openai` 1.0.5、
+  `llm_openai_compatible` 1.2.5、`llm_openrouter` 1.0.8、`llm_sensenova` 1.0.4、
+  `llm_siliconflow` 1.0.4、`llm_wenxin` 1.1.5、`map_amap` 1.2.1、`map_baidu` 1.1.1、
   `map_tencent` 1.1.1、`netdisk_baidu` 1.1.1。
 - **钉钉 Webhook 验证**：`verify` 也改为 HTTP 状态优先，非 2xx 即使 `errcode=0` 也判 `error`。
 - **业务码布尔值误判**：飞书 / 企业微信 / 钉钉 / QQ 频道机器人的业务码只接受整数，布尔
@@ -268,16 +268,41 @@
   `Authentication error` 被判 valid/invalid，401/403 仅 JSON 明确证据才判 invalid，laaffic
   `status=-2` 仅在 2xx JSON 契约下判 valid；CM 仅在 2xx（或 401）按 `status=9` 判 invalid，
   500 正文即使 `status=9` 也判 error；Ultramsg 200 必须是非空 dict 且含预期状态字段
-  （`status` / `instance` 等），`{}` / `[]` / 缺字段判 error（sms_gateway 1.1.2）。
-- **CodeBuddy 401/403 JSON 证据漏判**：JSON 响应分支缺少 `invalid_api_key` /
-  `invalid_client` / `invalid_grant` / `unauthorized_client` / `invalid_credentials`
-  机器码，同一正文改成纯文本反能命中，未过期 JWT 还会回落为本地校验有效；顶层 JSON 数组 /
-  字符串响应此前被 `safe_json` 当作非 JSON，Unicode 转义的「登录态无效」无法命中；现 JSON
-  分支纳入机器码，顶层数组 / 字符串解析后按 JSON 证据匹配，上游状态码保留
-  （`llm_codebuddy` 1.0.6）。
+  （`status` / `instance` 等），`{}` / `[]` / 缺字段判 error（sms_gateway 1.1.3）。
+- **CodeBuddy 401/403 JSON 证据漏判、跨字段误判与 refresh_token 误判有效**：JSON 响应分支
+  缺少 `invalid_api_key` / `invalid_client` / `invalid_grant` / `unauthorized_client` /
+  `invalid_credentials` 机器码，同一正文改成纯文本反能命中，未过期 JWT 还会回落为本地校验
+  有效；顶层 JSON 数组 / 字符串响应此前被 `safe_json` 当作非 JSON，Unicode 转义的「登录态
+  无效」无法命中；现 JSON 分支纳入机器码，顶层数组 / 字符串解析后按 JSON 证据匹配，上游
+  状态码保留。另修复 JSON 证据把各字段字符串用空格拼接后整段匹配，跨字段拼出 `invalid token`
+  / `token expired`（如 `{"error":"invalid","field":"token"}`）被误判为凭据失效；现改为逐个
+  字符串值独立匹配，无任一字段单独命中时 401/403 判 `unknown`、未过期 JWT 回退本地校验为
+  有效。另修复凭据同时带未过期 `refresh_token` 时，401/403 明确证据被改判 `valid`
+  （且误报 accessToken 已过期）、联网未知时仅凭 refreshToken 回退为有效的假绿；refresh_token
+  只保存、不参与验证结论（`llm_codebuddy` 1.0.8）。
 - **匿名桶写探测前缀尾斜杠**：`write_probe` 的 `prefix` 以 `/` 结尾（如 `probes/`）或为 `/`
   时无条件再拼 `/`，生成 `probes//` / `///` 探针键；现拼接前去掉尾部斜杠，保留前导 `/` 与
   中间连续斜杠的字面处理（`storage_anon` 1.0.13）。
+- **401/403 JSON 凭据无效证据跨字段误判**：`llm_protocols` 共享探针、OpenRouter `/auth/key`、
+  文心 OAuth 与短信网关 `_json_auth_rejected` 此前把 JSON 各字段字符串用空格拼接后整段匹配，
+  跨字段可拼出 `invalid api key` / `invalid token` / `invalid client`（如
+  `{"error":"invalid","field":"api key"}`、`{"error":"invalid","error_description":"client"}`），
+  把按口径应为 `error` 的裸 401/403 误判为 `invalid`；现改为逐个字符串值独立匹配（单个字段内
+  明确证据仍判 `invalid`），拆分的字段不再算证据；短信网关 laaffic / buka 的 2xx JSON 与
+  401/403 同理。涉及版本：`llm_anthropic` 1.0.4、`llm_ark` 1.1.5、`llm_dashscope` 1.1.4、
+  `llm_deepseek` 1.0.5、`llm_glm` 1.3.6、`llm_huawei_maas` 1.0.4、`llm_litellm` 1.0.5、
+  `llm_mimo` 1.1.4、`llm_minimax` 1.1.4、`llm_moonshot` 1.0.5、`llm_newapi` 1.1.4、
+  `llm_nvidia` 1.1.4、`llm_openai` 1.0.5、`llm_openai_compatible` 1.2.5、`llm_openrouter`
+  1.0.8、`llm_sensenova` 1.0.4、`llm_siliconflow` 1.0.4、`llm_wenxin` 1.1.5、
+  `sms_gateway` 1.1.3。
+- **列表行右键菜单权限探测用错 ID**：`openListContextMenu` 此前把远端结果行的 `row.id` 当作
+  凭据 ID 传给 `loadCapabilities`——无 `id` 的行直接 fail-open 跳过权限探测，带远端数字 id 的
+  行会查询到错误 / 不存在的凭据，导致右键菜单的 `row_actions` 过滤与空结果提示失效或按错误
+  凭据；现改用当前凭据 `actionDialog.credentialId`（与 `runRowAction` 一致），
+  `docs/FRONTEND.md` 同步。
+- **操作菜单排序 `order: null` / 空串被当作 0**：`actionOrder` 此前对 `order: null` / `''`
+  做 `Number(...)` 得到 0，把这类分组排到所有正数 `order` 之前；现 `null` / `undefined` / 空串 /
+  布尔 / 非数字值一律按缺省 999 处理，`0`、负数与数字字符串保持原值。
 
 ## [1.7.0] - 2026-12-12
 
