@@ -54,6 +54,28 @@
 
 ### 修复
 
+- **钉钉换 token 跨字段拼接误判 invalid**：`_token_failure` 此前把 JSON 各字符串值用空格
+  拼接后再归一化匹配 `invalidAppKey` 等标记，`{"error":"invalid","field":"appkey"}` 或
+  `["invalid","appkey"]` 会跨字段拼出 `invalidappkey` 而误判凭据无效（401/403/400 均受影响，
+  新版 OAuth 与旧版 gettoken 端点相同）；现改为逐字符串值独立匹配，跨字段拼接不再构成
+  凭据无效证据，单字段或明确错误码仍判 invalid。
+- **TikHub 5xx 欠费关键词误判 valid**：此前在判定 5xx 之前先做欠费文案匹配，502 HTML /
+  500 JSON 响应体出现 `insufficient balance` / `余额不足` 时被判 valid；现 5xx 一律判 error
+  （verify 与只读操作同口径），仅 402 或明确的业务欠费证据才判 valid。
+- **同类 sweep：5xx 欠费结论与跨字段 JSON 证据匹配**：共享 `llm_protocols` 的
+  `chat_completion` / `chat_completion_stream` 在 5xx 时先于欠费文案判定、`quota_chat_probe`
+  会把 5xx 错误文本里的欠费字样当成欠费结论；现 5xx 一律返回服务端故障并跳过欠费/额度
+  判定，华为 MaaS Token Plan 与文心欠费探测同步收紧（文心另改为逐字段匹配欠费错误码/文案，
+  且非 2xx 的 `result` 不再判可用）。`_business_auth_error`、京东云 `signer.interpret`、
+  百度 AI OAuth 错误文案、天翼云 EOP signer 原因文案与 Gemini 错误提示均改为逐字段匹配，
+  不再跨字段拼出 `access key` / `invalid secret` 等短语。
+  涉及版本：`api_baidu_ai` 1.2.2、`api_tikhub` 1.0.2、`cloud_ctyun` 1.0.4、
+  `cloud_jdcloud` 1.0.2、`im_dingtalk` 1.1.2、`llm_anthropic` 1.0.6、`llm_ark` 1.1.7、
+  `llm_codebuddy` 1.0.10、`llm_dashscope` 1.1.6、`llm_deepseek` 1.0.7、`llm_gemini` 1.1.6、
+  `llm_glm` 1.3.8、`llm_huawei_maas` 1.0.6、`llm_litellm` 1.0.7、`llm_mimo` 1.1.6、
+  `llm_minimax` 1.1.6、`llm_moonshot` 1.0.7、`llm_newapi` 1.1.6、`llm_nvidia` 1.1.6、
+  `llm_openai` 1.0.7、`llm_openai_compatible` 1.2.7、`llm_openrouter` 1.0.10、
+  `llm_sensenova` 1.0.6、`llm_siliconflow` 1.0.6、`llm_wenxin` 1.1.7。
 - **操作菜单权限探测竞态**：`Credentials.vue` 的 `openActions` 异步探测 `capabilities` 时
   缺少请求序号 / 行校验，旧行迟到的探测结果会覆盖新打开的另一行菜单（把旧行才允许的操作重新
   显示给新行并重新定位到旧行按钮）；现与列表行右键菜单同样用递增序号丢弃过期响应，并校验菜单
