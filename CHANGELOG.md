@@ -54,6 +54,32 @@
 
 ### 修复
 
+- **操作菜单权限探测竞态**：`Credentials.vue` 的 `openActions` 异步探测 `capabilities` 时
+  缺少请求序号 / 行校验，旧行迟到的探测结果会覆盖新打开的另一行菜单（把旧行才允许的操作重新
+  显示给新行并重新定位到旧行按钮）；现与列表行右键菜单同样用递增序号丢弃过期响应，并校验菜单
+  当前行与请求行一致，关闭菜单或切换行后旧响应不再修改菜单项、提示或位置。
+- **401/403 JSON 凭据无效证据漏判顶层非对象 JSON**：OpenRouter `/auth/key`、文心 OAuth、
+  短信网关与 `llm_protocols` 共享探针此前用 `safe_json`（只认顶层对象）解析响应体，顶层
+  JSON 数组 / 字符串（含 Unicode 转义后的机器码，如 `"\u0069nvalid_api_key"`）被当作
+  非 JSON 或丢弃，明确凭据无效证据被判成 `error`；现新增 `plugin_sdk.json_any` 解析任意
+  顶层 JSON 值后再按单个字符串值独立匹配明确证据（不跨字段拼接），纯文本 / HTML 自然语言仍判
+  `error`，短信网关 401/403 调用点不再额外要求 `dict`。同步排查并修复同类插件：
+  百度 AI（OAuth / token / 千帆 v2 证据逐值匹配）、Coze（403 证据逐值匹配）、TikHub
+  （401/403 证据逐值匹配）、秘塔（401/403 顶层 JSON）、OKX（顶层 JSON 与 Unicode 转义，
+  非 JSON 仅认机器码标记）、Weights & Biases（403 / 200 证据逐值匹配）、天翼云（错误体
+  字段不再拼接）、微信 iLink Bot（401/403 顶层 JSON）、国信证券（401/403 顶层 JSON）、
+  钉钉（换取 token 时顶层 JSON 证据）。涉及版本：`llm_anthropic` 1.0.5、`llm_ark` 1.1.6、
+  `llm_codebuddy` 1.0.9、`llm_dashscope` 1.1.5、`llm_deepseek` 1.0.6、`llm_gemini` 1.1.5、
+  `llm_glm` 1.3.7、`llm_huawei_maas` 1.0.5、`llm_litellm` 1.0.6、`llm_mimo` 1.1.5、
+  `llm_minimax` 1.1.5、`llm_moonshot` 1.0.6、`llm_newapi` 1.1.5、`llm_nvidia` 1.1.5、
+  `llm_openai` 1.0.6、`llm_openai_compatible` 1.2.6、`llm_openrouter` 1.0.9、
+  `llm_sensenova` 1.0.5、`llm_siliconflow` 1.0.5、`llm_wenxin` 1.1.6、`sms_gateway` 1.1.4、
+  `api_baidu_ai` 1.2.1、`api_coze` 1.1.1、`api_tikhub` 1.0.1、`api_metaso` 1.0.2、
+  `exchange_okx` 1.1.1、`dev_wandb` 1.1.1、`cloud_ctyun` 1.0.3、`im_wechat_ilink` 1.0.2、
+  `exchange_guosen` 1.1.1、`im_dingtalk` 1.1.1。
+- **状态枚举文档补齐 restricted**：`docs/DATABASE.md` 的 `credentials.status` 注释与
+  `docs/MCP_API.md` 的验证出参注释均补上 `restricted`，统一为
+  `valid / restricted / invalid / error / unknown`。
 - **凭据列表菜单与状态展示一致性**：
   - 列表行右键菜单（`list-ctx-menu`）改用与同页菜单一致的主题变量，浅色主题下不再深底深字；
   - 状态文案 / 颜色 / el-tag 语义 type 收敛到 `utils/format.js` 的 `STATUS_META` 唯一来源

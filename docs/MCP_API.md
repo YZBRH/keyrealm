@@ -317,7 +317,7 @@ claude mcp add keyrealm \
 
 // 出参
 {
-  "status": "valid",                                               // valid / invalid / error / unknown
+  "status": "valid",                                               // valid / restricted / invalid / error / unknown
   "message": "API Key 有效",
   "account_info": {"account": "user@example.com", "org": "MyOrg"}, // 可能为 null
   "duration_ms": 420
