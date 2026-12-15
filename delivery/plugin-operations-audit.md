@@ -37,7 +37,7 @@
 | FOFA（`api_fofa`） | 1.1.0 | `account_info`（账号信息）；`search`（资产搜索） |
 | Google API（`google_api_credentials`） | 1.0.2 | 无操作（原因见「总结」） |
 | Langfuse（`api_langfuse`） | 1.0.1 | `list_projects`（项目列表）；`list_observations`（最近观测数据）；`list_scores`（scores 列表） |
-| 秘塔 AI 搜索（`api_metaso`） | 1.0.2 | `search`（搜索）；`read`（网页解析） |
+| 秘塔 AI 搜索（`api_metaso`） | 1.0.3 | `search`（搜索）；`read`（网页解析） |
 | Tavily（`api_tavily`） | 1.2.0 | `search`（执行搜索）；`extract`（网页抽取）；`map`（站点地图） |
 | TikHub（`api_tikhub`） | 1.0.2 | `user_info`（当前用户信息）；`video_detail`（作品详情） |
 
@@ -80,7 +80,7 @@
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
 | Binance（`exchange_binance`） | 1.1.0 | `account`（查看账户信息）；`spot_balance`（查看现货余额）；`open_orders`（查看未成交订单）；`server_time`（查看交易所时间） |
-| 国信证券（`exchange_guosen`） | 1.1.1 | `quote`（查询实时行情）；`market_rank`（查看涨跌幅排名） |
+| 国信证券（`exchange_guosen`） | 1.1.2 | `quote`（查询实时行情）；`market_rank`（查看涨跌幅排名） |
 | OKX（`exchange_okx`） | 1.1.1 | `balance`（查看账户余额）；`positions`（查看持仓）；`pending_orders`（查看未成交订单）；`account_config`（查看账户配置） |
 
 ### 3.6 即时通讯（10 个插件 / 33 条操作）
@@ -93,7 +93,7 @@
 | QQ 频道机器人（`im_qq_bot`） | 1.1.0 | `guilds`（频道列表）；`channels`（子频道列表）；`send_message`（发送频道消息，写操作） |
 | Telegram Bot（`im_telegram`） | 1.1.0 | `bot_info`（查看机器人信息）；`webhook_info`（查看 Webhook 信息）；`send_message`（发送消息，写操作） |
 | Telegram API ID / Hash（`im_telegram_apihash`） | 1.1.0 | `session_info`（查看会话信息，需填 session_string） |
-| 微信 iLink Bot（`im_wechat_ilink`） | 1.0.2 | `messages`（拉取消息）；`download`（下载附件） |
+| 微信 iLink Bot（`im_wechat_ilink`） | 1.0.3 | `messages`（拉取消息）；`download`（下载附件） |
 | 微信小程序（`im_wechat_miniprogram`） | 1.0.1 | `token`（获取调用凭据）；`basicinfo`（小程序基础信息）；`quota`（接口调用配额） |
 | 微信公众号（`im_wechat_mp`） | 1.0.1 | `token`（获取调用凭据）；`users`（关注者列表）；`quota`（接口调用配额） |
 | 企业微信（`im_wecom`） | 1.1.3 | 应用态：`token`（获取调用凭据）；`departments`（部门列表）；`users`（成员列表）；`follow_users`（客户联系成员）；`external_contacts`（成员的外部联系人）。Webhook 模式：`webhook_send`（发送文本消息，写操作） |

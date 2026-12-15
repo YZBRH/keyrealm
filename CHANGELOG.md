@@ -93,15 +93,18 @@
   `{"error":"invalid","field":"api key"}`、`{"error":"invalid","error_description":"client"}`
   不再拼出 `invalid api key` / `invalid client`），纯文本 / HTML 自然语言仍判 `error`。
   同步排查并修复同类插件：百度 AI（OAuth / token / 千帆 v2 证据逐值匹配，错误文案不再拼接）、
-  Coze（403 证据逐值匹配）、TikHub（401/403 证据逐值匹配）、秘塔（401/403 顶层 JSON）、
+  Coze（403 证据逐值匹配）、TikHub（401/403 证据逐值匹配）、秘塔（401/403 顶层 JSON 与业务错误
+  均只认点名凭据失效的固定短语，`invalid request` / `invalid` 等泛化词不再误判）、
   OKX（顶层 JSON 与 Unicode 转义，非 JSON 仅认机器码标记）、Weights & Biases（403 / 200 证据
   逐值匹配）、天翼云（错误体字段不再拼接）、京东云 `signer.interpret`（逐字段匹配）、微信 iLink
-  Bot（401/403 顶层 JSON）、国信证券（401/403 顶层 JSON）、短信网关 `_json_auth_rejected`
-  （laaffic / buka 的 2xx JSON 与 401/403 逐值匹配）。`_business_auth_error`、Gemini 错误提示
-  与京东云签名原因文案同样改为逐字段匹配，不再跨字段拼出 `access key` / `invalid secret`
-  等短语。涉及版本：`api_baidu_ai` 1.2.2、`api_coze` 1.1.1、`api_tikhub` 1.0.2、
-  `api_metaso` 1.0.2、`exchange_okx` 1.1.1、`dev_wandb` 1.1.1、`cloud_ctyun` 1.0.4、
-  `cloud_jdcloud` 1.0.2、`im_wechat_ilink` 1.0.2、`exchange_guosen` 1.1.1、
+  Bot（401/403 顶层 JSON，仅明确登录态失效短语或 ret=-14 判 invalid，token 限流 / 认证服务不可用 /
+  session cache miss 等泛化 JSON 判 error）、国信证券（401/403 顶层 JSON，仅点名 API Key / 凭据
+  无效的固定短语判 invalid，`invalid request` / `invalid parameter` / 跨字段拆分不再误判）、
+  短信网关 `_json_auth_rejected`（laaffic / buka 的 2xx JSON 与 401/403 逐值匹配）。
+  `_business_auth_error`、Gemini 错误提示与京东云签名原因文案同样改为逐字段匹配，不再跨字段拼出
+  `access key` / `invalid secret` 等短语。涉及版本：`api_baidu_ai` 1.2.2、`api_coze` 1.1.1、
+  `api_tikhub` 1.0.2、`api_metaso` 1.0.3、`exchange_okx` 1.1.1、`dev_wandb` 1.1.1、
+  `cloud_ctyun` 1.0.4、`cloud_jdcloud` 1.0.2、`im_wechat_ilink` 1.0.3、`exchange_guosen` 1.1.2、
   `sms_gateway` 1.1.4、`im_dingtalk` 1.1.2。
 - **钉钉验证判定**：钉钉换 token 的 `_token_failure` 此前把 JSON 各字符串值用空格拼接后再
   归一化匹配 `invalidAppKey` 等标记，`{"error":"invalid","field":"appkey"}` 或
