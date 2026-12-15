@@ -244,6 +244,18 @@ def _json_auth_rejected(payload) -> bool:
     return any(mark in text for text in texts for mark in _EXPLICIT_JSON_AUTH_MARKS)
 
 
+def _ultramsg_reject_evidence(payload) -> bool:
+    """Ultramsg 4xx 响应是否为可解析 JSON 且明确指向凭据失效。
+
+    只按解析后的字符串值逐个独立匹配（不跨字段拼接，键名不算证据），
+    覆盖顶层 JSON 数组 / 字符串与 Unicode 转义。
+    """
+    if not isinstance(payload, (dict, list, str)):
+        return False
+    texts = [text.lower() for text in _collect_json_strings(payload)]
+    return any(mark in text for text in texts for mark in _CREDENTIAL_REJECT_MARKS)
+
+
 def _engagelab_templates(payload) -> list | None:
     """Engagelab 200 响应里的模板列表；结构不对返回 None。"""
     if not isinstance(payload, dict):
@@ -690,10 +702,7 @@ def _verify_ultramsg(instance: str, token: str) -> VerifyResult:
             )
         return VerifyResult(status="valid", message="Ultramsg 凭据有效（实例状态接口可读）")
     if 400 <= response.status_code < 500:
-        reject_evidence = (
-            payload is not None
-            and any(mark in detail.lower() for mark in _CREDENTIAL_REJECT_MARKS)
-        )
+        reject_evidence = _ultramsg_reject_evidence(payload)
         if reject_evidence:
             return VerifyResult(
                 status="invalid",
@@ -970,10 +979,7 @@ def _account_ultramsg(instance: str, token: str) -> dict:
             }
         return {"ok": True, "output": f"厂商：{label}\n实例状态接口可读（HTTP 200）"}
     if 400 <= response.status_code < 500:
-        reject_evidence = (
-            payload is not None
-            and any(mark in detail.lower() for mark in _CREDENTIAL_REJECT_MARKS)
-        )
+        reject_evidence = _ultramsg_reject_evidence(payload)
         if reject_evidence:
             return {"ok": False, "error": f"{label} 凭据无效（HTTP {response.status_code}）"}
         if response.status_code in (401, 403):

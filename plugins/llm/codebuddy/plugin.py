@@ -325,7 +325,9 @@ def _probe_quota(endpoint: str, token: str, uid: str, enterprise_id: str,
     """执行一次只读额度查询并返回 ``(结论, 额度数据, 生效 domain, 实际状态码)``。
 
     ``ok`` 表示 HTTP 200 且业务 ``code == 0``（严格整数）并带 ``data`` 对象；
-    ``auth_failed`` 表示 401 或 403 且正文明确指向登录态无效；
+    ``auth_failed`` 表示至少一个候选在 401/403 下给出明确登录态无效证据；
+    一旦拿到该证据，后续候选的网络错误、5xx 或非预期 200 不再覆盖它（仍返回
+    ``auth_failed``），避免已有明确证据时回退本地 JWT 判有效；
     其余网络、状态码或结构异常（含无证据的裸 401/403）均为 ``unknown``，避免将
     429/5xx/结构变化/WAF 401/403 误判为凭据失效。状态码保留给调用方用于文案。
     """
@@ -340,11 +342,15 @@ def _probe_quota(endpoint: str, token: str, uid: str, enterprise_id: str,
                     json=_quota_payload(),
                 )
         except httpx.HTTPError:
+            if last == "auth_failed":
+                return last, None, "", last_status
             return "unknown", None, "", 0        # 网络问题：换域名重试没有意义
         if resp.status_code == 200:
             body = safe_json(resp)
             if _quota_success(body):
                 return "ok", _parse_quota(body), domain, 200
+            if last == "auth_failed":
+                return last, None, "", last_status
             return "unknown", None, "", 200        # 200 但业务码/结构未知：不判定
         if resp.status_code in (401, 403):
             # 401 虽常见于无 token / 伪造 token，但网关 / WAF / 代理同样会回 401/403；
@@ -353,6 +359,8 @@ def _probe_quota(endpoint: str, token: str, uid: str, enterprise_id: str,
                 last = "auth_failed"
                 last_status = resp.status_code
             continue
+        if last == "auth_failed":
+            return last, None, "", last_status
         return "unknown", None, "", resp.status_code
     return last, None, "", last_status
 

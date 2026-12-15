@@ -877,6 +877,13 @@ def probe_openai_responses(base_url: str, api_key: str, model: str,
         if snippet:
             message = f"{message}: {snippet}"
         return VerifyResult(status="error", message=message)
+    if status == 400 and (_is_auth_failure_text(snippet)
+                          or _credential_invalid_evidence(raw_payload, snippet)):
+        # 与 `_interpret_simple` / `_interpret_chat` 同一套 400 鉴权证据口径。
+        return VerifyResult(
+            status="invalid",
+            message=f"凭证无效（HTTP 400 鉴权失败）：{snippet}",
+        )
     if status == 400 and "model" in snippet.lower():
         return VerifyResult(
             status="error",
@@ -1178,9 +1185,10 @@ def _interpret_simple(resp: httpx.Response) -> VerifyResult:
         if snippet:
             message = f"{message}: {snippet}"
         return VerifyResult(status="error", message=message)
-    if status == 400 and _is_auth_failure_text(snippet):
-        # 兼容接口 / 部分厂商用 400 回鉴权失败（如 "Please pass a valid API key"、
-        # 百度千帆 "invalid_iam_token"）。这些是 Key 本身无效，不是「无法确认」。
+    if status == 400 and (_is_auth_failure_text(snippet)
+                          or _credential_invalid_evidence(raw_payload, snippet)):
+        # 与 `_interpret_chat` 同一套 400 鉴权证据口径（兼容接口 / 百度千帆等），
+        # 同样识别顶层非对象 JSON、Unicode 转义与机器码。
         return VerifyResult(
             status="invalid",
             message=f"凭证无效（HTTP 400 鉴权失败）：{snippet}",

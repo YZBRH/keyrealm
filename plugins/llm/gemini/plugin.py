@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Optional
 
-from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
+from backend.plugin_sdk import VerifyResult, body_snippet, guarded, json_any, make_client
 from llm_common import make_quota_probe
 from llm_protocols import (
     chat_completion,
@@ -96,6 +96,20 @@ def _org_info(payload) -> Optional[dict]:
     return info or None
 
 
+def _collect_strings(value) -> list[str]:
+    """递归收集解析后 JSON 结构中的所有字符串值（对象 / 数组 / 顶层字符串）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
 def _google_error(payload) -> tuple[str, str]:
     """从 Google 错误响应中提取 ``(status, reason)``。
 
@@ -124,7 +138,7 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
     with make_client() as client:
         resp = client.get(url, params={"key": api_key})
     status = resp.status_code
-    payload = safe_json(resp)
+    payload = json_any(resp)
     snippet = body_snippet(resp)
     # 5xx 是服务端故障：不能据此判 valid 或 invalid。
     if 500 <= status <= 599:
@@ -148,14 +162,17 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
     # 400/403 不统一判为无效：先看是否是 Key 被吊销（invalid），再看是否只是
     # 项目/权限/来源受限（restricted，Key 本身有效），其余保留 error。
     err_status, reason = _google_error(payload)
-    lowered = snippet.lower()
+    # 已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配，覆盖 Unicode 转义；
+    # 非 JSON 正文才回退原始 snippet。
+    texts = ([text.lower() for text in _collect_strings(payload)]
+             if isinstance(payload, (dict, list, str)) else [snippet.lower()])
     signal = reason or err_status
     # 401 也是 Google 契约里的「凭据无效」，但必须由结构化错误信封给出明确证据
     # （status=UNAUTHENTICATED / reason=API_KEY_INVALID / 点名 API Key 的固定文案）：
     # WAF / 代理返回的 HTML 401、空 401 或只有泛化文案的 JSON 401 不能判 invalid。
     if (reason == "API_KEY_INVALID"
             or signal == "UNAUTHENTICATED"
-            or any(hint in lowered for hint in _INVALID_KEY_HINTS)):
+            or any(hint in text for text in texts for hint in _INVALID_KEY_HINTS)):
         return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
 
     # 429 说明 Key 已被识别，只是触发限流，无法确认完整权限 → restricted。
@@ -183,7 +200,8 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
                     "请检查 Key 的 API 限制或项目是否已启用 Generative Language API",
         )
 
-    if err_status == "FAILED_PRECONDITION" or "location is not supported" in lowered:
+    if err_status == "FAILED_PRECONDITION" or any(
+            "location is not supported" in text for text in texts):
         return VerifyResult(
             status="error",
             message=f"出口地区不被 Gemini 支持，未能确认凭证状态（{snippet}）",
