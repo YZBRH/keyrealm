@@ -553,6 +553,20 @@ def _extract_error(body_text: str) -> Dict[str, str]:
     return info
 
 
+def _json_string_values(value) -> list:
+    """递归收集已解析 JSON 中的所有字符串值（逐值小写）。"""
+    out = []
+    if isinstance(value, str):
+        out.append(value.lower())
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_json_string_values(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_json_string_values(item))
+    return out
+
+
 def interpret(status_code: int, body_text: str) -> Dict[str, str]:
     """判定探针结果。
 
@@ -568,16 +582,21 @@ def interpret(status_code: int, body_text: str) -> Dict[str, str]:
     """
     body_text = body_text or ""
     err = _extract_error(body_text)
-    haystack = " ".join(
-        [err.get("code", ""), err.get("message", ""), err.get("status", "")]
-    ).lower()
     raw = body_text.lower()
     # _extract_error 只在顶层是 JSON 对象时写入键；空 dict 也表示「可解析」
     parsed = bool(err)
+    try:
+        doc = json.loads(body_text) if parsed else None
+    except Exception:
+        doc = None
+    texts = _json_string_values(doc) if parsed else [raw]
+    if parsed:
+        texts.extend(str(err.get(key, "")).lower() for key in ("code", "message", "status")
+                     if err.get(key))
 
     def _hit(tokens) -> Optional[str]:
         for t in tokens:
-            if t in haystack or t in raw:
+            if any(t in text for text in texts):
                 return t
         return None
 

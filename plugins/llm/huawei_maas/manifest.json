@@ -1,6 +1,6 @@
 {
   "name": "华为云 ModelArts MaaS",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "credential_type": "llm_huawei_maas",
   "author": "Keyrealm",
   "description": "验证 华为云 ModelArts MaaS API Key 有效性",

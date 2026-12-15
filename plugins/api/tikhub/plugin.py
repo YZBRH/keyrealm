@@ -173,7 +173,10 @@ def _has_json_error_shape(payload: Any) -> bool:
 
 
 def _is_insufficient_balance(code: int | None, payload: Any, resp) -> bool:
-    """402 或响应文案明确表示余额不足 / 欠费。"""
+    """402 或响应文案明确表示余额不足 / 欠费；5xx 是服务端故障，不据此判欠费。"""
+    status = getattr(resp, "status_code", None)
+    if isinstance(status, int) and status >= 500:
+        return False
     if code == 402:
         return True
     return _strings_have_hint(_payload_texts(payload, resp), _INSUFFICIENT_BALANCE_HINTS)
@@ -310,6 +313,12 @@ def _verify_tikhub(base_url: str, api_key: str) -> VerifyResult:
             message = f"{message}: {snippet}"
         return VerifyResult(status="error", message=message)
 
+    if status >= 500:
+        snippet = body_snippet(resp)
+        message = f"无法确认凭证状态（HTTP {status}）"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return VerifyResult(status="error", message=message)
     if status == 402 or _is_insufficient_balance(None, raw_payload, resp):
         return _insufficient_balance_result(payload, f"HTTP {status}")
     if status in (401, 403):
@@ -400,6 +409,12 @@ def _request(base_url: str, api_key: str, path: str, params: dict) -> Any:
 
 def _action_error(status: int, payload: Any, resp) -> dict:
     texts = _payload_texts(payload, resp)
+    if status >= 500:
+        snippet = body_snippet(resp)
+        message = f"查询失败（HTTP {status}）"
+        if snippet:
+            message = f"{message}: {snippet}"
+        return {"ok": False, "error": message}
     if status == 402 or _is_insufficient_balance(None, payload, resp):
         return {"ok": False,
                 "error": f"账户余额不足（欠费，HTTP {status}），请充值后重试"}

@@ -86,7 +86,7 @@ def test_manifest_identity_and_fields():
     manifest = json.loads((PLUGIN_PATH.parent / "manifest.json").read_text())
     assert manifest["name"] == "百度 AI 开放平台"
     assert manifest["credential_type"] == "api_baidu_ai"
-    assert manifest["version"] == "1.2.1"
+    assert manifest["version"] == "1.2.2"
     auth = next(f for f in manifest["fields"] if f["key"] == "auth_mode")
     assert auth["default"] == "ak_sk"
     assert [o["value"] for o in auth["options"]] == ["ak_sk", "access_token", "bce_v3"]

@@ -1,6 +1,6 @@
 {
   "name": "硅基流动 SiliconFlow",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "credential_type": "llm_siliconflow",
   "author": "Keyrealm",
   "description": "验证 硅基流动 SiliconFlow API Key 有效性",

@@ -345,7 +345,11 @@ def interpret(status_code: int, body_text: str) -> dict:
 
     norm_status = _normalize_code(status)
     numeric_errs = {_as_code_text(eop_err), _as_code_text(code), _as_code_text(error_code)}
-    blob = f"{eop_err} {code} {error_code} {status} {message} {description}".lower()
+    texts = [str(value or "").lower()
+             for value in (eop_err, code, error_code, status, message, description)]
+
+    def _has(text: str) -> bool:
+        return any(text in item for item in texts)
 
     # 1) 明确成功：HTTP 2xx 且 statusCode == 800
     if 200 <= int(status_code) < 300 and norm_status in _SUCCESS_CODES:
@@ -353,9 +357,9 @@ def interpret(status_code: int, body_text: str) -> dict:
 
     # 2) 鉴权失败：HTTP 401/403，或 EOP 鉴权错误码
     if status_code in (401, 403) or (numeric_errs & _AUTH_ERR_CODES):
-        if "10002" in numeric_errs or "app id" in blob or "consumer" in blob:
+        if "10002" in numeric_errs or _has("app id") or _has("consumer"):
             why = "AK 在 EOP 系统中不存在（eopErrCode=10002）"
-        elif "10003" in numeric_errs or "signature" in blob or "签名" in blob:
+        elif "10003" in numeric_errs or _has("signature") or _has("签名"):
             why = "签名校验失败（SK 错误或签名算法不符，eopErrCode=10003）"
         else:
             why = "AK/SK 无效或签名不匹配"
@@ -367,7 +371,7 @@ def interpret(status_code: int, body_text: str) -> dict:
 
     # 4) 接口不存在 / 其它
     snippet = body_text.strip().replace("\n", " ")[:200]
-    if status_code == 404 or "10000" in numeric_errs or "not found" in blob:
+    if status_code == 404 or "10000" in numeric_errs or _has("not found"):
         return {"verdict": "error",
                 "message": f"接口不存在或路径错误（{detail}）: {snippet}"}
     return {"verdict": "error",

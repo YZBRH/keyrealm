@@ -1,6 +1,6 @@
 {
   "name": "兼容接口",
-  "version": "1.2.6",
+  "version": "1.2.7",
   "credential_type": "llm_openai_compatible",
   "author": "Keyrealm",
   "description": "验证兼容接口的 API Key 有效性（OpenAI / Anthropic / OpenAI Responses 三种接口格式）",

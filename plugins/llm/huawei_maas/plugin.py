@@ -21,6 +21,7 @@ from llm_protocols import (
     resolve_chat_model,
     quota_chat_probe,
     is_insufficient_balance,
+    is_server_error_text,
 )
 
 NAME = "华为云 ModelArts MaaS"
@@ -93,6 +94,8 @@ def quota_probe(data: dict):
             protocol="openai", max_tokens=1,
         )
         error = str(resp.get("error") or "")
+        if is_server_error_text(error):
+            return quota_unknown()
         low = error.lower()
         if any(hint in low for hint in _ACCESS_DENIED_HINTS):
             message = ("凭证有效，但未开通调用的预置服务（ModelArts.81004）" if not _is_plan(base_url)
@@ -147,6 +150,8 @@ def _verify_plan(base_url: str, api_key: str) -> VerifyResult:
             return VerifyResult(status="valid", message="凭证有效（Token Plan）",
                                 account_info={"plan": "Token Plan"})
         error = str(resp.get("error") or "")
+        if is_server_error_text(error):
+            continue
         low = error.lower()
         if "401" in error or "invalid authorization" in low:
             return VerifyResult(status="invalid", message="凭证无效 (HTTP 401)")

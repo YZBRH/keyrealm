@@ -227,6 +227,13 @@ def _invalid_credentials(detail, code=None) -> bool:
     return any(marker in text for marker in _INVALID_AUTH_MARKERS)
 
 
+def _any_invalid_credentials(texts, code=None) -> bool:
+    """任一字符串值自身是否明确表示凭据无效（逐字段匹配，不跨字段拼接）。"""
+    if _invalid_credentials("", code):
+        return True
+    return any(_invalid_credentials(text) for text in texts)
+
+
 def _collect_strings(value) -> list[str]:
     """递归收集已解析 JSON 结构中的字符串值（对象 / 数组 / 顶层字符串）。"""
     out: list[str] = []
@@ -250,11 +257,13 @@ def _token_failure(status: int, payload, snippet: str = "") -> VerifyResult:
     """
     code = (payload or {}).get("code") if isinstance(payload, dict) else None
     if isinstance(payload, (dict, list, str)):
-        fallback = " ".join(_collect_strings(payload))
+        fields = _collect_strings(payload)
+        fallback = " ".join(fields)
     else:
+        fields = [snippet] if snippet else []
         fallback = snippet
     detail = _redact_tokens(_error_detail(payload) or fallback)
-    if status in (400, 401, 403) and _invalid_credentials(detail, code):
+    if status in (400, 401, 403) and _any_invalid_credentials(fields, code):
         return VerifyResult(
             status="invalid",
             message=f"凭证无效: {detail}" if detail else f"凭证无效 (HTTP {status})",

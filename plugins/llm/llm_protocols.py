@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -102,16 +103,29 @@ def _is_integer_zero(value) -> bool:
 def _gemini_error_hint(status: int, payload, text: str) -> str:
     err = payload.get("error") if isinstance(payload, dict) else None
     message = str((err or {}).get("message") or "") if isinstance(err, dict) else ""
-    lowered = f"{message} {text or ''}".lower()
-    if status == 404 and "no longer available to new users" in lowered:
+    fields = (message.lower(), (text or "").lower())
+
+    def _has(phrase: str) -> bool:
+        return any(phrase in field for field in fields)
+
+    if status == 404 and _has("no longer available to new users"):
         return "该模型已对当前项目退役（no longer available to new users）；请换一个模型"
-    if status == 400 and "only supports interactions api" in lowered:
+    if status == 400 and _has("only supports interactions api"):
         return "该模型不支持 generateContent（仅 Interactions API）；请换一个模型"
-    if status == 400 and "requested combination of response modalities" in lowered:
+    if status == 400 and _has("requested combination of response modalities"):
         return "该模型是 TTS / 语音模型，不支持纯文本对话；请换一个模型"
-    if status == 429 and "generate_content_free_tier_requests" in lowered:
+    if status == 429 and _has("generate_content_free_tier_requests"):
         return "该模型在免费层不可用（配额为 0）；需开通计费或换一个模型"
     return ""
+
+
+_SERVER_ERROR_RE = re.compile(r"\bhttp\s+5\d\d\b", re.IGNORECASE)
+
+
+def is_server_error_text(error: str) -> bool:
+    """错误文本是否表明 HTTP 5xx（服务端 / 网关故障，不参与凭据与欠费判定）。"""
+    text = error or ""
+    return "服务端故障" in text or bool(_SERVER_ERROR_RE.search(text))
 
 
 def chat_completion(base_url: str, api_key: str, model: str, messages: list,
@@ -233,6 +247,9 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list,
     # 阿里云百炼欠费就是 HTTP 400 + `{"type":"Arrearage","code":"Arrearage"}`，
     # 判成鉴权错误会把用户往「密钥写错了」的方向引。先读响应体，欠费就说欠费。
     snippet = body_snippet(resp)
+    if 500 <= status <= 599:
+        detail = f": {snippet}" if snippet else ""
+        return {"ok": False, "error": f"服务端故障 (HTTP {status}){detail}"}
     if protocol == "gemini":
         hint = _gemini_error_hint(status, payload, snippet)
         if hint:
@@ -370,6 +387,11 @@ def chat_completion_stream(base_url: str, api_key: str, model: str, messages: li
                 if resp.status_code != 200:
                     resp.read()
                     snippet = body_snippet(resp)
+                    if resp.status_code >= 500:
+                        detail = f": {snippet}" if snippet else ""
+                        return {"ok": False,
+                                "error": f"服务端故障 (HTTP {resp.status_code}){detail}",
+                                "output": "".join(parts)}
                     if protocol == "gemini":
                         hint = _gemini_error_hint(resp.status_code, safe_json(resp), snippet)
                         if hint:
@@ -717,6 +739,11 @@ def quota_chat_probe(base_url: str, api_key: str, protocol: str = "openai",
         if resp.get("ok") or resp.get("reached_model"):
             return {"account_info": {"chat_probe": "可用"}}
         error = str(resp.get("error") or "")
+        if is_server_error_text(error):
+            entry = f"{model}（{error[:80]}）"
+            tried.append(entry)
+            unavailable_errors.append(entry)
+            continue
         # 402 / 欠费关键字 = 账户没钱（模型本身是能用的，说明请求已到计费环节）
         if "402" in error or is_insufficient_balance(error):
             return {
@@ -1094,7 +1121,8 @@ def _business_auth_error(payload) -> str:
     message = " ".join(parts).strip()
     if not message:
         return ""
-    auth_hint = any(hint in message.lower() for hint in _AUTH_FAILURE_HINTS)
+    # 逐字段匹配鉴权语义，不能把不同字段拼成人为短语（如 access + key）。
+    auth_hint = any(hint in text.lower() for text in parts for hint in _AUTH_FAILURE_HINTS)
     if not auth_hint:
         return ""
     if payload.get("success") is False or isinstance(payload.get("error"), dict):

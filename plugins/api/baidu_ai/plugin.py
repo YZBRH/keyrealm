@@ -268,10 +268,14 @@ def _oauth_error_detail(payload: Any) -> str:
 def _token_error_text(payload: dict) -> str:
     err = str(payload.get("error") or "")
     desc = str(payload.get("error_description") or "")
-    low = f"{err} {desc}".lower()
-    if "unknown client id" in low or "invalid_client" in low:
+    fields = (err.lower(), desc.lower())
+
+    def _has(*phrases: str) -> bool:
+        return any(phrase in text for text in fields for phrase in phrases)
+
+    if _has("unknown client id", "invalid_client"):
         return "API Key 不正确或已被禁用"
-    if "client authentication failed" in low:
+    if _has("client authentication failed"):
         return "Secret Key 不正确"
     return f"鉴权失败：{desc or err or '未知原因'}"
 

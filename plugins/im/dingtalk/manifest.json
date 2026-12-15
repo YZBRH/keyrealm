@@ -1,6 +1,6 @@
 {
   "name": "钉钉",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "credential_type": "im_dingtalk",
   "author": "Keyrealm",
   "description": "验证钉钉：企业内部应用（App Key / App Secret）或自定义群机器人 Webhook 密钥",

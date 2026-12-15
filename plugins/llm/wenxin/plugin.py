@@ -345,16 +345,21 @@ def quota_probe(data: dict) -> Optional[dict]:
                 )
         except httpx.HTTPError:
             return quota_unknown()  # 网络问题不构成欠费结论
+        if resp.status_code >= 500:
+            continue  # 5xx 是服务端故障，不据此判欠费或可用
         payload = safe_json(resp)
         if not isinstance(payload, dict):
             continue
-        if "result" in payload:
+        if "result" in payload and 200 <= resp.status_code < 300:
             return quota_ok()
         code = payload.get("error_code")
         message = str(payload.get("error_msg") or "")
-        # 仅欠费字符串码及相关文案触发欠费结论。
-        haystack = f"{code} {message}".lower()
-        if any(t in haystack for t in _INSUFFICIENT_TEXT_CODES) or is_insufficient_balance(haystack):
+        # 仅欠费字符串码及相关文案触发欠费结论；逐字段匹配，不跨字段拼接。
+        code_text = str(code or "").lower()
+        message_text = message.lower()
+        texts = (code_text, message_text)
+        if (any(t in text for text in texts for t in _INSUFFICIENT_TEXT_CODES)
+                or any(is_insufficient_balance(text) for text in texts if text)):
             return quota_insufficient()
         # 其余（模型不可用 / 限流 / 参数错误）不下欠费结论，换下一个候选
     return quota_unknown()  # 候选耗尽仍无法判断时返回未知状态
