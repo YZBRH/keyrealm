@@ -34,6 +34,7 @@ from backend.plugin_sdk import (
     VerifyResult,
     body_snippet,
     guarded,
+    json_any,
     log,
     mask_secret,
     proxy,
@@ -171,14 +172,32 @@ _CREDENTIAL_REJECT_RE = re.compile(
 )
 
 
-def _credential_rejected_evidence(code: str, message: str) -> bool:
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的字符串值（对象 / 数组 / 顶层字符串）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
+def _credential_rejected_evidence(code: str, message: str = "", payload=None) -> bool:
     """判断 401/403 响应体是否给出「凭据无效」的明确证据。
 
     401/403 也可能只是权限不足或网关策略拦截（Key 未必无效），此时不能判 invalid。
+    已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配，不跨字段拼接。
     """
     if code in (CODE_BAD_KEY, "401", "403"):
         return True
-    return bool(_CREDENTIAL_REJECT_RE.search(message or ""))
+    texts = [message or ""]
+    if isinstance(payload, (dict, list, str)):
+        texts.extend(_collect_strings(payload))
+    return any(_CREDENTIAL_REJECT_RE.search(text or "") for text in texts)
 
 
 def _http_status_error(resp, detail: str, subject: str) -> VerifyResult:
@@ -211,7 +230,8 @@ def _verify_skill(data: dict, api_key: str) -> VerifyResult:
     with _legacy_client() as client:
         resp = client.get(_base_url(data) + QUOTE_PATH, params=_quote_params(data))
 
-    payload = safe_json(resp) or {}
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else {}
     result = _result_of(payload)
     code = str(result.get("code", "")).strip()
     message = str(result.get("msg") or "").strip()
@@ -220,7 +240,7 @@ def _verify_skill(data: dict, api_key: str) -> VerifyResult:
     # HTTP 状态码优先：非 2xx 的响应体即使带 result.code==0 也不能说明 Key 有效。
     if not (200 <= resp.status_code < 300):
         if resp.status_code in (401, 403):
-            if _credential_rejected_evidence(code, message):
+            if _credential_rejected_evidence(code, message, raw_payload):
                 return VerifyResult(
                     status="invalid",
                     message=f"GS_API_KEY 无效或不被接受（HTTP {resp.status_code}）",

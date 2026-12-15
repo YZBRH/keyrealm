@@ -32,8 +32,8 @@ from backend.plugin_sdk import (
     VerifyResult,
     body_snippet,
     guarded,
+    json_any,
     make_client,
-    safe_json,
     timeout,
 )
 
@@ -134,16 +134,34 @@ def _expected_shape(payload) -> bool:
     return isinstance(payload, dict) and any(key in payload for key in _EXPECTED_KEYS)
 
 
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的字符串值（对象 / 数组 / 顶层字符串）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
 def _auth_failed(payload, code: int | None, detail: str) -> bool:
-    """4xx / 401 / 403 是否带明确的登录态失效证据（而非 WAF / 代理页）。"""
+    """4xx / 401 / 403 是否带明确的登录态失效证据（而非 WAF / 代理页）。
+
+    已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配，不跨字段拼接。
+    """
     if code == CODE_SESSION_EXPIRED:
         return True
-    if isinstance(payload, dict):
-        text = str(payload.get("errmsg") or payload.get("err_msg") or "").lower()
-    else:
-        text = ""
-    text = f"{text} {detail or ''}".lower()
-    return any(mark in text for mark in _AUTH_FAIL_MARKS)
+    if not isinstance(payload, (dict, list, str)):
+        return False
+    return any(
+        mark in text.lower()
+        for text in _collect_strings(payload)
+        for mark in _AUTH_FAIL_MARKS
+    )
 
 
 def _fmt_ms(value) -> str:
@@ -176,7 +194,8 @@ def verify(data) -> VerifyResult:
     except httpx.HTTPError as exc:
         return VerifyResult(status="error", message=f"网络请求失败（{type(exc).__name__}）")
 
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     status = resp.status_code
     if status >= 500:
         return VerifyResult(
@@ -185,7 +204,7 @@ def verify(data) -> VerifyResult:
         )
     if status != 200:
         code, detail = _biz_error(payload)
-        if status in (401, 403) and _auth_failed(payload, code, detail):
+        if status in (401, 403) and _auth_failed(raw_payload, code, detail):
             return VerifyResult(
                 status="invalid",
                 message=f"登录态已失效（HTTP {status}，请在微信里重新登录 Bot）",
@@ -503,13 +522,14 @@ def _run_messages(token: str, params: dict) -> dict:
     except httpx.HTTPError as exc:
         return {"ok": False, "error": f"网络请求失败（{type(exc).__name__}）"}
 
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     status = resp.status_code
     if status >= 500:
         return {"ok": False, "error": f"微信服务端错误（HTTP {status}），无法拉取消息"}
     if status != 200:
         code, detail = _biz_error(payload)
-        if status in (401, 403) and _auth_failed(payload, code, detail):
+        if status in (401, 403) and _auth_failed(raw_payload, code, detail):
             return {"ok": False, "error": "登录态已失效（请在微信里重新登录 Bot）"}
         return {"ok": False, "error": f"HTTP {status}：{body_snippet(resp)}"}
     if not _expected_shape(payload):

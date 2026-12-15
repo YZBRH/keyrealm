@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
+from backend.plugin_sdk import VerifyResult, body_snippet, guarded, json_any, make_client, safe_json
 from llm_common import make_quota_probe, plausible_amount
 from llm_protocols import chat_completion, fetch_models, chat_completion_stream, resolve_chat_model
 
@@ -79,8 +79,11 @@ def _collect_strings(value) -> list[str]:
 
 
 def _invalid_key_evidence(payload) -> bool:
-    """401/403 响应体是否明确指向 API Key 无效（逐个字符串值独立匹配，不跨字段拼接）。"""
-    if not isinstance(payload, dict):
+    """401/403 响应体是否明确指向 API Key 无效（逐个字符串值独立匹配，不跨字段拼接）。
+
+    接受任意已解析 JSON 顶层值（对象 / 数组 / 顶层字符串）；非 JSON 不参与判定。
+    """
+    if not isinstance(payload, (dict, list, str)):
         return False
     texts = [text.lower() for text in _collect_strings(payload)]
     return any(marker in text for text in texts for marker in _INVALID_KEY_MARKERS)
@@ -111,7 +114,8 @@ def _probe_auth_key(base_url: str, api_key: str) -> VerifyResult:
     with make_client() as client:
         resp = client.get(url, headers={"Authorization": f"Bearer {api_key}"})
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     snippet = body_snippet(resp)
     # 5xx 一律服务端故障，不据此判 valid/invalid。
     if 500 <= status <= 599:
@@ -143,7 +147,7 @@ def _probe_auth_key(base_url: str, api_key: str) -> VerifyResult:
     if status in (401, 403):
         # 401/403 都可能是 WAF / 代理 / 来源限制，只有正文给出明确凭据无效证据时
         # 才判 invalid（HTML 403、空 401 或泛化 JSON 一律判 error）。
-        if _invalid_key_evidence(payload):
+        if _invalid_key_evidence(raw_payload):
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理")

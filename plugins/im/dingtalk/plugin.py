@@ -51,6 +51,7 @@ from backend.plugin_sdk import (
     log,
     make_client,
     mask_secret,
+    json_any,
     safe_json,
 )
 
@@ -226,6 +227,20 @@ def _invalid_credentials(detail, code=None) -> bool:
     return any(marker in text for marker in _INVALID_AUTH_MARKERS)
 
 
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的字符串值（对象 / 数组 / 顶层字符串）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
 def _token_failure(status: int, payload, snippet: str = "") -> VerifyResult:
     """换 token 失败时的统一判定。
 
@@ -234,7 +249,11 @@ def _token_failure(status: int, payload, snippet: str = "") -> VerifyResult:
     更可能来自 WAF / 代理，因此没有明确 errcode 时一律 ``error``。
     """
     code = (payload or {}).get("code") if isinstance(payload, dict) else None
-    detail = _redact_tokens(_error_detail(payload) or snippet)
+    if isinstance(payload, (dict, list, str)):
+        fallback = " ".join(_collect_strings(payload))
+    else:
+        fallback = snippet
+    detail = _redact_tokens(_error_detail(payload) or fallback)
     if status in (400, 401, 403) and _invalid_credentials(detail, code):
         return VerifyResult(
             status="invalid",
@@ -275,10 +294,11 @@ def _gettoken_raw(app_key: str, app_secret: str):
         return None, None, _safe_request_error(exc)
 
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     if status >= 500:
         # 旧版端点也用 5xx 表达服务端故障，即使 JSON 里带 errmsg 也不是密钥问题
-        return None, None, _token_failure(status, payload, body_snippet(resp))
+        return None, None, _token_failure(status, raw_payload, body_snippet(resp))
     if isinstance(payload, dict):
         errcode = _errcode(payload)
         token = str(payload.get("access_token") or "").strip()
@@ -291,9 +311,9 @@ def _gettoken_raw(app_key: str, app_secret: str):
             # 旧版业务错误走 HTTP 200：明确是 appkey/appsecret 才判无效
             if status in (200, 400, 401) and _invalid_credentials(detail, payload.get("code")):
                 return None, None, VerifyResult(status="invalid", message=f"凭证无效: {detail}")
-            return None, None, _token_failure(status, payload, body_snippet(resp))
+            return None, None, _token_failure(status, raw_payload, body_snippet(resp))
     if status in (400, 401):
-        return None, None, _token_failure(status, payload, body_snippet(resp))
+        return None, None, _token_failure(status, raw_payload, body_snippet(resp))
     return None, None, _unconfirmed(status, body_snippet(resp))
 
 
@@ -315,7 +335,8 @@ def _request_token(app_key: str, app_secret: str):
         return _gettoken_raw(app_key, app_secret)
 
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     if status == 200:
         if isinstance(payload, dict) and payload.get("accessToken"):
             token = str(payload.get("accessToken") or "").strip()
@@ -326,21 +347,21 @@ def _request_token(app_key: str, app_secret: str):
             code_bad = "code" in payload and _int_code(payload.get("code")) != 0
             if errcode_bad or code_bad or not token:
                 # 响应体含 accessToken，失败消息不得回显，故不传 body_snippet
-                return None, None, _token_failure(status, payload, "")
+                return None, None, _token_failure(status, raw_payload, "")
             expires = payload.get("expireIn")
             if expires is None:
                 expires = payload.get("expires_in")
             return token, expires, None
         # 200 却没有 accessToken：不猜密钥是否失效，交给统一失败判定（通常为 error）
-        return None, None, _token_failure(status, payload, body_snippet(resp))
+        return None, None, _token_failure(status, raw_payload, body_snippet(resp))
     if status in (404, 405):
         return _gettoken_raw(app_key, app_secret)
     if status >= 500:
         # 5xx 是服务端故障，不得据此判 invalid，也不回退旧版掩盖问题
-        return None, None, _token_failure(status, payload, body_snippet(resp))
+        return None, None, _token_failure(status, raw_payload, body_snippet(resp))
     # 其余 4xx（400/401 未明确指向 appkey/appsecret、403 IP 白名单/风控、429 限流）
     # 一律拿不准 → error
-    return None, None, _token_failure(status, payload, body_snippet(resp))
+    return None, None, _token_failure(status, raw_payload, body_snippet(resp))
 
 
 def _gettoken(app_key: str, app_secret: str) -> VerifyResult:

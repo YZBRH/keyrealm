@@ -24,9 +24,9 @@ from backend.plugin_sdk import (
     VerifyResult,
     body_snippet,
     guarded,
+    json_any,
     log_debug,
     make_client,
-    safe_json,
 )
 
 NAME = "TikHub"
@@ -95,12 +95,17 @@ def _as_float(value: Any) -> float | None:
     return result
 
 
-def _payload_text(payload: Any, resp) -> str:
-    """递归提取响应体里的字符串值（含嵌套 dict/list），供关键字判定。
+def _looks_like_html(text: str) -> bool:
+    stripped = text.lstrip().lower()
+    return stripped.startswith("<") and ">" in stripped
+
+
+def _payload_texts(payload: Any, resp) -> list[str]:
+    """递归提取已解析 JSON 里的字符串值（逐值小写），供关键字判定。
 
     只看字符串**值**、不看键名：``{"permission": false}`` 里的键 ``permission``
     不是「权限语义」证据，不能据此判 restricted。原始正文仅在响应不是可解析
-    JSON（HTML / 空体 / 纯文本）时作为兜底拼接。
+    JSON（HTML / 空体 / 纯文本）时作为兜底；HTML 页面文本不作为 JSON 证据。
     """
     parts: list[str] = []
 
@@ -113,15 +118,24 @@ def _payload_text(payload: Any, resp) -> str:
         elif isinstance(node, list):
             for value in node:
                 walk(value, depth + 1)
-        elif isinstance(node, str):
-            parts.append(node)
+        elif isinstance(node, str) and not _looks_like_html(node):
+            parts.append(node.lower())
 
-    walk(payload)
-    if not isinstance(payload, dict) or not payload:
-        snippet = body_snippet(resp)
-        if snippet:
-            parts.append(snippet)
-    return " ".join(parts).lower()
+    if isinstance(payload, dict) and payload:
+        walk(payload)
+        return parts
+    if isinstance(payload, list) and payload:
+        walk(payload)
+        return parts
+    if isinstance(payload, str) and payload.strip():
+        walk(payload)
+        return parts
+    snippet = body_snippet(resp)
+    return [snippet.lower()] if snippet else []
+
+
+def _strings_have_hint(texts: list[str], hints) -> bool:
+    return any(hint in text for text in texts for hint in hints)
 
 
 def _looks_like_invalid_key(text: str) -> bool:
@@ -147,12 +161,22 @@ def _has_error_fields(payload: Any) -> bool:
     return any(payload.get(key) not in (None, "", [], {}) for key in _ERROR_FIELDS)
 
 
+def _has_json_error_shape(payload: Any) -> bool:
+    """可解析且非空的 JSON 错误体（对象需带错误字段；数组 / 字符串非空即可）。"""
+    if isinstance(payload, dict):
+        return _has_error_fields(payload)
+    if isinstance(payload, list):
+        return bool(payload)
+    if isinstance(payload, str):
+        return bool(payload.strip())
+    return False
+
+
 def _is_insufficient_balance(code: int | None, payload: Any, resp) -> bool:
     """402 或响应文案明确表示余额不足 / 欠费。"""
     if code == 402:
         return True
-    text = _payload_text(payload, resp)
-    return any(hint in text for hint in _INSUFFICIENT_BALANCE_HINTS)
+    return _strings_have_hint(_payload_texts(payload, resp), _INSUFFICIENT_BALANCE_HINTS)
 
 
 def _insufficient_balance_result(payload: Any, label: str) -> VerifyResult:
@@ -190,9 +214,9 @@ def _failure(code: int, payload: Any, resp, source: str) -> VerifyResult:
     """按状态码 / 业务码分层判定：明确鉴权失败才 invalid，权限受限判 restricted，
     两者都无证据时 error（不把 403 一律当权限受限）。"""
     label = f"{source} {code}"
-    text = _payload_text(payload, resp)
+    texts = _payload_texts(payload, resp)
     if code == 403:
-        if not _has_error_fields(payload):
+        if not _has_json_error_shape(payload):
             return VerifyResult(
                 status="error",
                 message=f"无法确认凭证状态（{label}）：响应不是可解析的 JSON 错误体"
@@ -200,9 +224,9 @@ def _failure(code: int, payload: Any, resp, source: str) -> VerifyResult:
             )
         # 权限 / 作用域语义优先于 invalid（与操作层 _action_error 一致）：
         # 「token is invalid or insufficient scope」应判 restricted，不是 invalid。
-        if _looks_like_permission(text):
+        if _strings_have_hint(texts, _PERMISSION_HINTS):
             return VerifyResult(status="restricted", message=f"凭据已认证但权限受限（{label}）")
-        if _looks_like_invalid_key(text):
+        if _strings_have_hint(texts, _INVALID_KEY_HINTS):
             return VerifyResult(status="invalid", message=f"凭证无效（{label}）")
         # 错误体未点名权限或密钥失效证据时无法归因，不能推断为 restricted。
         return VerifyResult(
@@ -212,15 +236,15 @@ def _failure(code: int, payload: Any, resp, source: str) -> VerifyResult:
     if code == 401:
         # 与 403 同口径：只有可解析的非空 JSON 错误体才有资格区分
         # 「权限受限 / 密钥无效」；HTML / 空体 / 非 JSON 可能是 WAF / 门户拦截。
-        if not _has_error_fields(payload):
+        if not _has_json_error_shape(payload):
             return VerifyResult(
                 status="error",
                 message=f"无法确认凭证状态（{label}）：响应不是可解析的 JSON 错误体"
                         "（可能被 WAF/门户拦截）",
             )
-        if _looks_like_permission(text):
+        if _strings_have_hint(texts, _PERMISSION_HINTS):
             return VerifyResult(status="restricted", message=f"凭据已认证但权限受限（{label}）")
-        if _looks_like_invalid_key(text):
+        if _strings_have_hint(texts, _INVALID_KEY_HINTS):
             return VerifyResult(status="invalid", message=f"凭证无效（{label}）")
         return VerifyResult(status="error", message=f"无法确认凭证状态（{label}）")
     snippet = body_snippet(resp)
@@ -253,7 +277,8 @@ def _verify_tikhub(base_url: str, api_key: str) -> VerifyResult:
     with make_client() as client:
         resp = client.get(url, headers={"Authorization": f"Bearer {api_key}"})
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
 
     if status == 200:
         code = _business_code(payload)
@@ -273,11 +298,11 @@ def _verify_tikhub(base_url: str, api_key: str) -> VerifyResult:
                 message=message,
                 account_info=_account_info(payload),
             )
-        if _is_insufficient_balance(code, payload, resp):
+        if _is_insufficient_balance(code, raw_payload, resp):
             return _insufficient_balance_result(
                 payload, f"业务码 {code}" if code is not None else "响应提示欠费")
         if code in (401, 403):
-            return _failure(code, payload, resp, "业务码")
+            return _failure(code, raw_payload, resp, "业务码")
         snippet = body_snippet(resp)
         detail = f"（业务码 {code}）" if code is not None else ""
         message = f"接口返回异常{detail}"
@@ -285,10 +310,10 @@ def _verify_tikhub(base_url: str, api_key: str) -> VerifyResult:
             message = f"{message}: {snippet}"
         return VerifyResult(status="error", message=message)
 
-    if status == 402 or _is_insufficient_balance(None, payload, resp):
+    if status == 402 or _is_insufficient_balance(None, raw_payload, resp):
         return _insufficient_balance_result(payload, f"HTTP {status}")
     if status in (401, 403):
-        return _failure(status, payload, resp, "HTTP")
+        return _failure(status, raw_payload, resp, "HTTP")
     snippet = body_snippet(resp)
     message = f"无法确认凭证状态（HTTP {status}）"
     if snippet:
@@ -374,21 +399,21 @@ def _request(base_url: str, api_key: str, path: str, params: dict) -> Any:
 
 
 def _action_error(status: int, payload: Any, resp) -> dict:
-    text = _payload_text(payload, resp)
+    texts = _payload_texts(payload, resp)
     if status == 402 or _is_insufficient_balance(None, payload, resp):
         return {"ok": False,
                 "error": f"账户余额不足（欠费，HTTP {status}），请充值后重试"}
     if status in (401, 403):
         # 与 verify 同口径：401/403 都先要求可解析的非空 JSON 错误体，
         # 否则无法区分「权限受限 / 密钥无效」，只能报无法确认。
-        if not _has_error_fields(payload):
+        if not _has_json_error_shape(payload):
             return {"ok": False,
                     "error": f"无法确认（HTTP {status}）：响应不是可解析的 JSON 错误体"
                              "（可能被 WAF/门户拦截）"}
         # 权限 / 作用域语义优先于 invalid：同时命中时按权限不足处理。
-        if _looks_like_permission(text):
+        if _strings_have_hint(texts, _PERMISSION_HINTS):
             return {"ok": False, "error": f"权限不足或作用域受限（HTTP {status}）"}
-        if _looks_like_invalid_key(text):
+        if _strings_have_hint(texts, _INVALID_KEY_HINTS):
             return {"ok": False, "error": f"鉴权失败：API Key 无效（HTTP {status}）"}
         if status == 403:
             # 与 verify 一致：错误体未点名权限或密钥失效证据时无法归因，报 error。
@@ -531,9 +556,10 @@ def _format_aweme(aweme: dict) -> str:
 def _run_user_info(api_key: str, base_url: str) -> dict:
     resp = _request(base_url, api_key, USER_INFO_PATH, {})
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     if status != 200:
-        return _action_error(status, payload, resp)
+        return _action_error(status, raw_payload, resp)
     code = _business_code(payload)
     if code != 200:
         return {"ok": False, "error": f"查询失败：{_business_error_message(payload)}"}
@@ -549,9 +575,10 @@ def _run_video_detail(api_key: str, base_url: str, target: str) -> dict:
         params = {"aweme_id": target}
     resp = _request(base_url, api_key, path, params)
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     if status != 200:
-        return _action_error(status, payload, resp)
+        return _action_error(status, raw_payload, resp)
     code = _business_code(payload)
     if code != 200:
         return {"ok": False, "error": f"查询失败：{_business_error_message(payload)}"}

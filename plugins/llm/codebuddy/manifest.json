@@ -1,6 +1,6 @@
 {
   "name": "腾讯 CodeBuddy",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "credential_type": "llm_codebuddy",
   "author": "Keyrealm",
   "description": "验证 腾讯 CodeBuddy 客户端登录态有效性",

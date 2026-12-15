@@ -21,7 +21,7 @@ from typing import Any, Optional
 
 import httpx
 
-from backend.plugin_sdk import VerifyResult, body_snippet, log, make_client, safe_json, timeout
+from backend.plugin_sdk import VerifyResult, body_snippet, json_any, log, make_client, safe_json, timeout
 
 # 欠费/余额不足判定关键字（出现在错误正文中）
 _INSUFFICIENT_BALANCE_KEYWORDS = (
@@ -820,7 +820,8 @@ def probe_openai_responses(base_url: str, api_key: str, model: str,
     with make_client() as client:
         resp = _request_with_retry(client, "POST", url, headers=headers, json=body)
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     snippet = body_snippet(resp)
     # 5xx = 服务端故障，不能据此判 valid/invalid（也不能被欠费关键字带偏）。
     if 500 <= status <= 599:
@@ -842,7 +843,7 @@ def probe_openai_responses(base_url: str, api_key: str, model: str,
         return VerifyResult(status="valid", message="凭证有效，但无可用订阅/套餐")
     if status in (401, 403):
         # 裸 401/403 更可能来自 WAF/代理；有明确鉴权证据才判 invalid。
-        if _credential_invalid_evidence(payload, snippet):
+        if _credential_invalid_evidence(raw_payload, snippet):
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")
@@ -1006,17 +1007,17 @@ def _collect_json_strings(value) -> list[str]:
 def _credential_invalid_evidence(payload, snippet: str) -> bool:
     """4xx 响应体是否**明确**指向凭据无效。
 
-    - 可解析的 JSON：递归收集其中所有字符串值（含顶层 ``error`` 字符串、嵌套
-      list/dict 内的错误码与文案），**逐个字符串值独立匹配**机器可读错误码 / 明确点名
-      API Key 的文案，不跨字段拼接（避免 ``{"error":"invalid","field":"api key"}``
-      拼出 ``invalid api key``）；泛化的 ``unauthorized`` / ``unauthenticated`` 等自然语言
-      不算证据；
+    - 可解析的 JSON（对象 / 数组 / 顶层字符串）：递归收集其中所有字符串值，
+      **逐个字符串值独立匹配**机器可读错误码 / 明确点名 API Key 的文案，不跨字段拼接
+      （避免 ``{"error":"invalid","field":"api key"}`` 或 ``["invalid","api key"]``
+      拼出 ``invalid api key``）；解析后的字符串值也覆盖原始 JSON 里的 Unicode 转义；
+      泛化的 ``unauthorized`` / ``unauthenticated`` 等自然语言不算证据；
     - 非 JSON（HTML / 纯文本）：只接受 ``invalid_api_key`` / ``invalid_client`` 这类
       不可能出现在普通 WAF 页面上的短语。
 
     空正文、只有状态码的裸 401/403 一律**不算**证据，交由调用方判 error。
     """
-    if isinstance(payload, (dict, list)):
+    if isinstance(payload, (dict, list, str)):
         texts = [text.lower() for text in _collect_json_strings(payload)]
         return any(
             marker in text
@@ -1104,7 +1105,8 @@ def _business_auth_error(payload) -> str:
 def _interpret_simple(resp: httpx.Response) -> VerifyResult:
     """简单 GET 探针（models 类）的通用判定。"""
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     snippet = body_snippet(resp)
     if status == 200:
         auth_error = _business_auth_error(payload)
@@ -1141,7 +1143,7 @@ def _interpret_simple(resp: httpx.Response) -> VerifyResult:
         # **裸 401/403 不能判 invalid**：WAF / 反向代理 / 上游故障都会回这两个码。
         # 只有响应体明确指向凭据无效（invalid_api_key / invalid_client / invalid_token
         # 等机器可读码）才是 invalid；泛化的 unauthorized 等文案认不出，归 error。
-        if _credential_invalid_evidence(payload, snippet):
+        if _credential_invalid_evidence(raw_payload, snippet):
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")
@@ -1194,7 +1196,8 @@ def _error_code(payload) -> str:
 def _interpret_chat(resp: httpx.Response) -> VerifyResult:
     """chat 探针判定：额外识别 429 余额不足（欠费）与速率限制。"""
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     snippet = body_snippet(resp)
     if status == 200:
         auth_error = _business_auth_error(payload)
@@ -1223,7 +1226,7 @@ def _interpret_chat(resp: httpx.Response) -> VerifyResult:
     if status == 400 and code in _REQUEST_LEVEL_CODES:
         return VerifyResult(status="valid", message=f"凭证有效，但请求被拒（{code}）：{snippet}")
     if status == 400 and (_is_auth_failure_text(snippet)
-                          or _credential_invalid_evidence(payload, snippet)):
+                          or _credential_invalid_evidence(raw_payload, snippet)):
         # 与 `_interpret_simple` 同一套 400 鉴权文案（兼容接口 / 百度千帆等）。
         return VerifyResult(
             status="invalid",
@@ -1236,7 +1239,7 @@ def _interpret_chat(resp: httpx.Response) -> VerifyResult:
         # 裸 401/403 一律 error（WAF / 代理 / 上游故障都可能）。
         if is_insufficient_balance(body_snippet(resp)):
             return VerifyResult(status="valid", message="凭证有效，但账户欠费或无可用额度")
-        if _credential_invalid_evidence(payload, snippet):
+        if _credential_invalid_evidence(raw_payload, snippet):
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")

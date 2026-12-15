@@ -1,6 +1,6 @@
 {
   "name": "OKX",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "credential_type": "exchange_okx",
   "author": "Keyrealm",
   "description": "验证 OKX API Key / Secret / Passphrase 有效性",

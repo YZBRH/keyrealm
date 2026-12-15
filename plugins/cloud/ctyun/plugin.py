@@ -148,23 +148,22 @@ def _redact(text: str, *secrets: str) -> str:
 
 
 def _parse_json_body(body_text: str):
-    """把响应文本解析成 dict；不是 JSON / 顶层非 dict 时返回 None。
+    """把响应文本解析成任意顶层 JSON 值；不是 JSON 时返回 None。
 
     单独写一个而不是直接用 ``plugin_sdk.safe_json``：那个要的是 httpx 响应对象，
     而 ``interpret()`` 这一路的入参是已经读出来的文本。
     """
     try:
-        parsed = json.loads(body_text) if (body_text or "").strip() else None
+        return json.loads(body_text) if (body_text or "").strip() else None
     except (ValueError, TypeError):
         return None
-    return parsed if isinstance(parsed, dict) else None
 
 
-def _parse_error_payload(body_text: str) -> dict | None:
-    """把 401/403 的响应体解析成「字段名 → 文本」映射；不是结构化错误体时返回 None。
+def _parse_error_payload(body_text: str):
+    """把 401/403 的响应体解析成结构化错误体；不是结构化错误体时返回 None。
 
     只认两类：
-      * JSON 顶层 dict（EOP 网关的真实形态）；
+      * JSON（顶层对象 / 数组 / 字符串，EOP 网关的真实形态是对象）；
       * 根元素属于 ``_XML_ERROR_ROOTS`` 的 XML 错误信封。
 
     空体、纯文本、HTML 门户页 / 代理拦截页一律返回 None。**这一点是本轮修复的核心**：
@@ -176,7 +175,9 @@ def _parse_error_payload(body_text: str) -> dict | None:
     if not text:
         return None
     payload = _parse_json_body(text)
-    if isinstance(payload, dict):
+    if isinstance(payload, (dict, list, str)):
+        if isinstance(payload, str) and not payload.strip():
+            return None
         return payload
     try:
         root = ET.fromstring(text)
@@ -196,10 +197,12 @@ def _parse_error_payload(body_text: str) -> dict | None:
     return fields
 
 
-def _payload_codes(payload: dict) -> set[str]:
+def _payload_codes(payload) -> set[str]:
     """从错误体里收集错误码（归一化：去下划线、大写、剥掉 ``CTAPI`` 前缀）。"""
     codes: set[str] = set()
-    for key, value in (payload or {}).items():
+    if not isinstance(payload, dict):
+        return codes
+    for key, value in payload.items():
         if str(key).lower() not in _CODE_FIELDS:
             continue
         text = str(value or "").strip().upper().replace("_", "").replace("-", "")
@@ -210,9 +213,31 @@ def _payload_codes(payload: dict) -> set[str]:
     return codes
 
 
-def _payload_blob(payload: dict) -> str:
-    """错误体所有字段值拼成一段小写文本，用于匹配厂商原话。"""
-    return " ".join(str(value) for value in (payload or {}).values()).lower()
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON / 错误体中的字符串值（逐值小写）。"""
+    out: list[str] = []
+
+    def walk(node, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            for item in node.values():
+                walk(item, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, depth + 1)
+        elif isinstance(node, str):
+            out.append(node.lower())
+
+    walk(value)
+    return out
+
+
+def _payload_texts(payload) -> list[str]:
+    """错误体里的字符串值列表；逐值独立匹配，不跨字段拼接出人为短语。"""
+    if isinstance(payload, dict):
+        return _collect_strings(list(payload.values()))
+    return _collect_strings(payload)
 
 
 def _probe(ak: str, sk: str):
@@ -247,8 +272,8 @@ def _credential_fault(status_code: int, body_text: str) -> bool:
         return False
     if _payload_codes(payload) & _INVALID_EOP_CODES:
         return True
-    blob = _payload_blob(payload)
-    return any(hint in blob for hint in _INVALID_HINTS)
+    texts = _payload_texts(payload)
+    return any(hint in text for text in texts for hint in _INVALID_HINTS)
 
 
 def _permission_fault(status_code: int, body_text: str) -> bool:
@@ -265,8 +290,8 @@ def _permission_fault(status_code: int, body_text: str) -> bool:
         return False
     if _payload_codes(payload) & _PERMISSION_CODES:
         return True
-    blob = _payload_blob(payload)
-    return any(hint in blob for hint in _PERMISSION_HINTS)
+    texts = _payload_texts(payload)
+    return any(hint in text for text in texts for hint in _PERMISSION_HINTS)
 
 
 def _classify(status_code: int, body_text: str, ak: str, sk: str) -> tuple[str, str]:

@@ -42,7 +42,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Optional
+from typing import Any, Optional
 
 
 @dataclass
@@ -509,6 +509,14 @@ def safe_json(response: httpx.Response) -> Optional[dict]:
     except Exception:
         return None
     return data if isinstance(data, dict) else None
+
+
+def json_any(response: httpx.Response) -> Any:
+    """响应体解析为任意顶层 JSON 值（对象 / 数组 / 字符串等）；非 JSON 返回 None。"""
+    try:
+        return response.json()
+    except Exception:
+        return None
 
 
 def body_snippet(response: httpx.Response) -> str:

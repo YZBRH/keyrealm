@@ -19,8 +19,8 @@ from backend.plugin_sdk import (
     body_snippet,
     first_list,
     guarded,
+    json_any,
     make_client,
-    safe_json,
 )
 
 NAME = "字节扣子 Coze"
@@ -110,12 +110,20 @@ _RESTRICTED_HINTS = (
 )
 
 
-def _json_text(payload) -> str:
-    """把 JSON 里的字符串值拼成小写文本（只看 JSON，不看可能被 WAF 注入的原始正文）。"""
+def _looks_like_html(text: str) -> bool:
+    stripped = text.lstrip().lower()
+    return stripped.startswith("<") and ">" in stripped
+
+
+def _json_strings(payload) -> list[str]:
+    """递归收集已解析 JSON 结构中的字符串值（对象 / 数组 / 顶层字符串），逐值小写。
+
+    HTML 页面文本不算 JSON 证据（兼容代理/门户页返回的 HTML 字符串）。
+    """
     pieces: list[str] = []
 
     def walk(node, depth: int = 0) -> None:
-        if depth > 3:
+        if depth > 8:
             return
         if isinstance(node, dict):
             for value in node.values():
@@ -123,23 +131,34 @@ def _json_text(payload) -> str:
         elif isinstance(node, list):
             for value in node:
                 walk(value, depth + 1)
-        elif isinstance(node, str):
+        elif isinstance(node, str) and not _looks_like_html(node):
             pieces.append(node.lower())
 
     walk(payload)
-    return " ".join(pieces)
+    return pieces
 
 
 def _json_has_hint(payload, hints) -> bool:
-    text = _json_text(payload)
-    return any(hint in text for hint in hints)
+    """逐字符串值独立匹配，不跨字段拼接出人为短语。"""
+    return any(hint in text for text in _json_strings(payload) for hint in hints)
+
+
+def _json_error_shape(payload) -> bool:
+    """可解析且非空的 JSON 错误体（对象 / 数组 / 顶层字符串）。"""
+    if isinstance(payload, dict):
+        return bool(payload)
+    if isinstance(payload, list):
+        return bool(payload)
+    if isinstance(payload, str):
+        return bool(payload.strip()) and not _looks_like_html(payload)
+    return False
 
 
 def _http_error_message(status: int, payload) -> str:
     """非 2xx 的操作错误文案；403 需要区分「密钥失效 / 权限不足 / 无法确认」。"""
     if status != 403:
         return f"查询失败（HTTP {status}）"
-    if not isinstance(payload, dict) or not payload:
+    if not _json_error_shape(payload):
         return "查询失败（HTTP 403）：响应不是可解析的 JSON 错误体，可能被 WAF/门户拦截"
     # 权限 / 作用域语义优先于 invalid：诸如「token is invalid or insufficient scope」
     # 同时命中两边，但语义是权限不足，不能误报成密钥失效。
@@ -155,7 +174,8 @@ def _verify_coze(base_url: str, api_key: str) -> VerifyResult:
     with make_client() as client:
         resp = client.get(url, headers={"Authorization": f"Bearer {api_key}"})
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
 
     # 判定以 HTTP 状态优先：非 2xx 绝不判 valid。401 是明确的未认证；
     # 403 必须拿到可解析的非空 JSON 错误体，才有资格区分「密钥失效 / 权限不足」，
@@ -164,7 +184,7 @@ def _verify_coze(base_url: str, api_key: str) -> VerifyResult:
         if status == 401:
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
         if status == 403:
-            if not isinstance(payload, dict) or not payload:
+            if not _json_error_shape(raw_payload):
                 return VerifyResult(
                     status="error",
                     message=(
@@ -174,10 +194,10 @@ def _verify_coze(base_url: str, api_key: str) -> VerifyResult:
                 )
             # 权限 / 作用域语义优先于 invalid（与操作层 _http_error_message 一致）：
             # 「token is invalid or insufficient scope」应判 restricted，不是 invalid。
-            if _json_has_hint(payload, _RESTRICTED_HINTS):
+            if _json_has_hint(raw_payload, _RESTRICTED_HINTS):
                 return VerifyResult(
                     status="restricted", message=f"凭据已认证，但权限不足 (HTTP {status})")
-            if _json_has_hint(payload, _INVALID_KEY_HINTS):
+            if _json_has_hint(raw_payload, _INVALID_KEY_HINTS):
                 return VerifyResult(
                     status="invalid", message=f"凭证无效 (HTTP {status})：密钥被上游拒绝")
             return VerifyResult(
@@ -271,9 +291,10 @@ def _read_payload(resp):
     非 2xx 的 403 与 verify 同口径：只有可解析的非空 JSON 才能区分密钥失效 / 权限不足，
     空体或 HTML 门户页一律提示可能被 WAF/门户拦截。
     """
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
     if not (200 <= resp.status_code < 300):
-        return None, _http_error_message(resp.status_code, payload)
+        return None, _http_error_message(resp.status_code, raw_payload)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     if not isinstance(payload, dict):
         return None, f"响应不是 JSON（HTTP {resp.status_code}）"
     if not _is_success_code(payload.get("code")):

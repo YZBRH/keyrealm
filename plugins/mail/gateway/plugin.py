@@ -235,10 +235,10 @@ _EXPLICIT_JSON_AUTH_MARKS = (
 def _json_auth_rejected(payload) -> bool:
     """解析后的 JSON 是否带明确凭据失效证据（HTML / 纯文本正文不参与判定）。
 
-    各字符串值逐个独立匹配，不跨字段拼接（避免
-    ``{"error":"invalid","field":"token"}`` 拼出 ``invalid token``）。
+    接受任意已解析 JSON 顶层值（对象 / 数组 / 顶层字符串）；各字符串值逐个独立匹配，
+    不跨字段拼接（避免 ``{"error":"invalid","field":"token"}`` 拼出 ``invalid token``）。
     """
-    if not isinstance(payload, (dict, list)):
+    if not isinstance(payload, (dict, list, str)):
         return False
     texts = [text.lower() for text in _collect_json_strings(payload)]
     return any(mark in text for text in texts for mark in _EXPLICIT_JSON_AUTH_MARKS)
@@ -526,7 +526,7 @@ def _verify_laaffic(api_key: str, api_secret: str) -> VerifyResult:
         )
     if status in (401, 403):
         # 401/403 只有 JSON 正文给出明确凭据失效证据才判 invalid；HTML 一律 error。
-        if isinstance(payload, dict) and _json_auth_rejected(payload):
+        if _json_auth_rejected(payload):
             return VerifyResult(
                 status="invalid",
                 message=f"{label} 凭据无效（{reason or detail}）",
@@ -627,10 +627,11 @@ def _verify_buka(api_key: str, api_secret: str) -> VerifyResult:
             message=f"{label} 返回 HTTP {status}，无法判定凭据：{detail}",
         )
     if status in (401, 403):
-        if isinstance(payload, dict) and _json_auth_rejected(payload):
+        if _json_auth_rejected(payload):
+            reason = str(payload.get("reason") or "") if isinstance(payload, dict) else ""
             return VerifyResult(
                 status="invalid",
-                message=f"{label} 凭据无效（{str(payload.get('reason') or '') or detail}）",
+                message=f"{label} 凭据无效（{reason or detail}）",
                 account_info={"vendor": VENDOR_BUKA},
             )
         return VerifyResult(
@@ -868,7 +869,7 @@ def _account_laaffic(api_key: str, api_secret: str) -> dict:
             }
         return {"ok": False, "error": f"{label} 查询失败（HTTP {status}）：{detail}"}
     if status in (401, 403):
-        if isinstance(payload, dict) and _json_auth_rejected(payload):
+        if _json_auth_rejected(payload):
             return {"ok": False, "error": f"{label} 凭据无效（{reason or detail}）"}
         return {
             "ok": False,
@@ -928,8 +929,9 @@ def _account_buka(api_key: str, api_secret: str) -> dict:
             return {"ok": False, "error": f"{label} 凭据无效（{reason or detail}）"}
         return {"ok": False, "error": f"{label} 查询失败（HTTP {status}）：{detail}"}
     if status in (401, 403):
-        if isinstance(payload, dict) and _json_auth_rejected(payload):
-            return {"ok": False, "error": f"{label} 凭据无效（{str(payload.get('reason') or '') or detail}）"}
+        if _json_auth_rejected(payload):
+            reason = str(payload.get("reason") or "") if isinstance(payload, dict) else ""
+            return {"ok": False, "error": f"{label} 凭据无效（{reason or detail}）"}
         return {
             "ok": False,
             "error": f"{label} 请求被拒绝（HTTP {status}），响应无明确凭据失效证据"

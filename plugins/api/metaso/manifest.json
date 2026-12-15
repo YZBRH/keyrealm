@@ -1,6 +1,6 @@
 {
   "name": "秘塔 AI 搜索",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "credential_type": "api_metaso",
   "author": "Keyrealm",
   "description": "验证秘塔 AI 搜索（Metaso）API Key 有效性",

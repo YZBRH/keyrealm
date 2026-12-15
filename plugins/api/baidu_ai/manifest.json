@@ -1,6 +1,6 @@
 {
   "name": "百度 AI 开放平台",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "credential_type": "api_baidu_ai",
   "author": "Keyrealm",
   "description": "验证百度 AI 开放平台 API Key / Secret Key、access_token 或千帆 v2 的 bce-v3 API Key，可浏览人脸库、枚举已开通的产品权限并查看千帆 v2 模型列表",

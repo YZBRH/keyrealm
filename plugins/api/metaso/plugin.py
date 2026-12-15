@@ -22,7 +22,7 @@
 端点、参数名与错误码：``q`` 是搜索参数名（``query`` 会返回「系统内部错误」）；
 ``GET /search`` 返回 405，只支持 POST。
 """
-from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
+from backend.plugin_sdk import VerifyResult, body_snippet, guarded, json_any, make_client, safe_json
 
 NAME = "秘塔 AI 搜索"
 DEFAULT_BASE_URL = "https://metaso.cn/api/v1"
@@ -132,11 +132,43 @@ _AUTH_INVALID_HINTS = (
 )
 
 
+def _collect_json_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的所有字符串值（对象 / 数组 / 顶层字符串），逐值小写。"""
+    out: list[str] = []
+
+    def walk(node, depth: int = 0) -> None:
+        if depth > 8:
+            return
+        if isinstance(node, dict):
+            for item in node.values():
+                walk(item, depth + 1)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, depth + 1)
+        elif isinstance(node, str):
+            out.append(node.lower())
+
+    walk(value)
+    return out
+
+
 def _is_explicit_auth_failure(code, message: str) -> bool:
     if str(code) == str(ERR_INVALID_KEY):
         return True
     text = (message or "").lower()
     return any(hint in text for hint in _AUTH_INVALID_HINTS)
+
+
+def _json_auth_failure(code, payload) -> bool:
+    """已解析 JSON（对象 / 数组 / 顶层字符串）是否带明确鉴权失败证据（逐值匹配）。"""
+    if str(code) == str(ERR_INVALID_KEY):
+        return True
+    if not isinstance(payload, (dict, list, str)):
+        return False
+    return any(
+        _is_explicit_auth_failure(None, text)
+        for text in _collect_json_strings(payload)
+    )
 
 
 def _matches(code, message: str, hints) -> bool:
@@ -234,16 +266,20 @@ def _verify_metaso(base_url: str, api_key: str) -> VerifyResult:
         resp = _post(client, base_url, "/search", api_key, _search_body("hello", 1))
         status = resp.status_code
         snippet = body_snippet(resp)
-        payload = safe_json(resp)
+        raw_payload = json_any(resp)
+        payload = raw_payload if isinstance(raw_payload, dict) else None
 
     # 秘塔的业务错误都裹在 HTTP 200 里，所以非 200 反而是「非预期」。
     # 401/403 只有在可解析 JSON 错误体里明确表达鉴权失败时才判 invalid；
     # HTML / 空体 / 非 JSON（WAF、反向代理）一律无法确认，不能据此否定 Key。
     if status in (401, 403):
-        if isinstance(payload, dict):
-            code, message = _body_error(payload)
-            text = message or _json_error_text(payload)
-            if _is_explicit_auth_failure(code, text):
+        if isinstance(raw_payload, (dict, list, str)):
+            code, message = _body_error(raw_payload) if isinstance(raw_payload, dict) else (None, "")
+            text = message or _json_error_text(raw_payload)
+            if _json_auth_failure(code, raw_payload):
+                if not text:
+                    strings = _collect_json_strings(raw_payload)
+                    text = strings[0].strip() if strings else ""
                 return VerifyResult(
                     status="invalid",
                     message=f"凭证无效：{text or f'HTTP {status}'}",

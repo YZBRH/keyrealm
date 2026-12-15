@@ -54,7 +54,7 @@ def use_client(client):
 def test_manifest_identity_and_quota_hint():
     manifest = json.loads((PLUGIN_PATH.parent / "manifest.json").read_text())
     assert manifest["credential_type"] == "api_coze"
-    assert manifest["version"] == "1.1.0"
+    assert manifest["version"] == "1.1.1"
     api_key = next(f for f in manifest["fields"] if f["key"] == "api_key")
     assert api_key["sensitive"] is True
     assert "配额" in api_key["hint"]

@@ -28,8 +28,8 @@ import httpx
 from backend.plugin_sdk import (
     VerifyResult,
     guarded,
+    json_any,
     make_client,
-    safe_json,
 )
 
 NAME = "百度 AI 开放平台"
@@ -102,12 +102,28 @@ _PROBE_PERMISSION_HINTS = (
 )
 
 
-def _probe_auth_failed_text(payload: dict) -> bool:
-    text = " ".join(str(payload.get(key) or "") for key in (
-        "error", "error_msg", "error_description", "message", "code")).lower()
-    if any(hint in text for hint in _PROBE_PERMISSION_HINTS):
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的所有字符串值（对象 / 数组 / 顶层字符串）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
+def _probe_auth_failed_text(payload: Any) -> bool:
+    """非 2xx 响应是否明确指向 token 无效（逐字符串值独立匹配，不跨字段拼接）。"""
+    if not isinstance(payload, (dict, list, str)):
         return False
-    return any(hint in text for hint in _PROBE_AUTH_FAIL_HINTS)
+    texts = [text.lower() for text in _collect_strings(payload)]
+    if any(hint in text for text in texts for hint in _PROBE_PERMISSION_HINTS):
+        return False
+    return any(hint in text for text in texts for hint in _PROBE_AUTH_FAIL_HINTS)
 
 _PROBE_TARGETS = (
     ("face", "百度人脸", "list_face_groups", _FACE_GROUP_PATH, _DEFAULT_PROBE_BODY),
@@ -230,16 +246,16 @@ _OAUTH_AUTH_FAIL_HINTS = (
 )
 
 
-def _oauth_auth_rejected(payload: dict) -> bool:
-    err = str(payload.get("error") or "")
-    desc = str(payload.get("error_description") or "")
-    code = str(payload.get("error_code") or "")
-    low = f"{err} {desc} {code}".lower().replace("-", "_")
+def _oauth_auth_rejected(payload: Any) -> bool:
+    """响应体是否明确指向客户端凭据无效（逐字符串值独立匹配，不跨字段拼接）。"""
+    if not isinstance(payload, (dict, list, str)):
+        return False
+    texts = [text.lower().replace("-", "_") for text in _collect_strings(payload)]
     # 权限/作用域语义（Invalid token scope 等）不是凭据失效证据。
-    if any(hint in low for hint in (
+    if any(hint in text for text in texts for hint in (
             "scope", "permission", "access denied", "forbidden", "not authorized")):
         return False
-    return any(hint in low for hint in _OAUTH_AUTH_FAIL_HINTS)
+    return any(hint in text for text in texts for hint in _OAUTH_AUTH_FAIL_HINTS)
 
 
 def _oauth_error_detail(payload: Any) -> str:
@@ -287,7 +303,8 @@ def _get_access_token(base_url: str, api_key: str,
         return None, f"网络请求失败（{type(exc).__name__}）", False, 0
 
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     detail = _oauth_error_detail(payload)
     suffix = f"：{detail}" if detail else ""
 
@@ -301,8 +318,9 @@ def _get_access_token(base_url: str, api_key: str,
                 ttl = 0
             return token.strip(), "", False, ttl
         # 2xx 却没有 token：只有明确鉴权失败证据才判 invalid，其余按异常响应处理。
-        if isinstance(payload, dict) and payload.get("error") and _oauth_auth_rejected(payload):
-            return None, _token_error_text(payload), True, 0
+        if _oauth_auth_rejected(raw_payload):
+            message = _token_error_text(payload) if payload is not None else "鉴权失败"
+            return None, message, True, 0
         return None, f"换取 access_token 失败（HTTP {status}，响应缺少 access_token）{suffix}", False, 0
 
     # 5xx 是服务端故障：先于错误体判断，绝不判 invalid（即使错误体写着 invalid_client）。
@@ -311,15 +329,16 @@ def _get_access_token(base_url: str, api_key: str,
 
     # 4xx：只有明确的 invalid_client / invalid_iam_token 等证据才允许判 invalid。
     if 400 <= status < 500:
-        if isinstance(payload, dict) and payload.get("error") and _oauth_auth_rejected(payload):
-            return None, _token_error_text(payload), True, 0
+        if _oauth_auth_rejected(raw_payload):
+            message = _token_error_text(payload) if payload is not None else "鉴权失败"
+            return None, message, True, 0
         return None, f"换取 access_token 失败（HTTP {status}）{suffix}", False, 0
 
     return None, f"换取 access_token 失败（HTTP {status}）{suffix}", False, 0
 
 
 def _call_api(base_url: str, token: str, path: str,
-              body: dict) -> tuple[Optional[dict], int, Optional[str]]:
+              body: dict) -> tuple[Optional[Any], int, Optional[str]]:
     """调用一个 AIP 接口；返回 (payload, status_code, error)。"""
     url = base_url.rstrip("/") + path
     try:
@@ -335,7 +354,7 @@ def _call_api(base_url: str, token: str, path: str,
     except httpx.HTTPError as exc:
         return None, 0, f"网络请求失败（{type(exc).__name__}）"
 
-    payload = safe_json(resp)
+    payload = json_any(resp)
     if payload is None:
         return None, resp.status_code, f"接口返回非 JSON（HTTP {resp.status_code}）"
     return payload, resp.status_code, None
@@ -355,6 +374,8 @@ def _classify(payload: Any, status_code: int) -> str:
     if status_code >= 500:
         return _PROBE_SERVER
     if not isinstance(payload, dict):
+        if status_code in (401, 403) and _probe_auth_failed_text(payload):
+            return _PROBE_BAD_CRED
         return _PROBE_UNKNOWN
     raw = payload.get("error_code")
     if raw is None:
@@ -432,7 +453,7 @@ def _action_error(payload: dict, state: str) -> str:
     return f"{_status_text(state, payload)}：{_detail_text(payload, None) or '请求失败'}"
 
 
-def _bce_v3_models_request(token: str, base: str) -> tuple[Optional[dict], int, Optional[str]]:
+def _bce_v3_models_request(token: str, base: str) -> tuple[Optional[Any], int, Optional[str]]:
     """GET {base}/v2/models（只读）；返回 (payload, status_code, error)。"""
     url = base.rstrip("/") + _BCE_V3_MODELS_PATH
     try:
@@ -442,7 +463,7 @@ def _bce_v3_models_request(token: str, base: str) -> tuple[Optional[dict], int, 
         return None, 0, f"请求超时（{int(_PROBE_TIMEOUT)} 秒）"
     except httpx.HTTPError as exc:
         return None, 0, f"网络请求失败（{type(exc).__name__}）"
-    return safe_json(resp), resp.status_code, None
+    return json_any(resp), resp.status_code, None
 
 
 def _bce_error_detail(payload: Any, status_code: int) -> str:
@@ -485,14 +506,17 @@ _BCE_AUTH_FAIL_HINTS = (
 )
 
 
-def _bce_auth_failed(detail: str) -> bool:
-    low = (detail or "").lower()
+def _bce_auth_failed(payload: Any) -> bool:
+    """响应体是否明确指向鉴权失败（逐字符串值独立匹配，不跨字段拼接）。"""
+    if not isinstance(payload, (dict, list, str)):
+        return False
+    texts = [text.lower() for text in _collect_strings(payload)]
     # 先排除权限 / 作用域语义：「Invalid token scope」含 invalid token，但明确是权限问题。
-    if any(word in low for word in (
+    if any(word in text for text in texts for word in (
             "scope", "permission", "not authorized", "forbidden", "access denied",
             "权限", "作用域")):
         return False
-    return any(hint in low for hint in _BCE_AUTH_FAIL_HINTS)
+    return any(hint in text for text in texts for hint in _BCE_AUTH_FAIL_HINTS)
 
 
 def _verify_bce_v3(data: dict) -> VerifyResult:
@@ -519,7 +543,7 @@ def _verify_bce_v3(data: dict) -> VerifyResult:
         return VerifyResult(status="invalid",
                             message=f"千帆 v2 API Key 无效或已失效（HTTP 401）：{detail}")
     if status_code == 403:
-        if _bce_auth_failed(detail):
+        if _bce_auth_failed(payload):
             return VerifyResult(status="invalid",
                                 message=f"千帆 v2 API Key 被拒绝（HTTP 403）：{detail}")
         # 403 不提供可判定的鉴权证据（千帆对无效/缺失 Bearer 也回 403 AccessDenied），
@@ -768,7 +792,7 @@ def _run_list_models_bce_v3(data: dict) -> dict:
         return {"ok": False, "error": err}
     if status_code != 200:
         detail = _bce_error_detail(payload, status_code)
-        if status_code == 403 and not _bce_auth_failed(detail):
+        if status_code == 403 and not _bce_auth_failed(payload):
             detail = f"无权访问模型列表（HTTP 403，可能受资源范围/权限限制）：{detail}"
         elif status_code == 429:
             detail = f"请求被限流（HTTP 429）：{detail}"

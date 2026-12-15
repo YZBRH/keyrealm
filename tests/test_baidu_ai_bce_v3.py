@@ -79,7 +79,7 @@ def _bce_data(**extra):
 
 def test_manifest_bce_v3_fields():
     manifest = json.loads((PLUGIN_PATH.parent / "manifest.json").read_text())
-    assert manifest["version"] == "1.2.0"
+    assert manifest["version"] == "1.2.1"
     auth = next(f for f in manifest["fields"] if f["key"] == "auth_mode")
     assert {"value": "bce_v3"} in [{"value": o["value"]} for o in auth["options"]]
     token = next(f for f in manifest["fields"] if f["key"] == "bce_v3_token")

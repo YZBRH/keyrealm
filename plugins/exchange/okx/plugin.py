@@ -12,7 +12,7 @@ import hmac
 from datetime import datetime, timezone
 from typing import Any
 
-from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
+from backend.plugin_sdk import VerifyResult, body_snippet, guarded, json_any, make_client, safe_json
 
 SERVICE_NAME = "OKX"
 
@@ -38,22 +38,53 @@ _AUTH_CODES = {"50111", "50112", "50113", "50114"}
 # 不要放裸 "api key" / "passphrase" / "signature"：IP 白名单（50110）与权限类文案
 # 也会包含这些词，会被误判成 invalid（假红）。
 _AUTH_MARKERS = (
-    "invalid sign", "invalid api key", "invalid apikey",
+    "invalid sign", "invalid api key", "invalid apikey", "invalid_api_key",
     "invalid passphrase", "api key is invalid", "apikey is invalid",
     "api key does not exist", "api key has expired", "signature error",
     "sign not match",
 )
+# 非 JSON（HTML / 纯文本）只认机器码形状标记，不收自然语言短语（WAF 页面也可能这么写）。
+_NON_JSON_AUTH_MARKERS = ("invalid_api_key", "invalid_sign", "invalid_passphrase")
+
+
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的所有字符串值（对象 / 数组 / 顶层字符串）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
 
 
 def _body_auth_evidence(payload, resp) -> str:
-    """从响应体里提取「鉴权失败」的说明；没有明确证据时返回空串。"""
-    if isinstance(payload, dict):
-        detail = str(payload.get("msg") or payload.get("data") or "").strip()
-    else:
-        detail = body_snippet(resp)
-    code = str(payload.get("code", "")).strip() if isinstance(payload, dict) else ""
+    """从响应体里提取「鉴权失败」的说明；没有明确证据时返回空串。
+
+    已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配明确凭据错误短语，
+    不跨字段拼接；非 JSON 正文才回退原始 snippet。
+    """
+    if isinstance(payload, (dict, list, str)):
+        texts = [text.lower() for text in _collect_strings(payload)]
+        if any(marker in text for text in texts for marker in _AUTH_MARKERS):
+            if isinstance(payload, dict):
+                detail = str(payload.get("msg") or payload.get("data") or "").strip()
+            else:
+                detail = ""
+            if detail:
+                return detail
+            return texts[0].strip()[:160] if texts else "authenticated"
+        code = str(payload.get("code", "")).strip() if isinstance(payload, dict) else ""
+        if code in _AUTH_CODES:
+            detail = str(payload.get("msg") or payload.get("data") or "").strip()
+            return detail or f"code {code}"
+        return ""
+    detail = body_snippet(resp)
     text = detail.lower()
-    if code in _AUTH_CODES or any(marker in text for marker in _AUTH_MARKERS):
+    if any(marker in text for marker in _NON_JSON_AUTH_MARKERS):
         return detail
     return ""
 
@@ -108,7 +139,8 @@ def verify(data) -> VerifyResult:
     with make_client() as client:
         resp = client.get(url, headers=headers)
 
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     status = resp.status_code
     code = str(payload.get("code", "")) if isinstance(payload, dict) else ""
 
@@ -142,7 +174,7 @@ def verify(data) -> VerifyResult:
 
     # 401/403：只有响应体明确指向密钥/签名/口令问题时才判 invalid，否则按「拿不准」处理。
     if status in (401, 403):
-        evidence = _body_auth_evidence(payload, resp)
+        evidence = _body_auth_evidence(raw_payload, resp)
         if evidence:
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status}): {evidence}")
         return _unconfirmed(status, body_snippet(resp))

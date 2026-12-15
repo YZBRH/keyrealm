@@ -57,7 +57,7 @@ def test_manifest_identity_and_version():
     manifest = json.loads((PLUGIN_PATH.parent / "manifest.json").read_text())
     assert manifest["name"] == "OKX"
     assert manifest["credential_type"] == "exchange_okx"
-    assert manifest["version"] == "1.1.0"
+    assert manifest["version"] == "1.1.1"
 
 
 def test_actions_declared_and_shaped():

@@ -30,16 +30,16 @@
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| 百度 AI 开放平台（`api_baidu_ai`） | 1.2.0 | `probe_permissions`（权限枚举）；`list_face_groups`（人脸库分组列表）；`list_face_users`（人脸库成员列表）；`refresh_access_token`（用 AK/SK 换取新 access_token）；`list_models`（模型列表，仅 `bce_v3` 模式） |
-| 字节扣子 Coze（`api_coze`） | 1.1.0 | `workspaces`（查看工作区）；`list_bots`（Bot 列表）；`bot_detail`（Bot 详情） |
+| 百度 AI 开放平台（`api_baidu_ai`） | 1.2.1 | `probe_permissions`（权限枚举）；`list_face_groups`（人脸库分组列表）；`list_face_users`（人脸库成员列表）；`refresh_access_token`（用 AK/SK 换取新 access_token）；`list_models`（模型列表，仅 `bce_v3` 模式） |
+| 字节扣子 Coze（`api_coze`） | 1.1.1 | `workspaces`（查看工作区）；`list_bots`（Bot 列表）；`bot_detail`（Bot 详情） |
 | Dify（`api_dify`） | 1.0.1 | `app_info`（应用信息）；`app_parameters`（应用参数）；`chat`（对话）；`run_workflow`（运行工作流） |
 | Firecrawl（`api_firecrawl`） | 1.2.0 | `scrape`（抓取网页）；`map`（站点地图）；`search`（搜索） |
 | FOFA（`api_fofa`） | 1.1.0 | `account_info`（账号信息）；`search`（资产搜索） |
 | Google API（`google_api_credentials`） | 1.0.2 | 无操作（原因见「总结」） |
 | Langfuse（`api_langfuse`） | 1.0.1 | `list_projects`（项目列表）；`list_observations`（最近观测数据）；`list_scores`（scores 列表） |
-| 秘塔 AI 搜索（`api_metaso`） | 1.0.1 | `search`（搜索）；`read`（网页解析） |
+| 秘塔 AI 搜索（`api_metaso`） | 1.0.2 | `search`（搜索）；`read`（网页解析） |
 | Tavily（`api_tavily`） | 1.2.0 | `search`（执行搜索）；`extract`（网页抽取）；`map`（站点地图） |
-| TikHub（`api_tikhub`） | 1.0.0 | `user_info`（当前用户信息）；`video_detail`（作品详情） |
+| TikHub（`api_tikhub`） | 1.0.1 | `user_info`（当前用户信息）；`video_detail`（作品详情） |
 
 ### 3.2 云服务商（12 个插件 / 60 条操作）
 
@@ -49,7 +49,7 @@
 | AWS（`cloud_aws`） | 1.0.7 | `whoami`（查看调用者身份）；`list_regions`（区域列表）；`list_instances`（云主机实例列表）；`list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
 | 百度智能云（`cloud_baiducloud`） | 1.0.2 | `list_users`（IAM 子用户列表）；`list_groups`（IAM 用户组列表）；`list_roles`（IAM 角色列表）；`list_policies`（IAM 权限策略列表）；`list_buckets`（BOS 存储桶列表）；`list_objects`（BOS 对象浏览） |
 | Cloudflare（`cloud_cloudflare`） | 1.0.2 | `list_zones`（站点列表）；`list_dns_records`（DNS 记录）；`set_dns_record`（新增 / 修改 DNS 记录，写操作） |
-| 天翼云（`cloud_ctyun`） | 1.0.2 | `list_regions`（地域列表） |
+| 天翼云（`cloud_ctyun`） | 1.0.3 | `list_regions`（地域列表） |
 | Firebase 管理密钥（`firebase_admin`） | 1.1.0 | `details`（获取详细信息）；`list_apps`（应用列表） |
 | GCP 服务账号（`cloud_gcp`） | 1.2.0 | `list_projects`（项目列表）；`list_buckets`（存储桶列表）；`list_instances`（云主机列表）；`list_service_accounts`（服务账号列表） |
 | 华为云（`cloud_huaweicloud`） | 1.0.7 | `whoami`（查看调用者身份）；`list_regions`（区域列表）；`list_instances`（云主机实例列表）；`list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
@@ -65,7 +65,7 @@
 | GitHub（`dev_github`） | 1.0.1 | `account_info`（账号信息）；`list_repos`（我的仓库）；`repo_detail`（仓库详情）；`download_repo`（打包下载） |
 | HuggingFace（`dev_huggingface`） | 1.1.0 | `account_info`（查看账号信息）；`my_models`（我的模型）；`my_datasets`（我的数据集）；`my_spaces`（我的 Spaces）；`search_models`（模型搜索） |
 | npm（`dev_npm`） | 1.1.0 | `whoami`（当前用户）；`list_tokens`（访问令牌列表）；`user_profile`（用户资料） |
-| Weights & Biases（`dev_wandb`） | 1.1.0 | `account_info`（查看账号信息）；`list_projects`（项目列表） |
+| Weights & Biases（`dev_wandb`） | 1.1.1 | `account_info`（查看账号信息）；`list_projects`（项目列表） |
 
 ### 3.4 域名解析（3 个插件 / 11 条操作）
 
@@ -80,20 +80,20 @@
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
 | Binance（`exchange_binance`） | 1.1.0 | `account`（查看账户信息）；`spot_balance`（查看现货余额）；`open_orders`（查看未成交订单）；`server_time`（查看交易所时间） |
-| 国信证券（`exchange_guosen`） | 1.1.0 | `quote`（查询实时行情）；`market_rank`（查看涨跌幅排名） |
-| OKX（`exchange_okx`） | 1.1.0 | `balance`（查看账户余额）；`positions`（查看持仓）；`pending_orders`（查看未成交订单）；`account_config`（查看账户配置） |
+| 国信证券（`exchange_guosen`） | 1.1.1 | `quote`（查询实时行情）；`market_rank`（查看涨跌幅排名） |
+| OKX（`exchange_okx`） | 1.1.1 | `balance`（查看账户余额）；`positions`（查看持仓）；`pending_orders`（查看未成交订单）；`account_config`（查看账户配置） |
 
 ### 3.6 即时通讯（10 个插件 / 33 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| 钉钉（`im_dingtalk`） | 1.1.0 | 应用态：`token`（调用凭据）；`departments`（部门列表）；`users`（成员列表）。Webhook 模式：`webhook_send`（发送文本消息，写操作） |
+| 钉钉（`im_dingtalk`） | 1.1.1 | 应用态：`token`（调用凭据）；`departments`（部门列表）；`users`（成员列表）。Webhook 模式：`webhook_send`（发送文本消息，写操作） |
 | Discord Webhook（`im_discord`） | 1.1.0 | `webhook_info`（查看 Webhook 信息）；`send_message`（发送消息，写操作） |
 | 飞书（`im_feishu`） | 1.0.1 | `app_info`（账号与权限）；`bot_info`（机器人信息）；`user_detail`（查询通讯录用户）；`list_chats`（群组列表）；`list_wikis`（知识库）；`list_docs`（云文档） |
 | QQ 频道机器人（`im_qq_bot`） | 1.1.0 | `guilds`（频道列表）；`channels`（子频道列表）；`send_message`（发送频道消息，写操作） |
 | Telegram Bot（`im_telegram`） | 1.1.0 | `bot_info`（查看机器人信息）；`webhook_info`（查看 Webhook 信息）；`send_message`（发送消息，写操作） |
 | Telegram API ID / Hash（`im_telegram_apihash`） | 1.1.0 | `session_info`（查看会话信息，需填 session_string） |
-| 微信 iLink Bot（`im_wechat_ilink`） | 1.0.1 | `messages`（拉取消息）；`download`（下载附件） |
+| 微信 iLink Bot（`im_wechat_ilink`） | 1.0.2 | `messages`（拉取消息）；`download`（下载附件） |
 | 微信小程序（`im_wechat_miniprogram`） | 1.0.1 | `token`（获取调用凭据）；`basicinfo`（小程序基础信息）；`quota`（接口调用配额） |
 | 微信公众号（`im_wechat_mp`） | 1.0.1 | `token`（获取调用凭据）；`users`（关注者列表）；`quota`（接口调用配额） |
 | 企业微信（`im_wecom`） | 1.1.3 | 应用态：`token`（获取调用凭据）；`departments`（部门列表）；`users`（成员列表）；`follow_users`（客户联系成员）；`external_contacts`（成员的外部联系人）。Webhook 模式：`webhook_send`（发送文本消息，写操作） |
@@ -102,32 +102,32 @@
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| Anthropic（`llm_anthropic`） | 1.0.4 | `chat`（简单对话） |
-| 火山方舟（`llm_ark`） | 1.1.5 | `chat`（简单对话） |
-| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.8 | `token_info`（登录态信息，需 access_token） |
-| 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.4 | `chat`（简单对话） |
-| DeepSeek（`llm_deepseek`） | 1.0.5 | `chat`（简单对话） |
-| Google Gemini（`llm_gemini`） | 1.1.4 | `chat`（简单对话） |
-| 智谱 GLM（`llm_glm`） | 1.3.6 | `chat`（简单对话） |
-| 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.4 | `chat`（简单对话） |
-| LiteLLM API（`llm_litellm`） | 1.0.5 | `chat`（简单对话） |
-| 小米 MiMo（`llm_mimo`） | 1.1.4 | `chat`（简单对话） |
-| MiniMax（`llm_minimax`） | 1.1.4 | `chat`（简单对话） |
-| 月之暗面 Moonshot（`llm_moonshot`） | 1.0.5 | `chat`（简单对话） |
-| New API（`llm_newapi`） | 1.1.4 | `chat`（简单对话） |
-| NVIDIA NIM（`llm_nvidia`） | 1.1.4 | `chat`（简单对话） |
-| OpenAI（`llm_openai`） | 1.0.5 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
-| 兼容接口（`llm_openai_compatible`） | 1.2.5 | `chat`（简单对话） |
-| OpenRouter（`llm_openrouter`） | 1.0.8 | `chat`（简单对话） |
-| 商汤 SenseNova（`llm_sensenova`） | 1.0.4 | `chat`（简单对话） |
-| 硅基流动 SiliconFlow（`llm_siliconflow`） | 1.0.4 | `chat`（简单对话） |
-| 百度文心（`llm_wenxin`） | 1.1.5 | `chat`（简单对话） |
+| Anthropic（`llm_anthropic`） | 1.0.5 | `chat`（简单对话） |
+| 火山方舟（`llm_ark`） | 1.1.6 | `chat`（简单对话） |
+| 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.9 | `token_info`（登录态信息，需 access_token） |
+| 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.5 | `chat`（简单对话） |
+| DeepSeek（`llm_deepseek`） | 1.0.6 | `chat`（简单对话） |
+| Google Gemini（`llm_gemini`） | 1.1.5 | `chat`（简单对话） |
+| 智谱 GLM（`llm_glm`） | 1.3.7 | `chat`（简单对话） |
+| 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.5 | `chat`（简单对话） |
+| LiteLLM API（`llm_litellm`） | 1.0.6 | `chat`（简单对话） |
+| 小米 MiMo（`llm_mimo`） | 1.1.5 | `chat`（简单对话） |
+| MiniMax（`llm_minimax`） | 1.1.5 | `chat`（简单对话） |
+| 月之暗面 Moonshot（`llm_moonshot`） | 1.0.6 | `chat`（简单对话） |
+| New API（`llm_newapi`） | 1.1.5 | `chat`（简单对话） |
+| NVIDIA NIM（`llm_nvidia`） | 1.1.5 | `chat`（简单对话） |
+| OpenAI（`llm_openai`） | 1.0.6 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
+| 兼容接口（`llm_openai_compatible`） | 1.2.6 | `chat`（简单对话） |
+| OpenRouter（`llm_openrouter`） | 1.0.9 | `chat`（简单对话） |
+| 商汤 SenseNova（`llm_sensenova`） | 1.0.5 | `chat`（简单对话） |
+| 硅基流动 SiliconFlow（`llm_siliconflow`） | 1.0.5 | `chat`（简单对话） |
+| 百度文心（`llm_wenxin`） | 1.1.6 | `chat`（简单对话） |
 
 ### 3.8 邮箱 / 短信（2 个插件 / 4 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| 短信服务商（`sms_gateway`） | 1.1.3 | `account_info`（查看账户 / 余额，仅对支持只读余额接口的厂商） |
+| 短信服务商（`sms_gateway`） | 1.1.4 | `account_info`（查看账户 / 余额，仅对支持只读余额接口的厂商） |
 | 通用 SMTP 邮箱（`mail_smtp`） | 1.2.0 | `inbox`（查看收件箱）；`read_mail`（看正文）；`send_mail`（发送邮件，写操作） |
 
 ### 3.9 地图（3 个插件 / 21 条操作）
@@ -162,7 +162,7 @@
 
 ## 四、新增服务详情
 
-### 4.1 百度智能云千帆 v2（`api_baidu_ai` 1.2.0，`bce_v3` 扩展）
+### 4.1 百度智能云千帆 v2（`api_baidu_ai` 1.2.1，`bce_v3` 扩展）
 
 - **新增字段**：`auth_mode` 增加选项 `bce_v3`（千帆 v2 API Key）；`bce_v3_token`（password，sensitive，`show_if auth_mode=bce_v3`，形如 `bce-v3/ALTAK-...`）；`base_url` 增加「千帆 v2 · `https://qianfan.baidubce.com`」预设，留空时按密钥种类自动选默认域名。
 - **验证端点**：`GET {base}/v2/models`，请求头 `Authorization: Bearer <bce_v3_token>`。
@@ -179,7 +179,7 @@
 - **操作**：`list_projects`（`/api/public/projects`）、`list_observations`（`/api/public/v2/observations`）、`list_scores`（`/api/public/v3/scores`），全部只读。
 - **测试情况**：离线单测 `tests/test_langfuse_plugin.py`（约 27 项）。live 实测：真实 pk/sk 判 valid（项目 `customer-service-test`），三个操作均返回 200；错误 Secret Key live 判 invalid（HTTP 401）。
 
-### 4.3 TikHub（`api_tikhub` 1.0.0）
+### 4.3 TikHub（`api_tikhub` 1.0.1）
 
 - **字段**：`base_url`（url，默认 `https://api.tikhub.io`）；`api_key`（password，必填，sensitive）；`notes`。
 - **验证端点**：`GET /api/v1/tikhub/user/get_user_info`，请求头 `Authorization: Bearer <api_key>`。

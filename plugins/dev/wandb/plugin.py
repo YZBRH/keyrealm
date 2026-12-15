@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
+from backend.plugin_sdk import VerifyResult, body_snippet, guarded, json_any, make_client, safe_json
 
 NAME = "Weights & Biases"
 TOKEN_KEY = "api_key"
@@ -36,9 +36,10 @@ def _unconfirmed(status: int, snippet: str) -> VerifyResult:
 # HTML / 边缘拦截页（非 JSON）无法确认认证状态，必须判 error。
 _AUTH_ERROR_MARKERS = (
     "unauthorized", "unauthenticated", "not authenticated", "authentication failed",
-    "authentication required", "invalid api key", "invalid api_key", "invalid token",
-    "invalid key", "invalid authentication", "permission denied", "forbidden",
-    "access denied", "not authorized", "must be logged in", "please log in",
+    "authentication required", "invalid api key", "invalid api_key", "invalid_api_key",
+    "invalid token", "invalid_token", "invalid key", "invalid authentication",
+    "permission denied", "forbidden", "access denied", "not authorized",
+    "must be logged in", "please log in",
 )
 
 
@@ -62,10 +63,32 @@ def _graphql_error_details(payload) -> str:
     return " ".join(" ".join(parts).split())[:300]
 
 
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的所有字符串值（对象 / 数组 / 顶层字符串）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
 def _explicit_auth_error(payload) -> bool:
-    """响应体是否明确指向鉴权 / 权限失败（而非网关、HTML 拦截页）。"""
-    detail = _graphql_error_details(payload).lower()
-    return bool(detail) and any(marker in detail for marker in _AUTH_ERROR_MARKERS)
+    """响应体是否明确指向鉴权 / 权限失败（而非网关、HTML 拦截页）。
+
+    已解析 JSON（对象 / 数组 / 顶层字符串）逐字符串值独立匹配，不跨字段拼接。
+    """
+    if not isinstance(payload, (dict, list, str)):
+        return False
+    texts = [text.lower() for text in _collect_strings(payload)]
+    return any(
+        bool(text) and any(marker in text for marker in _AUTH_ERROR_MARKERS)
+        for text in texts
+    )
 
 
 def validate(data) -> list[str]:
@@ -92,17 +115,22 @@ def _verify_wandb(api_key: str) -> VerifyResult:
             json={"query": "query { viewer { username email } }"},
         )
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
 
     if status == 401:
         return VerifyResult(status="invalid", message="凭证无效 (HTTP 401)")
     if status == 403:
         # 403 也可能来自边缘节点 / IP 策略（实测会返回 HTML）。只有响应体明确是
         # JSON 鉴权 / 权限错误时才 restricted；否则无法确认认证状态，判 error。
-        if _explicit_auth_error(payload):
+        if _explicit_auth_error(raw_payload):
+            detail = _graphql_error_details(payload)
+            if not detail:
+                strings = _collect_strings(raw_payload)
+                detail = " ".join(s.strip() for s in strings if s.strip())[:300]
             return VerifyResult(
                 status="restricted",
-                message=f"访问被拒绝 (HTTP 403)：{_graphql_error_details(payload)}",
+                message=f"访问被拒绝 (HTTP 403)：{detail}",
             )
         return VerifyResult(
             status="error",
@@ -128,7 +156,7 @@ def _verify_wandb(api_key: str) -> VerifyResult:
             return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
         # HTTP 200 但无 viewer：GraphQL 以 errors 表达认证失败
         detail = _graphql_error_details(payload)
-        if _explicit_auth_error(payload):
+        if _explicit_auth_error(raw_payload):
             return VerifyResult(
                 status="invalid",
                 message=f"凭证无效：{detail}" if detail else "凭证无效（响应中没有 viewer）",

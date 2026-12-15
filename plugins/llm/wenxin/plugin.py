@@ -15,6 +15,7 @@ from backend.plugin_sdk import (
     VerifyResult,
     body_snippet,
     guarded,
+    json_any,
     make_client,
     safe_json,
     timeout,
@@ -75,16 +76,34 @@ _INVALID_CLIENT_HINTS = (
 )
 
 
+def _collect_strings(value) -> list[str]:
+    """递归收集已解析 JSON 结构中的所有字符串值（对象 / 数组 / 顶层字符串）。"""
+    out: list[str] = []
+    if isinstance(value, str):
+        out.append(value)
+    elif isinstance(value, dict):
+        for item in value.values():
+            out.extend(_collect_strings(item))
+    elif isinstance(value, list):
+        for item in value:
+            out.extend(_collect_strings(item))
+    return out
+
+
 def _client_auth_evidence(payload) -> bool:
-    """响应体是否明确指向「API Key / Secret Key 无效」（逐字段独立匹配，不跨字段拼接）。"""
-    if not isinstance(payload, dict):
+    """响应体是否明确指向「API Key / Secret Key 无效」（逐字符串值独立匹配，不跨字段拼接）。
+
+    接受任意已解析 JSON 顶层值（对象 / 数组 / 顶层字符串）；非 JSON 不参与判定。
+    """
+    if not isinstance(payload, (dict, list, str)):
         return False
-    code = str(payload.get("error") or "").strip().lower()
-    if code in _INVALID_CLIENT_ERRORS:
-        return True
-    parts = [str(payload.get(key) or "").lower() for key in
-             ("error", "error_description", "message", "msg", "detail")]
-    return any(hint in part for part in parts for hint in _INVALID_CLIENT_HINTS)
+    for text in _collect_strings(payload):
+        lowered = text.lower()
+        if lowered.strip() in _INVALID_CLIENT_ERRORS:
+            return True
+        if any(hint in lowered for hint in _INVALID_CLIENT_HINTS):
+            return True
+    return False
 
 
 def _probe(base_url: str, client_id: str, client_secret: str) -> VerifyResult:
@@ -100,7 +119,8 @@ def _probe(base_url: str, client_id: str, client_secret: str) -> VerifyResult:
             },
         )
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     snippet = body_snippet(resp)
     # 5xx 一律服务端故障：即使正文带 error（甚至 invalid_client）也不能判 invalid。
     if 500 <= status <= 599:
@@ -116,7 +136,7 @@ def _probe(base_url: str, client_id: str, client_secret: str) -> VerifyResult:
             info["expires_in"] = payload["expires_in"]
         return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
     # 400 + invalid_client（或正文明确指向凭据无效）才判 invalid。
-    if _client_auth_evidence(payload):
+    if _client_auth_evidence(raw_payload):
         detail = ""
         if isinstance(payload, dict):
             detail = payload.get("error_description") or payload.get("error") or ""
@@ -181,18 +201,22 @@ def _get_access_token(base_url: str, client_id: str, client_secret: str) -> tupl
         return None, f"请求超时（{int(timeout())} 秒）"
     except httpx.HTTPError as exc:
         return None, f"网络请求失败（{type(exc).__name__}）"
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     status = resp.status_code
     # 成功必须同时满足：2xx + 非空字符串 access_token。
     token = payload.get("access_token") if isinstance(payload, dict) else None
     if 200 <= status <= 299 and isinstance(token, str) and token.strip():
         return token.strip(), None
+    if status < 500 and _client_auth_evidence(raw_payload):
+        detail = ""
+        if isinstance(payload, dict):
+            detail = str(payload.get("error_description") or payload.get("error") or "").strip()
+        return None, f"鉴权失败: {detail or '凭据无效'}"
     if isinstance(payload, dict):
         error = str(payload.get("error") or "").strip()
         if error and status < 500:
             detail = payload.get("error_description") or error
-            if _client_auth_evidence(payload):
-                return None, f"鉴权失败: {detail}"
             return None, f"获取 access_token 失败 (HTTP {status}): {detail}"
     return None, f"获取 access_token 失败 (HTTP {status})"
 
