@@ -90,12 +90,14 @@ def test_parse_both_windows_by_duration_order_independent():
         "secondary_window": _window(18000, 44),
     })
     assert rel == {"五小时剩余": "56%", "周剩余": "77%"}
+    assert list(rel) == ["五小时剩余", "周剩余"]
 
     rel = oa._parse_usage_windows({
         "primary_window": _window(18000, 44),
         "secondary_window": _window(604800, 23),
     })
     assert rel == {"五小时剩余": "56%", "周剩余": "77%"}
+    assert list(rel) == ["五小时剩余", "周剩余"]
 
 
 def test_parse_single_and_missing_windows():
@@ -183,14 +185,32 @@ def test_verify_chatgpt_shows_two_remaining_lines_not_usage_rate():
     assert result.status == "valid"
     assert "登录态有效" in result.message
     assert result.account_info == {
-        "email": "demo@example.com",
         "plan": "Plus",
         "五小时剩余": "56%",
         "周剩余": "77%",
     }
+    assert list(result.account_info) == ["plan", "五小时剩余", "周剩余"]
+    assert "email" not in result.account_info
     assert "usage_rate" not in result.account_info
-    assert "使用率" not in json.dumps(result.account_info, ensure_ascii=False)
+    dumped = json.dumps(result.account_info, ensure_ascii=False)
+    assert "使用率" not in dumped
+    assert "邮箱" not in dumped
+    assert "demo@example.com" not in dumped
+    assert _extra_lines(result.account_info) == [
+        "套餐 Plus",
+        "五小时剩余 56%",
+        "周剩余 77%",
+    ]
     assert [url for url, _h in calls] == [oa.CHATGPT_USAGE_URL, oa.CHATGPT_ME_URL]
+
+
+def test_token_info_keeps_email_in_details():
+    result = oa.run_action(
+        "token_info", {}, {"auth_mode": "chatgpt", "access_token": _chgpt_token("plus")})
+    assert result["ok"] is True
+    rows = {row["field"]: row["value"] for row in result["rows"]}
+    assert rows["邮箱"] == "demo@example.com"
+    assert rows["套餐"] == "Plus"
 
 
 def test_verify_chatgpt_single_window_only():
@@ -200,7 +220,6 @@ def test_verify_chatgpt_single_window_only():
     )
     assert result.status == "valid"
     assert result.account_info == {
-        "email": "demo@example.com",
         "plan": "Plus",
         "周剩余": "77%",
     }
@@ -210,13 +229,13 @@ def test_verify_chatgpt_usage_failure_keeps_verdict_without_quota_lines():
     result, _ = _verify_with("plus", httpx.Response(403, text="challenge"))
     assert result.status == "valid"
     assert "登录态有效" in result.message
-    assert result.account_info == {"email": "demo@example.com", "plan": "Plus"}
+    assert result.account_info == {"plan": "Plus"}
 
 
 def test_verify_chatgpt_free_plan_skips_usage_request():
     result, calls = _verify_with("free", httpx.Response(200, json=_usage_payload()))
     assert result.status == "valid"
-    assert result.account_info == {"email": "demo@example.com", "plan": "Free"}
+    assert result.account_info == {"plan": "Free"}
     assert [url for url, _h in calls] == [oa.CHATGPT_ME_URL]
 
 
@@ -240,18 +259,17 @@ def _extra_lines(info):
 
 def test_frontend_extra_lines_match_minimax_style():
     openai_lines = _extra_lines({
-        "email": "demo@example.com",
         "plan": "Plus",
         "五小时剩余": "56%",
         "周剩余": "77%",
     })
     assert openai_lines == [
-        "邮箱 demo@example.com",
         "套餐 Plus",
         "五小时剩余 56%",
         "周剩余 77%",
     ]
     assert all("使用率" not in line for line in openai_lines)
+    assert all("邮箱" not in line for line in openai_lines)
 
     minimax_lines = _extra_lines({
         "套餐": "MiniMax M Plan",
@@ -265,11 +283,10 @@ def test_frontend_extra_lines_match_minimax_style():
     ]
 
     partial = _extra_lines({
-        "email": "demo@example.com",
         "plan": "Plus",
         "五小时剩余": "100%",
     })
-    assert partial == ["邮箱 demo@example.com", "套餐 Plus", "五小时剩余 100%"]
+    assert partial == ["套餐 Plus", "五小时剩余 100%"]
 
 
 def main():

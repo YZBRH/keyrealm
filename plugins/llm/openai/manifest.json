@@ -1,6 +1,6 @@
 {
   "name": "OpenAI",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "credential_type": "llm_openai",
   "author": "Keyrealm",
   "description": "验证 OpenAI API Key 有效性，或 Codex CLI 的 ChatGPT 登录态（~/.codex/auth.json）",

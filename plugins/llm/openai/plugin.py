@@ -629,7 +629,9 @@ def _parse_usage_windows(rate_limit) -> Optional[dict]:
         text = _remaining_percent_text(window.get("used_percent"))
         if text is not None:
             info[label] = text
-    return info or None
+    # 固定输出顺序：五小时剩余 → 周剩余（与响应里窗口的先后无关）
+    ordered = {label: info[label] for label in _USAGE_WINDOW_LABELS.values() if label in info}
+    return ordered or None
 
 
 def _fetch_usage_windows(access_token: str, account_id: str) -> Optional[dict]:
@@ -659,15 +661,11 @@ def _fetch_usage_windows(access_token: str, account_id: str) -> Optional[dict]:
 def _account_info(claims: dict, payload: Optional[dict], usage: Optional[dict] = None) -> Optional[dict]:
     """凭据列表「附加信息」列。
 
-    ``email`` / ``plan`` 渲染成「邮箱 x@y.com」「套餐 Plus」；额度窗口（``usage``）
-    以「五小时剩余 56%」「周剩余 77%」两行并入——与 MiniMax 的键名 / 格式一致，
-    缺失的窗口不输出（``None`` = 没读到，什么都不加）。
+    固定顺序为「套餐 Plus」「五小时剩余 56%」「周剩余 77%」；缺失的窗口不输出
+    （``None`` = 没读到，什么都不加）。邮箱不进附加信息，只在「登录态详情」
+    （``token_info`` 操作）里展示。
     """
-    payload = payload if isinstance(payload, dict) else {}
     info: dict = {}
-    email = claims.get("email") or payload.get("email")
-    if email:
-        info["email"] = str(email)
     plan = _plan_label(claims.get("plan"))
     if plan:
         info["plan"] = plan
