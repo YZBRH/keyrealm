@@ -28,7 +28,9 @@ def test_has_actions_cache_docs_mention_every_invalidation_key():
             f"docs/FRONTEND.md has_actions 缓存说明缺少：{needle}")
 
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    unreleased = changelog.split("## [Unreleased]", 1)[1].split("\n## [", 1)[0]
+    unreleased = next(
+        (section.split("\n", 1)[1] for section in re.split(r"(?m)^## \[", changelog)[1:]
+         if "\n" in section and section.split("\n", 1)[1].strip()), "")
     pos = unreleased.index("后端凭据列表行新增按凭据数据计算的")
     segment = unreleased[pos:pos + 300]
     for needle in _NEEDLES:

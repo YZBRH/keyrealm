@@ -10,6 +10,8 @@
 
 ## [Unreleased]
 
+## [1.8.0] - 2026-12-17
+
 ### 新增
 
 - **百度 AI · 千帆 v2**：`baidu_ai` 新增 `bce-v3` API Key 模式（单 Bearer 直连

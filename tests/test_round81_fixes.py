@@ -35,7 +35,11 @@ def _manifests() -> dict[str, str]:
 
 def _unreleased() -> str:
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    return changelog.split("## [Unreleased]", 1)[1].split("\n## [", 1)[0]
+    for section in re.split(r"(?m)^## \[", changelog)[1:]:
+        body = section.split("\n", 1)[1] if "\n" in section else ""
+        if body.strip():
+            return body
+    return ""
 
 
 def test_unreleased_versions_match_manifests():
