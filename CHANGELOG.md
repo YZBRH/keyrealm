@@ -89,12 +89,22 @@
   判有效）；Gemini `/models` 的凭据无效文案改为按解析后的 JSON 字符串值逐个匹配（覆盖
   Unicode 转义与顶层非对象 JSON）。华为 MaaS Token Plan 与文心欠费探测同步
   收紧（文心另改为逐字段匹配欠费错误码 / 文案，且非 2xx 的 `result` 不再判可用）。
-  涉及版本：`llm_anthropic` 1.0.6、`llm_ark` 1.1.7、`llm_codebuddy` 1.0.11、
-  `llm_dashscope` 1.1.6、`llm_deepseek` 1.0.7、`llm_gemini` 1.1.7、`llm_glm` 1.3.8、
-  `llm_huawei_maas` 1.0.6、`llm_litellm` 1.0.7、`llm_mimo` 1.1.6、`llm_minimax` 1.1.6、
-  `llm_moonshot` 1.0.7、`llm_newapi` 1.1.6、`llm_nvidia` 1.1.6、`llm_openai` 1.0.9、
-  `llm_openai_compatible` 1.2.7、`llm_openrouter` 1.0.10、`llm_sensenova` 1.0.6、
-  `llm_siliconflow` 1.0.6、`llm_wenxin` 1.1.7。
+  验证通过后的 `quota_chat_probe` 不再因探测模型 / 中转路由不可用把有效凭据覆盖成
+  `error`：`ModelNotOpen`、`model_not_found`、404/405 与 new-api 中转模型池返回的
+  503 `No available accounts` 视为模型层不可用，继续试下一个候选；全部候选都属此类时
+  保持 `valid` 并记录 `chat_probe=异常`、在状态说明中注明「对话探测不可用」及原因
+  （真正欠费、明确 401/403 凭据无效证据与通用 5xx
+  仍按原口径判定，裸 401/403 无明确证据也不再判 `invalid`；流式回退后按流式响应
+  重新走同一优先级判定）。火山方舟 `list_models`
+  优先常用对话模型（Doubao / Seed / DeepSeek 等）与便宜款；智谱 GLM 自定义中转按
+  flash/lite 等便宜模型优先并排除 embedding 等非对话模型，对话探针命中模型不可用错误时
+  回退 `/models` 确认 Key 本身。
+  涉及版本：`llm_anthropic` 1.0.7、`llm_ark` 1.1.8、`llm_codebuddy` 1.0.11、
+  `llm_dashscope` 1.1.7、`llm_deepseek` 1.0.8、`llm_gemini` 1.1.8、`llm_glm` 1.3.9、
+  `llm_huawei_maas` 1.0.7、`llm_litellm` 1.0.8、`llm_mimo` 1.1.7、`llm_minimax` 1.1.7、
+  `llm_moonshot` 1.0.8、`llm_newapi` 1.1.7、`llm_nvidia` 1.1.7、`llm_openai` 1.0.10、
+  `llm_openai_compatible` 1.2.8、`llm_openrouter` 1.0.11、`llm_sensenova` 1.0.7、
+  `llm_siliconflow` 1.0.7、`llm_wenxin` 1.1.8。
 - **其他插件 401/403 JSON 凭据无效证据匹配（同类 sweep）**：新增 `plugin_sdk.json_any` 解析
   任意顶层 JSON 值，OpenRouter `/auth/key`、文心 OAuth、短信网关与 `llm_protocols` 共享探针
   不再用只认顶层对象的 `safe_json` 丢掉顶层 JSON 数组 / 字符串（含 Unicode 转义后的机器码，
@@ -243,7 +253,7 @@
   `sign_probe`），`from eop_signer import *` 会 `AttributeError`；按模块实际导出修正
   （`cloud_ctyun` 1.0.4）。
 - **火山方舟类型注解**：`quota_probe` 的返回注解引用未导入的 `Optional`，
-  补齐 `from typing import Optional`（`llm_ark` 1.1.7）。
+  补齐 `from typing import Optional`（`llm_ark` 1.1.8）。
 - **测试 teardown 伪报错**：全局路径复原只把系统临时目录视为测试沙箱，仓库 `ROOT/tmp`
   下沙箱在前一模块快照中被误当仓库默认值，组合运行 pytest 时报 teardown ERROR；现统一
   归一化系统临时目录与 `ROOT/tmp` 两类沙箱。
