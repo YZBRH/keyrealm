@@ -317,6 +317,29 @@ def test_chat_completion_integer_zero_business_code_is_success():
     assert result["ok"] is True
 
 
+def _chat_completion_status(status, body):
+    response = httpx.Response(
+        status, text=body,
+        request=httpx.Request("POST", "http://relay.example/v1/chat/completions"))
+    with patch.object(llm_protocols, "make_client",
+                      lambda *a, **k: _PostClient(response)):
+        return llm_protocols.chat_completion(
+            "http://relay.example/v1", "sk-test", "test-model",
+            [{"role": "user", "content": "hi"}])
+
+
+def test_chat_completion_auth_invalid_requires_explicit_evidence():
+    natural = _chat_completion_status(
+        401, '{"error":{"message":"token expired"}}')
+    assert natural["ok"] is False
+    assert not natural.get("auth_invalid"), natural
+
+    explicit = _chat_completion_status(
+        401, '{"error":{"code":"invalid_api_key","message":"bad key"}}')
+    assert explicit["ok"] is False
+    assert explicit.get("auth_invalid") is True
+
+
 def test_chat_completion_bool_or_float_business_code_is_not_success():
     for code in ("false", "0.0"):
         result = _chat_completion(

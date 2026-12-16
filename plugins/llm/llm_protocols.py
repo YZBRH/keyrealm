@@ -121,6 +121,75 @@ def _gemini_error_hint(status: int, payload, text: str) -> str:
 
 _SERVER_ERROR_RE = re.compile(r"\bhttp\s+5\d\d\b", re.IGNORECASE)
 
+# 对话探针里「中转站的模型账户池没有可用账号 / 渠道」类错误：即使上游用 503 返回，
+# 也说明的是模型路由/容量，不是凭据失效或整个对话端点故障。
+_MODEL_POOL_UNAVAILABLE_MARKERS = (
+    "no available accounts",
+    "no available account",
+    "no available channels",
+    "no available channel",
+    "无可用账号",
+    "无可用渠道",
+)
+
+# 对话探针里「这个探测模型不可用」类错误：只说明选中的模型不可用，并不是凭据失效。
+# 典型原文：Ark ``404 ModelNotOpen``、兼容站 ``400 model_not_found``、
+# ``The model `foo` does not exist``、``ModelNotFound``。
+_MODEL_UNAVAILABLE_MARKERS = (
+    "modelnotopen",
+    "model_not_open",
+    "model not open",
+    "modelnotfound",
+    "model_not_found",
+    "model not found",
+    "model not exist",
+    "model_not_exist",
+    "model does not exist",
+    "no such model",
+    "invalid model",
+    "model unavailable",
+    "model is not available",
+    "unsupported model",
+    "model not supported",
+    "模型不存在",
+    "模型未开通",
+    "模型不可用",
+    "不支持该模型",
+    "modelarts.81004",
+)
+
+# HTTP 404/405 只认错误前缀里的状态码（如 ``HTTP 404:`` / ``无法确认凭证状态 (HTTP 404)``），
+# 不把响应正文里随便出现的 ``http 404`` 当成模型不可用。
+_HTTP_MODEL_UNAVAILABLE_RE = re.compile(
+    r"(?:^|[\(（]\s*)http\s*(?:404|405)\b", re.IGNORECASE)
+_MODEL_DOES_NOT_EXIST_RE = re.compile(
+    r"\bmodel\b.{0,80}\bdoes not exist\b", re.IGNORECASE)
+# 81004 需要错误码字段 / ModelArts 错误码上下文，避免任意请求 ID 含 81004 误命中。
+_MODEL_ACCESS_CODE_RE = re.compile(
+    r'''(?:"(?:code|error_code|errcode)"|code)\s*[:=]\s*"?\s*81004\b''',
+    re.IGNORECASE)
+
+
+def is_model_pool_unavailable_error(error: str) -> bool:
+    """错误文本是否表明中转模型池 / 渠道暂时无可用账号（与凭据有效性无关）。"""
+    lowered = (error or "").lower()
+    return any(marker in lowered for marker in _MODEL_POOL_UNAVAILABLE_MARKERS)
+
+
+def is_model_unavailable_error(error: str) -> bool:
+    """错误文本是否表明**探测模型 / 中转模型池**不可用（与凭据有效性无关）。"""
+    text = error or ""
+    lowered = text.lower()
+    if is_model_pool_unavailable_error(text):
+        return True
+    if any(marker in lowered for marker in _MODEL_UNAVAILABLE_MARKERS):
+        return True
+    if _HTTP_MODEL_UNAVAILABLE_RE.search(text):
+        return True
+    if _MODEL_DOES_NOT_EXIST_RE.search(text):
+        return True
+    return bool(_MODEL_ACCESS_CODE_RE.search(text))
+
 
 def is_server_error_text(error: str) -> bool:
     """错误文本是否表明 HTTP 5xx（服务端 / 网关故障，不参与凭据与欠费判定）。"""
@@ -189,7 +258,8 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list,
         return {"ok": False, "error": f"执行异常（{type(exc).__name__}）"}
 
     status = resp.status_code
-    payload = safe_json(resp)
+    raw_payload = json_any(resp)
+    payload = raw_payload if isinstance(raw_payload, dict) else None
     if status == 200 and isinstance(payload, dict):
         # MiniMax 的 200 响应里带 `base_resp`（官方文档：成功时 `status_code == 0`）。
         # 它的业务错误**可以藏在 200 里**，只看 HTTP 状态码会漏判成成功——这里必须叠加判断。
@@ -258,7 +328,12 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list,
         return {"ok": False, "error": f"账户欠费或无可用额度 (HTTP {status})"}
     detail = f": {snippet}" if snippet else ""
     if status in (400, 401, 403):
-        return {"ok": False, "error": f"鉴权或请求错误 (HTTP {status}){detail}"}
+        result = {"ok": False, "error": f"鉴权或请求错误 (HTTP {status}){detail}"}
+        # 与 401/403 统一口径一致：只认机器可读码 / 明确点名 Key 的固定文案，
+        # 不把自然语言 ``token expired`` / ``unauthorized`` 当作凭据无效证据。
+        if _credential_invalid_evidence(raw_payload, snippet):
+            result["auth_invalid"] = True
+        return result
     return {"ok": False, "error": f"HTTP {status}{detail}"}
 
 
@@ -691,7 +766,8 @@ def _probe_model_candidates(base_url: str, api_key: str, protocol: str, force: b
 
 def quota_chat_probe(base_url: str, api_key: str, protocol: str = "openai",
                      preferred_model: str = "", token_param: str = "max_tokens",
-                     force: bool = False) -> Optional[dict]:
+                     force: bool = False,
+                     diagnostics: Optional[dict] = None) -> Optional[dict]:
     """发一次最小对话请求，判断账户是否真的可用（欠费探测）。
 
     验证通过后，如果凭据开启了 ``probe_chat``，用 ``max_tokens=1`` 的一发请求确认
@@ -702,15 +778,19 @@ def quota_chat_probe(base_url: str, api_key: str, protocol: str = "openai",
 
     - ``{"account_info": {"chat_probe": "可用"}}``：实测通过；
     - ``{"account_info": {"chat_probe": "欠费"}, "message": "..."}``：实测发现账户欠费；
-    - ``{"status": "invalid", ...}``：实测对话接口返回 401/403 鉴权失败；
-    - ``{"status": "error", ...}``：实测对话接口明确不可用（如 503 无可用渠道）。
+    - ``{"status": "invalid", ...}``：实测对话接口返回明确的凭据无效证据（如 invalid_api_key）；
+    - ``{"status": "error", ...}``：实测对话接口明确不可用（通用 5xx 等）。
+      模型未开通 / 中转模型池暂无可用账号（含 503 无可用渠道）不属于凭据失效，
+      归入 ``None``（通过 ``diagnostics`` 说明原因，调用方保持 valid + 「异常」）。
 
     **``None`` 的语义保持「无法判定」不变**——`nvidia` 这类自己遍历候选、靠真值判断
     「这个模型有没有结论」的调用方依赖它（若失败也返回 dict，它们会在第一个候选失败时
     就收工）。把「异常」这一行摆到界面上是 ``make_quota_probe`` 的职责：
     它知道用户开了开关，``None`` 就说明「试过但没成」。
 
-    具体失败原因（哪个模型、报了什么）写进日志，不塞进界面上那一行。
+    具体失败原因（哪个模型、报了什么）写进日志，不塞进界面上那一行。若调用方传入
+    ``diagnostics``，全部候选都只是「模型 / 中转模型池不可用」时会填入
+    ``{"chat_probe_error": "模型（错误）"}``，供上层在保持 valid 的同时说明探测不可用原因。
 
     模型选择：``preferred_model`` 优先（用户在设置里指定），否则自动挑一个便宜的；
     候选模型不可用时换下一个，全试完仍无结论则返回 ``None``（不误报欠费）。
@@ -728,6 +808,8 @@ def quota_chat_probe(base_url: str, api_key: str, protocol: str = "openai",
     tried: list[str] = []
     auth_errors: list[str] = []
     unavailable_errors: list[str] = []
+    model_errors: list[str] = []
+    inconclusive_errors: list[str] = []
     for model in candidates:
         resp = chat_completion(
             base_url, api_key, model,
@@ -739,47 +821,65 @@ def quota_chat_probe(base_url: str, api_key: str, protocol: str = "openai",
         if resp.get("ok") or resp.get("reached_model"):
             return {"account_info": {"chat_probe": "可用"}}
         error = str(resp.get("error") or "")
-        if is_server_error_text(error):
+        stream_tried = False
+        while True:
             entry = f"{model}（{error[:80]}）"
+            lowered = error.lower()
+            # 1) 中转模型池 / 渠道无可用账号：即使 HTTP 503 也属于模型路由层，不是凭据错误。
+            if is_model_pool_unavailable_error(error):
+                tried.append(entry)
+                model_errors.append(entry)
+                break
+            # 2) 通用 5xx / 网关故障：优先于正文里的欠费、无订阅、模型等关键字，一律 error。
+            if is_server_error_text(error):
+                tried.append(entry)
+                unavailable_errors.append(entry)
+                break
+            # 3) 只有明确凭据无效证据才判 invalid；裸 401/403 / 自然语言 token expired 不算。
+            if resp.get("auth_invalid") or _credential_invalid_evidence(error, error):
+                tried.append(entry)
+                auth_errors.append(entry)
+                break
+            # 4) 402 / 欠费 / 无订阅：放在模型级匹配之前，避免被正文里的 404 等字样带偏。
+            if "402" in error or is_insufficient_balance(error):
+                return {
+                    "account_info": {"chat_probe": "欠费"},
+                    "message": "凭证有效，但账户欠费或无可用额度（已用最小对话实测）",
+                }
+            if is_subscription_missing(error):
+                return {
+                    "account_info": {"chat_probe": "无订阅"},
+                    "message": "凭证有效，但无可用订阅/套餐（已用最小对话实测）",
+                }
+            # 5) 其它模型级不可用（ModelNotOpen / model_not_found / 404/405 前缀等）。
+            if is_model_unavailable_error(error):
+                tried.append(entry)
+                model_errors.append(entry)
+                break
+            # 6) **仅支持流式的模型**：百炼有一批开源思考模型用非流式调用会直接回
+            # `parameter.enable_thinking only support stream call`；用流式再试一次，
+            # 失败后换用流式响应重新走完整个优先级判定。
+            if not stream_tried and _STREAM_ONLY_HINT in lowered:
+                stream_tried = True
+                streamed = chat_completion_stream(
+                    base_url, api_key, model,
+                    [{"role": "user", "content": "hi"}],
+                    protocol=protocol, max_tokens=1, token_param=token_param,
+                )
+                if streamed.get("ok") or streamed.get("reached_model"):
+                    return {"account_info": {"chat_probe": "可用"}}
+                error = str(streamed.get("error") or "")
+                continue
+            # 7) 其余错误：限流不降级；无明确证据的 4xx 归入探测不可用/不确定。
             tried.append(entry)
-            unavailable_errors.append(entry)
-            continue
-        # 402 / 欠费关键字 = 账户没钱（模型本身是能用的，说明请求已到计费环节）
-        if "402" in error or is_insufficient_balance(error):
-            return {
-                "account_info": {"chat_probe": "欠费"},
-                "message": "凭证有效，但账户欠费或无可用额度（已用最小对话实测）",
-            }
-        if is_subscription_missing(error):
-            return {
-                "account_info": {"chat_probe": "无订阅"},
-                "message": "凭证有效，但无可用订阅/套餐（已用最小对话实测）",
-            }
-        # **仅支持流式的模型**：百炼有一批开源思考模型用非流式调用会直接回
-        # `parameter.enable_thinking only support stream call`。遇到它就用流式再试一次，
-        # 否则这批模型的欠费探测永远是「异常」——而它们其实好得很。
-        if _STREAM_ONLY_HINT in error.lower():
-            streamed = chat_completion_stream(
-                base_url, api_key, model,
-                [{"role": "user", "content": "hi"}],
-                protocol=protocol, max_tokens=1, token_param=token_param,
-            )
-            if streamed.get("ok") or streamed.get("reached_model"):
-                return {"account_info": {"chat_probe": "可用"}}
-            error = f"{error}；改走流式后：{streamed.get('error')}"
-        # 其它错误（模型不存在 / 鉴权 / 限流）不构成欠费结论，换下一个候选；
-        # 同时记下明确的鉴权失败与「接口不可用」，全部候选失败后用于定性。
-        entry = f"{model}（{error[:80]}）"
-        tried.append(entry)
-        lowered = error.lower()
-        if "http 429" in lowered:
-            continue  # 限流只说明此刻繁忙，不能据此判凭据不可用
-        if ("http 401" in lowered or "http 403" in lowered
-                or "authentication" in lowered or "invalid api key" in lowered
-                or "unauthorized" in lowered):
-            auth_errors.append(entry)
-        elif "http " in lowered or "业务错误" in error:
-            unavailable_errors.append(entry)
+            if "http 429" in lowered:
+                break  # 限流只说明此刻繁忙，不能据此判凭据不可用
+            if ("http 400" in lowered or "http 401" in lowered
+                    or "http 403" in lowered):
+                inconclusive_errors.append(entry)
+            elif "http " in lowered or "业务错误" in error:
+                unavailable_errors.append(entry)
+            break
 
     log("欠费探测：试了 %d 个模型都没能确认账户可用 —— %s"
         % (len(tried), "；".join(tried[:5]) + ("…" if len(tried) > 5 else "")))
@@ -795,6 +895,8 @@ def quota_chat_probe(base_url: str, api_key: str, protocol: str = "openai",
             "account_info": {"chat_probe": "不可用"},
             "message": f"验证通过但对话接口实测不可用（已试 {len(tried)} 个模型）：{unavailable_errors[0]}",
         }
+    if (model_errors or inconclusive_errors) and isinstance(diagnostics, dict):
+        diagnostics["chat_probe_error"] = (model_errors or inconclusive_errors)[0]
     return None
 
 
@@ -987,6 +1089,7 @@ _AUTH_FAILURE_MESSAGES = (
     "incorrect api key",
     "invalid_api_key",
     "api key is invalid",
+    "api key invalid",
     "token expired",
 )
 
@@ -1013,6 +1116,7 @@ _CREDENTIAL_INVALID_MARKERS = (
     "please pass a valid api key",
     "incorrect api key",
     "api key is invalid",
+    "api key invalid",
     "invalid_iam_token",
     "invalid_client",
     "invalid_credentials",

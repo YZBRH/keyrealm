@@ -1,6 +1,6 @@
 {
   "name": "Anthropic",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "credential_type": "llm_anthropic",
   "author": "Keyrealm",
   "description": "验证 Anthropic API Key 有效性",

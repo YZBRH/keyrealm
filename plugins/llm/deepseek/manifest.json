@@ -1,6 +1,6 @@
 {
   "name": "DeepSeek",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "credential_type": "llm_deepseek",
   "author": "Keyrealm",
   "description": "验证 DeepSeek API Key 有效性，支持余额查询",

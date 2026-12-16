@@ -40,6 +40,11 @@ PROTOCOL = "openai_models"
 # 注意别把 `vision` 放进来：方舟的 `doubao-*-vision-*` 是**多模态对话模型**，能聊天。
 _NON_CHAT_HINTS = ("embedding", "embed", "seedance", "seedream", "tts", "asr",
                    "rerank", "moderation", "translation")
+# 方舟 documented/常用对话模型家族，默认/探测候选优先选这些，再选其它条目
+# （例如平台目录里可能同时挂着 coze 等未对当前账号开通的模型）。
+_PREFERRED_CHAT_HINTS = ("doubao", "seed", "deepseek", "glm", "qwen", "kimi",
+                         "moonshot", "minimax", "mistral")
+_CHEAP_HINTS = ("flash", "lite", "mini", "nano", "small", "turbo", "air")
 
 
 def _base_url(data: dict) -> str:
@@ -97,8 +102,18 @@ def list_models(data: dict, force: bool = False) -> list:
         name = str(item.get("id") or "").strip()
         if name and name not in names:
             names.append(name)
-    # 默认模型取的是本清单首项 → 让「能对话的」排在前面（非对话类沉底）
-    names.sort(key=lambda n: (any(h in n.lower() for h in _NON_CHAT_HINTS), n))
+    # 默认模型取的是本清单首项 → 让「能对话的、常用方舟模型、便宜款」排在前面
+    # （非对话类沉底；coze 等其它条目排在 doubao/seed 等常用对话模型之后）。
+    def _rank(name: str) -> tuple:
+        low = name.lower()
+        return (
+            any(h in low for h in _NON_CHAT_HINTS),
+            not any(h in low for h in _PREFERRED_CHAT_HINTS),
+            not any(h in low for h in _CHEAP_HINTS),
+            low,
+        )
+
+    names.sort(key=_rank)
     return names
 
 
@@ -132,12 +147,22 @@ def quota_probe(data: dict) -> Optional[dict]:
     candidates = candidates[:_PROBE_MAX_CANDIDATES]
     if not candidates:
         return quota_unknown()
+    reasons: list[str] = []
     for model in candidates:
-        verdict = quota_chat_probe(base_url, api_key, "openai", preferred_model=model)
+        diag: dict = {}
+        verdict = quota_chat_probe(base_url, api_key, "openai",
+                                   preferred_model=model, diagnostics=diag)
         if verdict:
             return verdict
+        if diag.get("chat_probe_error"):
+            reasons.append(diag["chat_probe_error"])
     log(f"{NAME}：欠费探测试了 {len(candidates)} 个候选都没结论（{'、'.join(candidates)}）"
         f"——方舟的清单会变、也不全是当前可调的，可在凭据里指定「探测使用的模型」")
+    if reasons:
+        return {
+            "account_info": {"chat_probe": "异常"},
+            "message": f"凭证有效，但对话探测不可用（{reasons[0]}）",
+        }
     return quota_unknown()
 
 

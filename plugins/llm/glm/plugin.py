@@ -32,6 +32,7 @@ from llm_protocols import (
     chat_completion,
     chat_completion_stream,
     fetch_models,
+    is_model_unavailable_error,
     probe_anthropic_messages,
     probe_anthropic_models,
     probe_openai_chat,
@@ -55,6 +56,26 @@ BALANCE_HOSTS = (
 
 PROTOCOL_OPENAI = "openai"
 PROTOCOL_ANTHROPIC = "anthropic"
+
+# 自动挑探测模型时优先便宜款（与 llm_protocols._PROBE_MODEL_HINTS 同一思路），
+# 避免自定义中转按字母序把 glm-4.5 排在 glm-5.3-flash 前面。
+_CHEAP_MODEL_HINTS = ("flash", "lite", "mini", "nano", "small", "haiku", "air",
+                      "turbo", "free", "8b", "7b")
+# 与 llm_protocols._PROBE_MODEL_EXCLUDE 同口径：嵌入 / 重排 / 语音 / 图像 / 翻译等
+# 非对话模型不能用于默认对话/探测候选（例如 ``text-embedding-3-small`` 名字里带 small）。
+_NON_CHAT_MODEL_HINTS = (
+    "embed", "rerank", "tts", "whisper", "moderation", "audio", "video", "image",
+    "dall", "flux", "stable-diffusion", "sd3", "veo", "sora", "banana",
+    "asr", "translation",
+)
+
+
+def _preferred_model_order(models) -> list:
+    names = [str(m).strip() for m in (models or []) if str(m).strip()]
+    names = [m for m in names
+             if not any(h in m.lower() for h in _NON_CHAT_MODEL_HINTS)]
+    hinted = [m for m in names if any(h in m.lower() for h in _CHEAP_MODEL_HINTS)]
+    return hinted + [m for m in names if m not in hinted]
 
 
 def base_url_of(data: dict) -> str:
@@ -269,7 +290,8 @@ def _verify(data: dict) -> VerifyResult:
 
     # 探测模型**绝不写死**：优先凭据自填的 `probe_model`，其次取运行时 `/models` 清单首项。
     protocol = protocol_for(base_url)
-    model = resolve_chat_model(data.get("probe_model"), lambda: list_models(data))
+    model = resolve_chat_model(data.get("probe_model"),
+                               lambda: _preferred_model_order(list_models(data)))
     if not model:
         # 拿不到模型（多半是 key 无效导致 /models 401）→ 退回**不需要模型**的 `/models` 探针。
         # 否则「坏 key」会被误报成「无法确定探测模型」，**假红比漏报更坑**。
@@ -281,6 +303,17 @@ def _verify(data: dict) -> VerifyResult:
         result = probe_anthropic_messages(base_url, api_key, model)
     else:
         result = probe_openai_chat(base_url, api_key, model)
+
+    # 对话探针失败可能是因为自动挑中的探测模型未开通 / 中转模型池暂无可用账号
+    # （ModelNotOpen、model_not_found、No available accounts 等）。这不是凭据无效：
+    # 退回不需要模型的 /models 探针重新确认 Key 本身；真正的 401/403 无效证据、
+    # 欠费、5xx / 超时仍保留原判定。
+    if result.status == "error" and is_model_unavailable_error(result.message):
+        fallback = (probe_anthropic_models(base_url, api_key)
+                    if protocol == PROTOCOL_ANTHROPIC
+                    else probe_openai_models(base_url, api_key))
+        if fallback.status in ("valid", "invalid", "restricted"):
+            result = fallback
 
     if result.status == "valid":
         # 官方 Key：先判断有没有 Coding Plan，再看余额。套餐额度与现金余额是两套计费，
@@ -340,7 +373,8 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
     if not base_url:
         return {"ok": False, "error": "需要填写 Base URL"}
     params = params or {}
-    model = resolve_chat_model(params.get("model"), lambda: list_models(data))
+    model = resolve_chat_model(params.get("model"),
+                               lambda: _preferred_model_order(list_models(data)))
     if not model:
         return {"ok": False, "error": "无法确定模型：请先选择模型（自动获取模型列表失败）"}
     return chat_completion(
@@ -361,7 +395,8 @@ def stream_action(action_id: str, params: dict, data: dict, on_delta) -> dict:
     base_url = base_url_of(data)
     if not base_url:
         return {"ok": False, "error": "需要填写 Base URL"}
-    model = resolve_chat_model(params.get("model"), lambda: list_models(data))
+    model = resolve_chat_model(params.get("model"),
+                               lambda: _preferred_model_order(list_models(data)))
     if not model:
         return {"ok": False, "error": "无法确定模型：请先选择模型（自动获取模型列表失败）"}
     return chat_completion_stream(
