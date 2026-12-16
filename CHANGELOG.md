@@ -37,6 +37,9 @@
 
 ### 变更
 
+- **OpenAI ChatGPT 登录态附加信息**：Codex 登录态模式改为展示「五小时剩余」「周剩余」两行
+  （由 `/backend-api/wham/usage` 两个额度窗的 `used_percent` 换算为剩余百分比，缺失窗口不显示，
+  文案与格式对齐 MiniMax），不再显示旧的单个「使用率」；API Key 模式不受影响。
 - **Firecrawl 改用 v2 端点**：官方已下线整套 v1（`/v1/*` 返回 410），验证与抓取 / 站点地图 /
   搜索全部走 `/v2/...`，并适配 v2 的字段结构。
 - **凭据表固定列**：凭据名称列与操作列在窄屏横向滚动时固定（左右吸附），不再裁掉名称或
@@ -88,7 +91,7 @@
   涉及版本：`llm_anthropic` 1.0.6、`llm_ark` 1.1.7、`llm_codebuddy` 1.0.11、
   `llm_dashscope` 1.1.6、`llm_deepseek` 1.0.7、`llm_gemini` 1.1.7、`llm_glm` 1.3.8、
   `llm_huawei_maas` 1.0.6、`llm_litellm` 1.0.7、`llm_mimo` 1.1.6、`llm_minimax` 1.1.6、
-  `llm_moonshot` 1.0.7、`llm_newapi` 1.1.6、`llm_nvidia` 1.1.6、`llm_openai` 1.0.7、
+  `llm_moonshot` 1.0.7、`llm_newapi` 1.1.6、`llm_nvidia` 1.1.6、`llm_openai` 1.0.8、
   `llm_openai_compatible` 1.2.7、`llm_openrouter` 1.0.10、`llm_sensenova` 1.0.6、
   `llm_siliconflow` 1.0.6、`llm_wenxin` 1.1.7。
 - **其他插件 401/403 JSON 凭据无效证据匹配（同类 sweep）**：新增 `plugin_sdk.json_any` 解析
