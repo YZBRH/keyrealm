@@ -366,7 +366,7 @@ def proxy():
 
 - **LLM 类**：附加信息只展示**余额**；无余额概念的 plan 账号展示**使用率**。余额由**各厂商自己的 `plugin.py`** 按各自的余额端点 best-effort 查询（金额合理性闸见下条）——目前 DeepSeek / Moonshot 有余额接口，智谱走控制台财务接口 `/api/biz/account/query-customer-account-report`（非公开 OpenAPI，Best-effort；国内站 CNY / Z.ai USD），并**先查 Coding Plan**（订阅列表 + 配额接口）：有有效套餐时按「余额 / 套餐名 / 五小时剩余 / 周剩余」分行展示（额度接口给的是已用百分比，展示时换算成剩余），无套餐只展示余额；官方站点已展示余额/套餐，**不再执行对话欠费探测**（附加信息里不会出现「实测 / chat_probe」行）；**统一规则：验证时已查到余额 / 用量 / 套餐的凭据一律跳过 `probe_chat` 对话探测**（见 §2.4），仅查不到账务信息时才使用该开关；套餐账号不会因按量付费余额为 0 被误判欠费；MiniMax M Plan 走 `GET {origin}/v1/token_plan/remains`
 （五小时 / 周剩余），小米 MiMo 按 Key 前缀分别走 `/v1/platform/balance`（sk-）与
-`/v1/platform/token_plan`（tp-/ttp-）；OpenRouter 用 `/credits` 计算余额与使用率；New API 优先 `/api/usage/token/`（令牌维度，含 已用额度 / 到期 / 模型限制 / 可选账号额度），查不到再退回 `/dashboard/billing/*`；阿里云百炼 Token Plan（`sk-sp-…`）必须选 `https://token-plan.<region>.maas.aliyuncs.com/compatible-mode/v1`（北京 / 新加坡，Key 与地域绑定），验证通过后显示「套餐 百炼 Token Plan」，额度仍需阿里云 AK/SK 查控制台；OpenAI 的 ChatGPT 登录态模式经实验性端点 `GET /backend-api/wham/usage` 把 5 小时窗（18000 秒）与周窗（604800 秒）的 `used_percent` 换算成「五小时剩余 / 周剩余」两行展示（付费套餐才查，取不到就不显示）；Anthropic / Gemini / DashScope / 火山方舟 / SenseNova / NVIDIA / 华为 MaaS / OpenAI / 硅基流动 /
+`/v1/platform/token_plan`（tp-/ttp-）；OpenRouter 用 `/credits` 计算余额与使用率；New API 优先 `/api/usage/token/`（令牌维度，含 已用额度 / 到期 / 模型限制 / 可选账号额度），查不到再退回 `/dashboard/billing/*`；阿里云百炼 Token Plan（`sk-sp-…`）必须选 `https://token-plan.<region>.maas.aliyuncs.com/compatible-mode/v1`（北京 / 新加坡，Key 与地域绑定），验证通过后显示「套餐 百炼 Token Plan」，额度仍需阿里云 AK/SK 查控制台；OpenAI 的 ChatGPT 登录态模式经实验性端点 `GET /backend-api/wham/usage` 把 5 小时窗（18000 秒）与周窗（604800 秒）的 `used_percent` 换算成剩余百分比，按「套餐 / 五小时剩余 / 周剩余」固定顺序展示（付费套餐才查，缺失窗口不显示；邮箱只在「登录态详情」中展示）；Anthropic / Gemini / DashScope / 火山方舟 / SenseNova / NVIDIA / 华为 MaaS / OpenAI / 硅基流动 /
 百度文心等均无 API Key 可查的余额或套餐接口（仅控制台、AK/SK 控制面或登录态），附加信息为空。
 - **各厂商账务接口速查**（均为 API Key 鉴权，Keyrealm 已接入或明确不接入）：
 
@@ -1247,7 +1247,7 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
   > 显示这份登录态有多旧），用户手动刷新成功后由插件写成本次时间。
   > 字段按模式显隐（`show_if`）：选 API Key 时只看到 API Key 那组，选 ChatGPT 登录态时只看到登录态那组。
   > **只读校验绝不换令牌**（`GET /v1/models`、`GET /backend-api/me` 与 best-effort 的
-  > `GET /backend-api/wham/usage` 都是只读；后者读付费套餐的额度窗，换算成「五小时剩余 / 周剩余」两行展示，缺失窗口不显示）。
+  > `GET /backend-api/wham/usage` 都是只读；后者读付费套餐的额度窗，按「套餐 / 五小时剩余 / 周剩余」固定顺序展示，缺失窗口不显示，邮箱仅保留在「登录态详情」中）。
   > 填了 `refresh_token` 时会多出「刷新 access_token」这个**手动**操作：它 `write: true`、
   > 带自定义确认文案，成功后新值经 `updated_data` **自动写回本凭据**——因为上游换令牌会**轮换**
   > refresh_token，不写回就会让本机 CLI 与库里的登录态永久错位。
