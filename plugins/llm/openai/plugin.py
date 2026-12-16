@@ -23,8 +23,8 @@
   不参与任何判定；用户手动刷新成功后由插件写成本次刷新时间。
 
 另外用到两个**非公开/实验性**的 chatgpt.com 端点（与 ``/backend-api/me`` 同源）：
-额度使用情况 ``GET /backend-api/wham/usage``（只读，用于「附加信息」的「使用率」一行）和
-Codex 对话 ``POST /backend-api/codex/responses``（SSE 流式，「操作」里的「简单对话」）。
+额度使用情况 ``GET /backend-api/wham/usage``（只读，用于「附加信息」的「五小时剩余」
+与「周剩余」两行）和 Codex 对话 ``POST /backend-api/codex/responses``（SSE 流式，「操作」里的「简单对话」）。
 两者 403 大概率是 Cloudflare 人机挑战，一律按「未完成/不可用」处理，**绝不判凭据失效**。
 
 代刷令牌会**轮换** refresh_token，属写副作用，因此绝不混进校验路径——只有用户点那个按钮时才做，
@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import base64
 import json
+import math
 import os
 import time
 from datetime import datetime, timezone
@@ -79,17 +80,17 @@ ORIGINATOR = "codex_cli_rs"
 USER_AGENT = "codex_cli_rs/0.157.1"
 
 # 另外两个 **非公开/实验性** 的 chatgpt.com 端点（与 /backend-api/me 同源，没有官方文档）：
-# 额度使用情况（只读，用于「附加信息」的「使用率」一行）
+# 额度使用情况（只读，用于「附加信息」的「五小时剩余」「周剩余」两行）
 CHATGPT_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 # Codex 对话（SSE 流式，「操作」里的「简单对话」）
 CHATGPT_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses"
 
-# 只有**付费套餐**才有额度窗（free 没有），因此只在付费套餐下才去读使用率。
+# 只有**付费套餐**才有额度窗（free 没有），因此只在付费套餐下才去读额度窗口。
 _USAGE_PLAN_PREFIXES = ("plus", "pro", "enterprise", "team", "business", "self_serve_business")
-# 额度窗口按**时长**辨认（响应里 primary/secondary 的顺序不可信）：18000 秒 = 5 小时窗，
-# 它就是界面上「使用率」要用的那个窗口（另一个 604800 秒 = 7 天窗）。
-_PRIMARY_WINDOW_SECONDS = 18000
-# 读使用率的短超时：它只是给「附加信息」锦上添花，不能拖慢 verify
+# 额度窗口按**时长**辨认（响应里 primary/secondary 的顺序不可信）：
+# 18000 秒 = 5 小时窗 → 「五小时剩余」，604800 秒 = 7 天窗 → 「周剩余」。
+_USAGE_WINDOW_LABELS = {18000: "五小时剩余", 604800: "周剩余"}
+# 读额度窗口的短超时：它只是给「附加信息」锦上添花，不能拖慢 verify
 _USAGE_TIMEOUT = 6.0
 
 # ── codex 对话的模型名 ────────────────────────────────────────────────────
@@ -575,39 +576,64 @@ def _probe_chatgpt_me(access_token: str, account_id: str):
     return None, None, f"HTTP {code}"
 
 
-# ── 额度使用情况（best-effort 只读；取不到就什么都不加） ──
+# ── 额度窗口（best-effort 只读；取不到就什么都不加） ──
 
 def _is_paid_plan(raw) -> bool:
     """套餐是否属于「有额度窗」的付费档（``free`` 排除在外）。
 
-    认不出来的一律当免费处理——宁可少读一次，也不要在 free 账号上显示一个空/假的使用率。
+    认不出来的一律当免费处理——宁可少读一次，也不要在 free 账号上显示一个空/假的额度值。
     """
     text = str(raw or "").strip().lower()
     return any(text == prefix or text.startswith(prefix) for prefix in _USAGE_PLAN_PREFIXES)
 
 
-def _pick_usage_window(rate_limit: dict) -> Optional[dict]:
-    """从 ``rate_limit`` 里挑出「使用率」要用的那个窗口。
+def _remaining_percent_text(used_percent) -> Optional[str]:
+    """``used_percent`` → 剩余百分比展示文本（如 ``"56%"``）。
 
-    响应里有 ``primary_window`` / ``secondary_window`` 两个窗口，但**顺序不可信**，
-    所以按 ``limit_window_seconds`` 判时长：18000 秒（5 小时）就是要用的那个。
-    认不出时长时退回名为 ``primary_window`` 的那个；两个都拿不到则返回 None（不显示）。
+    与 MiniMax 的展示格式对齐：``100 - 已用``，四舍五入到整数并夹在 0–100。
+    非数值 / NaN / 无穷大视为缺失（返回 ``None``）。
     """
+    try:
+        used = float(used_percent)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(used):
+        return None
+    remaining = max(0, min(100, round(100 - used)))
+    return f"{remaining}%"
+
+
+def _parse_usage_windows(rate_limit) -> Optional[dict]:
+    """把 ``rate_limit`` 里的 5 小时窗 / 周窗换算成「五小时剩余」「周剩余」。
+
+    响应里 ``primary_window`` / ``secondary_window`` 的顺序不可信，按
+    ``limit_window_seconds`` 辨认（18000 秒 = 5 小时，604800 秒 = 7 天）。
+    只输出实际存在且可解析的窗口；一个都没有则返回 ``None``（不显示）。
+    """
+    if not isinstance(rate_limit, dict):
+        return None
+    info: dict = {}
     for key in ("primary_window", "secondary_window"):
         window = rate_limit.get(key)
         if not isinstance(window, dict):
             continue
         try:
-            if int(window.get("limit_window_seconds")) == _PRIMARY_WINDOW_SECONDS:
-                return window
+            seconds = float(window.get("limit_window_seconds"))
         except (TypeError, ValueError):
             continue
-    fallback = rate_limit.get("primary_window")
-    return fallback if isinstance(fallback, dict) else None
+        if not math.isfinite(seconds):
+            continue
+        label = _USAGE_WINDOW_LABELS.get(int(seconds)) if seconds.is_integer() else None
+        if not label or label in info:
+            continue
+        text = _remaining_percent_text(window.get("used_percent"))
+        if text is not None:
+            info[label] = text
+    return info or None
 
 
-def _fetch_usage_rate(access_token: str, account_id: str) -> Optional[float]:
-    """读「额度使用率」，返回 0.0–1.0 或 ``None``。
+def _fetch_usage_windows(access_token: str, account_id: str) -> Optional[dict]:
+    """读「五小时剩余 / 周剩余」，返回可直接并入 ``account_info`` 的字典或 ``None``。
 
     **只读**接口（绝不触碰会轮换令牌的刷新路径）。任何异常——403 人机挑战、网络失败、
     非 JSON、字段缺失——都返回 ``None``：调用方据此**什么都不加**，界面上绝不出现假值，
@@ -625,32 +651,17 @@ def _fetch_usage_rate(access_token: str, account_id: str) -> Optional[float]:
     payload = safe_json(resp)
     if not isinstance(payload, dict):
         return None
-    rate_limit = payload.get("rate_limit")
-    if not isinstance(rate_limit, dict):
-        return None
-    window = _pick_usage_window(rate_limit)
-    if not window:
-        return None
-    try:
-        percent = float(window.get("used_percent"))
-    except (TypeError, ValueError):
-        return None
-    if percent != percent:  # NaN 防护
-        return None
-    return max(0.0, min(1.0, percent / 100.0))
+    return _parse_usage_windows(payload.get("rate_limit"))
 
 
 # ── 展示信息 ──────────────────────────────────────────────
 
-def _account_info(claims: dict, payload: Optional[dict], usage_rate: Optional[float] = None) -> Optional[dict]:
+def _account_info(claims: dict, payload: Optional[dict], usage: Optional[dict] = None) -> Optional[dict]:
     """凭据列表「附加信息」列。
 
-    前端 ``extraInfo()`` 只额外展示 2 项（``EXTRA_MAX = 2``）、且只认有中文标签的键，
-    所以固定项**只给 ``email`` 与 ``plan``**（渲染成「邮箱 x@y.com · 套餐 Plus」）——
-    账号 id / 订阅到期 / scopes 等一律放进 ``token_info`` 操作里，免得挤掉这两项。
-
-    ``usage_rate`` 是例外：前端对它有专门的「使用率 X%」行且**不吃** ``EXTRA_MAX`` 配额，
-    所以单独作为参数传入、有值时才追加（``None`` = 没读到，什么都不加）。
+    ``email`` / ``plan`` 渲染成「邮箱 x@y.com」「套餐 Plus」；额度窗口（``usage``）
+    以「五小时剩余 56%」「周剩余 77%」两行并入——与 MiniMax 的键名 / 格式一致，
+    缺失的窗口不输出（``None`` = 没读到，什么都不加）。
     """
     payload = payload if isinstance(payload, dict) else {}
     info: dict = {}
@@ -660,8 +671,8 @@ def _account_info(claims: dict, payload: Optional[dict], usage_rate: Optional[fl
     plan = _plan_label(claims.get("plan"))
     if plan:
         info["plan"] = plan
-    if usage_rate is not None:
-        info["usage_rate"] = usage_rate
+    if usage:
+        info.update(usage)
     return info or None
 
 
@@ -702,12 +713,12 @@ def _verify_chatgpt(auth: dict) -> VerifyResult:
             account_info=info,
         )
 
-    # ② 联网增强：先 best-effort 读一次额度使用率（只读、短超时、失败即忽略）。
+    # ② 联网增强：先 best-effort 读一次额度窗口（只读、短超时、失败即忽略）。
     #    只有付费套餐才有额度窗，free 账号不浪费这一次请求。
-    usage_rate = None
+    usage = None
     if _is_paid_plan(claims.get("plan")):
-        usage_rate = _fetch_usage_rate(auth["access_token"], account_id)
-    info = _account_info(claims, None, usage_rate)
+        usage = _fetch_usage_windows(auth["access_token"], account_id)
+    info = _account_info(claims, None, usage)
 
     verdict, payload, note = _probe_chatgpt_me(auth["access_token"], account_id)
     if verdict == "valid":
@@ -715,7 +726,7 @@ def _verify_chatgpt(auth: dict) -> VerifyResult:
         return VerifyResult(
             status="valid",
             message=f"登录态有效（已联网校验 chatgpt.com）{expiry}",
-            account_info=_account_info(claims, payload, usage_rate),
+            account_info=_account_info(claims, payload, usage),
         )
     if verdict == "invalid":
         return VerifyResult(
