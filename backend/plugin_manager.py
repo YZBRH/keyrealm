@@ -949,7 +949,7 @@ def plugin_uses_proxy(credential_type: str) -> bool:
     它用 `mail_common` 的自建 socket 读 `plugin_sdk.proxy()`、穿 SOCKS / HTTP CONNECT 隧道。
 
     真正**无出网请求**的插件在**模块级显式**声明 `USES_PROXY = False` 即可排除
-    （见 `docs/PLUGIN_GUIDE.md` §2.5；如 `cloudflare_tunnel` 纯离线格式校验）。
+    （见 `docs/PLUGIN_GUIDE.md` §2.5；如 `cloudflare_tunnel` 经本机 cloudflared 子进程自行出网、不经过框架 HTTP 代理）。
     **别照着旧版本的注释去给邮箱 / 微信 iLink 加这个声明**，那会把有用的「使用代理」
     选项藏掉。
     """

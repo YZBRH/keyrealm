@@ -1,6 +1,6 @@
 # Keyrealm 插件能力与操作审计
 
-- 日期：2026-12-12（2026-12-15 复核更新；2026-12-18 增补 3 个仅验证插件）
+- 日期：2026-12-12（2026-12-15 复核更新；2026-12-18 补充 Gitee / Cursor / Cloudflare Tunnel 的真实校验与只读操作）
 - 仓库：`/home/kali/vibecoding/Keyrealm`
 - 范围：`plugins/` 下全部 `manifest.json` 与各 `plugin.py` 的 `actions()` / `run_action()`
 
@@ -13,29 +13,26 @@
 
 ## 二、总结
 
-- 共 **77 个插件 / 12 个类别**；**72 个插件有操作**，操作声明合计 **220 条**（含互斥模式）。
-- 2026-12-18 增补：新增 3 个仅验证插件（`dev_gitee`、`api_cursor`、`cloud_cloudflare_tunnel`），均未声明操作，操作总数保持 220 条。
+- 共 **77 个插件 / 12 个类别**；**75 个插件有操作**，操作声明合计 **229 条**（含互斥模式）。
+- 2026-12-18：Gitee / Cursor / Cloudflare Tunnel 三个插件补充真实校验与只读操作（共 9 条：Gitee 4、Cursor 4、Cloudflare Tunnel 1），有操作插件数 72 → 75，操作总数 220 → 229；其中 Cloudflare Tunnel 声明 `batch_verify: false`，仅支持手动单条验证。
 - 上一轮（1.8.0）新增 **3 个服务**：
   1. 百度智能云千帆 v2（`api_baidu_ai` 增加 `bce_v3` 认证模式与「模型列表」）
   2. Langfuse（`api_langfuse`）
   3. TikHub（`api_tikhub`）
-- **5 个插件未提供操作**（`actions()` 未定义，按钮置灰）：
+- **2 个插件未提供操作**（`actions()` 未定义，按钮置灰）：
   - `api/google_api_credentials`：API Key 与 OAuth 客户端密钥是应用级密钥，没有可枚举资源，也没有除「验证本身」之外的只读查询端点；强行做列表/读取只会产生假操作。
   - `remote/rdp`：RDP 没有无副作用的读接口；任何操作都是登录尝试，会在目标侧留下认证记录，因此只做凭据验证，不提供操作。
-  - `dev/gitee`：仅做令牌验证，账号信息随 `verify` 的 `account_info` 返回，未额外声明操作。
-  - `api/cursor`：仅做 API Key 验证，账号信息随 `verify` 的 `account_info` 返回，未额外声明操作。
-  - `cloud/cloudflare_tunnel`：仅做本地格式校验（不发起网络请求、不建立隧道），无可用只读 API 操作。
 
 ## 三、按类别操作清单
 
 > 格式：`操作 id`（中文名）。标「写操作」的会修改远端数据或发送消息；标「需…」的是 `actions()` 的触发条件。
 
-### 3.1 API 服务（11 个插件 / 27 条操作）
+### 3.1 API 服务（11 个插件 / 31 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
 | 百度 AI 开放平台（`api_baidu_ai`） | 1.2.2 | `probe_permissions`（权限枚举）；`list_face_groups`（人脸库分组列表）；`list_face_users`（人脸库成员列表）；`refresh_access_token`（用 AK/SK 换取新 access_token）；`list_models`（模型列表，仅 `bce_v3` 模式） |
-| Cursor（`api_cursor`） | 1.0.0 | 无操作（仅验证；账号信息随验证返回） |
+| Cursor（`api_cursor`） | 1.1.0 | `account_info`（账号信息）；`list_models`（模型列表）；`list_agents`（云智能体）；`get_agent`（智能体详情） |
 | 字节扣子 Coze（`api_coze`） | 1.1.1 | `workspaces`（查看工作区）；`list_bots`（Bot 列表）；`bot_detail`（Bot 详情） |
 | Dify（`api_dify`） | 1.0.1 | `app_info`（应用信息）；`app_parameters`（应用参数）；`chat`（对话）；`run_workflow`（运行工作流） |
 | Firecrawl（`api_firecrawl`） | 1.2.0 | `scrape`（抓取网页）；`map`（站点地图）；`search`（搜索） |
@@ -46,7 +43,7 @@
 | Tavily（`api_tavily`） | 1.2.0 | `search`（执行搜索）；`extract`（网页抽取）；`map`（站点地图） |
 | TikHub（`api_tikhub`） | 1.0.2 | `user_info`（当前用户信息）；`video_detail`（作品详情） |
 
-### 3.2 云服务商（13 个插件 / 60 条操作）
+### 3.2 云服务商（13 个插件 / 61 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
@@ -54,7 +51,7 @@
 | AWS（`cloud_aws`） | 1.0.7 | `whoami`（查看调用者身份）；`list_regions`（区域列表）；`list_instances`（云主机实例列表）；`list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
 | 百度智能云（`cloud_baiducloud`） | 1.0.2 | `list_users`（IAM 子用户列表）；`list_groups`（IAM 用户组列表）；`list_roles`（IAM 角色列表）；`list_policies`（IAM 权限策略列表）；`list_buckets`（BOS 存储桶列表）；`list_objects`（BOS 对象浏览） |
 | Cloudflare（`cloud_cloudflare`） | 1.0.2 | `list_zones`（站点列表）；`list_dns_records`（DNS 记录）；`set_dns_record`（新增 / 修改 DNS 记录，写操作） |
-| Cloudflare Tunnel（`cloud_cloudflare_tunnel`） | 1.0.0 | 无操作（仅凭据格式离线校验） |
+| Cloudflare Tunnel（`cloud_cloudflare_tunnel`） | 1.1.0 | `probe`（注册探测，真实 cloudflared 注册校验；`batch_verify: false` 仅手动单条验证） |
 | 天翼云（`cloud_ctyun`） | 1.0.4 | `list_regions`（地域列表） |
 | Firebase 管理密钥（`firebase_admin`） | 1.1.0 | `details`（获取详细信息）；`list_apps`（应用列表） |
 | GCP 服务账号（`cloud_gcp`） | 1.2.0 | `list_projects`（项目列表）；`list_buckets`（存储桶列表）；`list_instances`（云主机列表）；`list_service_accounts`（服务账号列表） |
@@ -64,11 +61,11 @@
 | UCloud（`cloud_ucloud`） | 1.0.0 | `whoami`（账号信息）；`list_regions`（地域列表）；`list_projects`（项目列表）；`list_hosts`（云主机列表）；`list_eips`（弹性 IP 列表）；`list_firewalls`（防火墙列表） |
 | 火山引擎（`cloud_volcengine`） | 1.1.1 | `whoami`（账号信息）；`list_regions`（地域列表）；`list_zones`（可用区列表）；`list_instances`（云服务器列表）；`list_images`（镜像列表） |
 
-### 3.3 开发者平台（5 个插件 / 14 条操作）
+### 3.3 开发者平台（5 个插件 / 18 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| Gitee（`dev_gitee`） | 1.0.0 | 无操作（仅验证；账号信息随验证返回） |
+| Gitee（`dev_gitee`） | 1.1.0 | `account_info`（账号信息）；`list_repos`（我的仓库）；`repo_detail`（仓库详情）；`list_issues`（Issue 列表） |
 | GitHub（`dev_github`） | 1.0.1 | `account_info`（账号信息）；`list_repos`（我的仓库）；`repo_detail`（仓库详情）；`download_repo`（打包下载） |
 | HuggingFace（`dev_huggingface`） | 1.1.0 | `account_info`（查看账号信息）；`my_models`（我的模型）；`my_datasets`（我的数据集）；`my_spaces`（我的 Spaces）；`search_models`（模型搜索） |
 | npm（`dev_npm`） | 1.1.0 | `whoami`（当前用户）；`list_tokens`（访问令牌列表）；`user_profile`（用户资料） |
@@ -194,6 +191,12 @@
 - **操作**：`user_info`（当前用户信息，同一端点）；`video_detail`（作品详情，按作品 ID 走 `/api/v1/tiktok/app/v3/fetch_one_video`，按分享链接走 `.../fetch_one_video_by_share_url`）。两者均只读，但按调用计费。
 - **测试情况**：离线单测 `tests/test_tikhub_plugin.py`（约 43 项）。live 实测无效 Key：verify 判 invalid（HTTP 401），`user_info` 操作返回「鉴权失败：API Key 无效」。有效 Key 未反复 live 调用（按调用计费），以单测 + 官方契约核对；`video_detail` 官方明确按次扣费，未做 live。
 
+### 4.4 Gitee / Cursor / Cloudflare Tunnel（2026-12-18 补充）
+
+- **Gitee（`dev_gitee` 1.1.0）**：验证走真实联网 `GET /api/v5/user?access_token=...`，200 且含 `login` / `id` 才判 `valid`，并回填账号名 / 昵称 / 用户 ID；401/403 仅按明确凭据无效证据判定（403 权限不足判 `restricted`，裸 401/403 与 5xx 均判 `error`），错误正文令牌脱敏。只读操作：`account_info`（`GET /api/v5/user`）、`list_repos`（`GET /api/v5/user/repos`，支持 `page` / `per_page` 分页）、`repo_detail`（`GET /api/v5/repos/{owner}/{repo}`）、`list_issues`（`GET /api/v5/repos/{owner}/{repo}/issues`）。离线单测 `tests/test_gitee_plugin.py`（17 项，FakeClient）；live 实测有效令牌判 `valid`，四个只读操作均返回 200 并可正常渲染。
+- **Cursor（`api_cursor` 1.1.0）**：验证走真实验证 `GET {base_url}/v0/me`（`Authorization: Bearer`），按实际回包识别 `userEmail` / `apiKeyName`（兼容 `userId` / 姓名 / `email` 等字段），通过后展示邮箱 / Key 名称 / 用户 ID；401/403 按明确证据口径判定。只读操作：`account_info`（`GET /v0/me`）、`list_models`（`GET /v0/models`）、`list_agents`（`GET /v0/agents`，支持 `limit` / `cursor`）、`get_agent`（`GET /v0/agents/{id}`）。端点来自 Cursor Cloud Agents API（v0 legacy）并用真实 Key 核对：`/v0/me`、`/v0/models`、`/v0/agents`、`/v0/agents/{id}` 均返回 200；离线单测 `tests/test_cursor_plugin.py`（18 项，FakeClient）。
+- **Cloudflare Tunnel（`cloud_cloudflare_tunnel` 1.1.0）**：格式校验（Account Tag 32 位十六进制 / Tunnel ID UUID / Tunnel Secret Base64 32 字节 / 可选 Zone ID）通过后，临时生成 credentials JSON 与最小 ingress（catch-all `http_status:404`）配置，调用本机 `cloudflared`（可选字段 `cloudflared_path`，留空查 `PATH`）执行短时注册探测；日志出现 `Registered tunnel connection` 判 `valid`，明确认证 / 凭据错误（`Invalid tunnel secret` / `Unauthorized` / `Failed to get tunnel` / `tunnel not found` / 401 / 403 等）判 `invalid`，超时 / 提前退出 / 无明确结论 / 未找到 `cloudflared` 判 `error`；探测结束立即终止子进程并清理临时目录，日志与提示中的 Tunnel Secret 统一脱敏。manifest 声明 `batch_verify: false`（仅手动单条验证）；操作 `probe` 复用同一真实探测。离线单测 `tests/test_cloudflare_tunnel_plugin.py`（18 项，含 fake cloudflared 的成功 / 失败 / 超时 / 缺二进制 / 清理 / 脱敏 / 批处理排除）；另以真实 cloudflared 2026.12.2 实测：有效凭据约 2 秒内出现 `Registered tunnel connection` 判 `valid`，随机错误 Secret 出现 `Failed to get tunnel` 判 `invalid`，结束后无残留进程。
+
 ## 五、特殊说明
 
 1. **Firecrawl v1 → v2**：官方已下线整套 v1（`/v1/*` 返回 410 `ENDPOINT_REMOVED`）。插件的验证与 `scrape` / `map` / `search` 全部改走 `/v2/...`；额度查询先试 `/v2/team/credit-usage`（camelCase `remainingCredits` / `planCredits`），取不到再回退 v1 的 snake_case，都取不到就不显示。v2 的 `map.links` 是对象数组、`search.data` 是 `{web: [...]}` 信封。
@@ -206,5 +209,6 @@
 1. **部分服务未做在线实测**：OKX、Binance、HuggingFace、GCP 等因本机出网限制（网络不可达 / 无可用代理）未做在线实测，结论以离线单测 + 官方接口契约核对为准；其余标注「环境不通」的插件同理。
 2. **发送类与写操作未做 live**：`send_mail`、`webhook_send`（钉钉 / 企业微信）、QQ `send_message`、Discord `send_message`、短信实际发送、DNS 新增 / 修改、Cloudflare `set_dns_record`、`storage_anon.write_probe` 等均未对真实目标执行，避免产生真实消息、修改远端数据或费用。写操作均带 `write: true` 与二次确认。
 3. **TikHub 按调用计费**：`user_info` / `video_detail` 每次调用都会发起请求，`video_detail` 官方明确按次扣费；有效 Key 未反复 live 调用，避免消耗额度。
-4. **统计口径**：220 条操作声明包含互斥模式（百度 AI 新旧平台、钉钉 / 企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态），同一凭据实际可用的操作是该插件的子集。
+4. **统计口径**：229 条操作声明包含互斥模式（百度 AI 新旧平台、钉钉 / 企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态），同一凭据实际可用的操作是该插件的子集。
 5. **本文不含任何密钥 / 真实凭据**；live 测试仅记录判定结果，不记录凭据值。
+6. **Cloudflare Tunnel 探测副作用**：验证 / 注册探测会临时启动 `cloudflared` 建立短时隧道连接（ingress 为 404，不服务真实流量），结束后立即终止子进程并清理临时 credentials / config；该插件 `batch_verify: false`，不会进入批量验证，只能手动单条触发。

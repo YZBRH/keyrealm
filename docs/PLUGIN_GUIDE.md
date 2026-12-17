@@ -74,7 +74,7 @@ plugins/
 │   ├── volcengine/             # 火山引擎（签名器 volc_signer.py）
 │   ├── ctyun/                  # 天翼云 EOP（签名器 eop_signer.py）
 │   ├── cloudflare/             # Cloudflare（API Token / Email + Global API Key）
-│   └── cloudflare_tunnel/      # Cloudflare Tunnel（离线格式校验：Account Tag / Tunnel ID / Secret）
+│   └── cloudflare_tunnel/      # Cloudflare Tunnel（cloudflared 真实注册校验：Account Tag / Tunnel ID / Secret）
 ├── map/                        # 类别目录（地图）
 │   ├── category.json
 │   ├── amap/                   # 高德地图 Key（Web 服务 / JS API / iOS / Android / 小程序）
@@ -612,16 +612,16 @@ def quota_probe(data: dict):
 「用哪个代理」是**每个凭据的通用设置**，默认所有插件都会出现该选项——判据是插件**默认走代理**
 （对应 `backend/plugin_manager.plugin_uses_proxy()`，默认 `True`）。
 
-确实**完全不走网络**的插件在模块级显式声明即可把它从界面上隐去（例如 `cloudflare_tunnel` 纯离线格式校验）：
+不经过框架 Python HTTP 代理的插件在模块级显式声明即可把它从界面上隐去（例如 `cloudflare_tunnel` 通过本机 `cloudflared` 子进程自行出网，`USES_PROXY = False`）。注意这**不等于离线**：`USES_PROXY = False` 只表示代理选项没有意义，插件仍可能通过子进程联网验证：
 
 ```python
-USES_PROXY = False   # 本插件无出网请求，代理选项没有意义
+USES_PROXY = False   # 本插件不经过框架 HTTP 代理，代理选项没有意义（不代表离线）
 ```
 
 插件里只有**部分能力**纯本地时，另有两个模块级标记，让匿名模式不误拦这些调用（联网操作仍照常受约束）：
 
 ```python
-LOCAL_VERIFY = True             # verify() 纯本地，不发请求（如 cloudflare_tunnel）
+LOCAL_VERIFY = True             # verify() 恒纯本地、不发请求（联网与否随数据变化时改用 local_verify(data)）
 LOCAL_ACTIONS = {"token_info"}  # 这些 action 纯本地
 ```
 
@@ -637,7 +637,7 @@ def local_verify(data) -> bool:
 
 - 返回 `True` 表示本次 `verify` 完全本地、匿名模式放行；返回 `False` 按「会联网」处理。
 - 判定过程中抛异常同样按「会联网」处理（失败关闭，绝不误放行）。
-- 优先级：`USES_PROXY = False`（整个插件无出网，直接短路）→ `LOCAL_VERIFY = True`（`verify` 恒为本地）
+- 优先级：`USES_PROXY = False`（不使用框架 HTTP 代理，匿名模式直接短路放行）→ `LOCAL_VERIFY = True`（`verify` 恒为本地）
   → 前两者都不成立时才调用 `local_verify(data)`；它只影响 `verify`，不改变 action 的判定。
 - 适用场景：仅当 `verify` 的联网与否随数据变化时使用；若 `verify` 恒为本地，直接写 `LOCAL_VERIFY = True` 即可。
 
@@ -1124,11 +1124,11 @@ codebuddy（腾讯 CodeBuddy 客户端登录态）。
 **api/ 类别（11 个）**：firecrawl（网页抓取）、tavily（搜索）、metaso（秘塔 AI 搜索）、fofa（FOFA 网络空间测绘）、
 coze（字节扣子）、dify（Dify 应用 / 工作流）、langfuse（Langfuse Public API）、tikhub（TikHub 社媒数据 API）、
 google_api_credentials（Google API，一对 key/secret）、baidu_ai（百度 AI 开放平台，credential_type=`api_baidu_ai`；
-支持 AK/SK、直填 access_token 与千帆 v2 的 bce-v3 API Key）、cursor（Cursor API Key，Bearer 验证 `GET /v0/me`）。
+支持 AK/SK、直填 access_token 与千帆 v2 的 bce-v3 API Key）、cursor（Cursor API Key，Bearer 验证 `GET /v0/me`，并提供账号信息 / 模型列表 / 云智能体列表与详情操作）。
 
 **dns/ 类别（3 个）**：dnspod、duckdns、godaddy。
 
-**dev/ 类别（5 个）**：github（令牌）、huggingface、wandb（Weights & Biases）、npm（npm 访问令牌）、gitee（Gitee 私人令牌，`GET /api/v5/user`）。
+**dev/ 类别（5 个）**：github（令牌）、huggingface、wandb（Weights & Biases）、npm（npm 访问令牌）、gitee（Gitee 私人令牌，`GET /api/v5/user`，并提供账号信息 / 仓库列表 / 仓库详情 / Issue 列表只读操作）。
 
 **im/ 类别（10 个）**：feishu（飞书）、dingtalk（钉钉）、wecom（企业微信）、telegram（Bot）、discord（Webhook）、
 qq_bot（QQ 频道机器人）、wechat_ilink（微信 iLink Bot）、telegram_apihash（Telegram API ID / Hash）、
@@ -1145,7 +1145,7 @@ gcp（GCP 服务账号）、huaweicloud（华为云 AK/SK）、firebase（Fireba
 jdcloud（京东云 AK/SK）、ucloud（UCloud PublicKey/PrivateKey）、baiducloud（百度智能云 BCE AK/SK）、
 volcengine（火山引擎 AK/SK，可选 STS 临时凭据的 session_token）、ctyun（天翼云 AK/SK）、
 cloudflare（Cloudflare API Token，或 Email + Global API Key）、
-cloudflare_tunnel（Cloudflare Tunnel：Account Tag / Tunnel ID / Tunnel Secret / 可选 Zone ID；**仅本地格式校验**，不联网、不启动 `cloudflared tunnel run`，格式通过时返回 `unknown` / 未验证）。
+cloudflare_tunnel（Cloudflare Tunnel：Account Tag / Tunnel ID / Tunnel Secret / 可选 Zone ID / 可选 `cloudflared_path`；格式校验通过后临时生成 credentials JSON 与最小 ingress 配置，调用本机 `cloudflared` 做短时注册探测——看到 `Registered tunnel connection` 判 `valid`，明确认证 / 凭据错误判 `invalid`，超时 / 缺少 `cloudflared` 等判 `error`；探测结束立即终止子进程并清理临时文件。`USES_PROXY = False`（cloudflared 自行出网，不经过 Python 代理），声明 `batch_verify: false`，**仅支持手动单条验证**）。
 国内五家（京东云 / UCloud / 百度智能云 / 火山引擎 / 天翼云）**一律只用只读接口做校验**
 （IAM 列举 / GetRegion / DescribeRegions / 资源池列表），且各自提供一组只读查询操作
 （身份、地域、可用区、云主机等）；`region` / `region_id` 为选填默认地域，只影响查询与部分端点选择，
@@ -1218,13 +1218,14 @@ FTP 操作为目录浏览（`list_dir`）与下载（`download`，带进度、�
 Telnet 操作为读取 Banner（`banner`，不登录）；RDP 不定义 `actions()`，只做凭据验证。
 SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些登录校验都会在目标侧留下认证记录。
 
-> 说明：标记 `batch_verify: false`（只能手动单个验证）的共**五个**：
+> 说明：标记 `batch_verify: false`（只能手动单个验证）的共**六个**：
 > `dns/duckdns` 的校验本身是写操作（先写入 `1.1.1.1` 确认生效再还原原值）；
 > `im/telegram_apihash` 与 `mail/gateway`（`credential_type` 仍为历史的 `sms_gateway`）则是判定常为
 > 「未验证」（前者要登录态、后者多数厂商没有只读接口），批量跑会把人工判定的状态刷成「未验证」；
 > `im/wechat_mp` 与 `im/wechat_miniprogram` 是因为 **access_token 是账号级的**——
 > 批量并发取 token 会互相作废、还可能打断同一账号下其它正在运行的系统
-> （插件本身走 `stable_token` + `force_refresh=false`，只在账号当前没有可用 token 时才新签发）。
+> （插件本身走 `stable_token` + `force_refresh=false`，只在账号当前没有可用 token 时才新签发）；
+> `cloud/cloudflare_tunnel` 是因为验证会临时启动 `cloudflared` 建立真实隧道连接，只应手动单条触发。
 
 > 本节共 **77 个**、**12 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
 > 「插件管理」里的**禁用**即可（状态记在 `plugins/.state.json`，见 §1.1），无需删除目录——
@@ -1321,6 +1322,7 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
   > 写新云插件时**不要**凭印象重写签名——各家的签名器自成一份模块，细节见本节末尾附录。
   - cloudflare —— **域名（站点）列表 → 行内「解析」下钻到解析记录 → 行内「修改」**，以及行内「新增」
     （同一个表单，留空 `record_id` 即新增）
+  - cloudflare_tunnel —— 注册探测（`probe`，真实调用本机 `cloudflared` 做短时注册校验；`batch_verify: false`，仅手动单条验证）
   - gcp —— 项目列表 · 存储桶列表 · 云主机列表 · 服务账号列表（均为只读，按所选项目查询）；
     firebase —— 获取详细信息 · 应用列表
 - **storage**：s3（**任意 S3 兼容对象存储**）—— `list_buckets`（桶列表）→ 行内「预览」下钻 `list_objects`
@@ -1341,7 +1343,8 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
   > 坐标顺序三家不同：高德 `location` 是「**经度,纬度**」，百度与腾讯是「**纬度,经度**」。
 - **dev**：github —— 账号信息（含 `X-OAuth-Scopes` 权限）· **仓库列表 → 行内「打包下载」（`save_to`，弹另存为）**
   与行内「详情」下钻；huggingface —— 账号信息 · 我的模型 / 数据集 / Spaces · 模型搜索；
-  wandb —— 账号信息 · 项目列表；npm —— 当前用户 · 访问令牌列表 · 用户资料
+  wandb —— 账号信息 · 项目列表；npm —— 当前用户 · 访问令牌列表 · 用户资料；
+  gitee —— 账号信息 · 我的仓库（分页，行内「详情」/「Issues」下钻）· 仓库详情 · Issue 列表
 - **im**：feishu —— 应用信息与权限 · 机器人信息 · 用户详情（按 `open_id` 或邮箱）· 群组 · 知识库 · 云文档；
   dingtalk（应用：获取调用凭据 · 部门列表 · 成员列表；Webhook：发送文本消息（写））；
   wecom（应用：获取调用凭据 · 部门列表 · 成员列表 · 客户联系成员 · 成员外部联系人；
@@ -1354,7 +1357,8 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
   wechat_ilink —— 拉取消息（`list`，短轮询）→ 行内「下载」下钻到附件下载（图片 / 语音 / 文件 / 视频，
   CDN 密文本地 AES 解密后经 `save_to` 写盘）
 - **exchange**：okx（账户余额 · 持仓 · 未成交订单 · 账户配置）· binance（账户信息 · 现货余额 · 未成交订单 · 交易所时间）· guosen（实时行情 · 涨跌幅排名）
-- **api**：coze（工作区列表 · Bot 列表 → 行内「详情」下钻）· tavily（执行搜索 · 网页抽取 · 站点地图）·
+- **api**：cursor（账号信息 · 模型列表 · 云智能体列表 → 行内「详情」下钻 · 智能体详情）·
+  coze（工作区列表 · Bot 列表 → 行内「详情」下钻）· tavily（执行搜索 · 网页抽取 · 站点地图）·
   firecrawl（抓取网页 · 站点地图 · 搜索）· fofa（账号信息 · 资产搜索）·
   langfuse（项目列表 · 最近观测数据 · scores 列表）· tikhub（当前用户信息 · 作品详情）·
   metaso（搜索（`list`，行内「阅读」下钻）· 网页解析）·
@@ -1373,14 +1377,12 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
 - **remote**：ftp —— 目录浏览（`list_dir`）· 下载文件（`download`，`save_to`，带进度、可取消）·
   telnet —— Banner（`banner`）· ssh —— SSH 控制台（`console`）与文件管理（`files`）
 
-> 以上按**声明了操作（`actions()`）**的插件列举。以下 5 个**未定义 `actions()`**、
-> 目前只做凭据验证：`api/google_api_credentials`（原 `api/app_secret`）、`remote/rdp`、
-> `dev/gitee`、`api/cursor` 与 `cloud/cloudflare_tunnel`。
+> 以上按**声明了操作（`actions()`）**的插件列举。以下 2 个**未定义 `actions()`**、
+> 目前只做凭据验证：`api/google_api_credentials`（原 `api/app_secret`）与 `remote/rdp`。
 > `google_api_credentials` 只校验收到的应用级密钥对（Google API Key / OAuth Client Secret），验证用的只读接口不返回
 > 可浏览的资源；`rdp` 只做 CredSSP/NLA 登录校验（默认**不**回退完整登录，显式开启
 > 「允许回退完整登录」后才在服务器不支持 NLA 时回退一次完整 RDP 登录并立即断开），
-> 不建立桌面会话，故不提供列表 / 表单操作。`gitee` / `cursor` 的账号信息随验证直接返回；
-> `cloudflare_tunnel` 只做本地格式校验，不发起任何网络请求（返回 `unknown`）。
+> 不建立桌面会话，故不提供列表 / 表单操作。
 
 > **按权限显隐**：aliyun / tencentcloud / aws / huaweicloud / firebase / dify / feishu / github
 > **以及新增的 jdcloud / ucloud / baiducloud / volcengine / ctyun** 实现了

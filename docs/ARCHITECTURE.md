@@ -204,7 +204,7 @@ plugins/
 
 > 十二个类别共 77 个子插件：llm 20 / api 11 / im 10 / cloud 13 / storage 2 / dns 3 / dev 5 / map 3 /
 > exchange 3 / mail 2 / netdisk 1 / remote 4。
-> `cloudflare_tunnel` 是纯离线格式校验插件（`USES_PROXY = False` / `LOCAL_VERIFY = True`，格式通过时 `verify` 返回 `unknown`）。
+> `cloudflare_tunnel` 先做格式校验，再通过本机 `cloudflared` 子进程做真实注册探测（`USES_PROXY = False` 仅表示不经过框架 HTTP 代理，不代表离线；`batch_verify = false`，仅支持手动单条验证）。
 > 类别目录**不再强制**带共享模块——通用原语已上收 `backend/plugin_sdk.py`（框架暴露给插件的唯一接口层）；
 > 只有类别确有「类别特有」工具时才建一个（现仅 `llm/llm_common.py`、`mail/mail_common.py`、
 > `storage/storage_common.py + storage/storage_s3v4.py`、`remote/remote_common.py` 四例；**类别级共享模块必须带类别前缀**，

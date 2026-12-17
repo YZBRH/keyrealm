@@ -12,16 +12,26 @@
 
 ### 新增
 
-- **Gitee**：新增开发者平台插件（`dev_gitee`），以私人令牌调用 `GET /api/v5/user` 验证，
-  通过后展示账号名 / 昵称 / 用户 ID；401/403 仅在正文给出明确凭据无效证据时判 `invalid`
-  （403 权限不足判 `restricted`，裸 401/403 与 5xx 均判 `error`），错误正文中的令牌统一脱敏。
+- **Gitee**：新增开发者平台插件（`dev_gitee`），以私人令牌调用 `GET /api/v5/user` 做真实
+  联网验证，通过后展示账号名 / 昵称 / 用户 ID；401/403 仅在正文给出明确凭据无效证据时判
+  `invalid`（403 权限不足判 `restricted`，裸 401/403 与 5xx 均判 `error`），错误正文中的
+  令牌统一脱敏。提供只读操作：账号信息（`account_info`）、我的仓库（`list_repos`，支持
+  分页）、仓库详情（`repo_detail`）与 Issue 列表（`list_issues`）。
 - **Cursor**：新增 API 服务插件（`api_cursor`），以 `Authorization: Bearer` 调用
-  `GET {base_url}/v0/me`（默认 `https://api.cursor.com`，Base URL 可改）验证 API Key，
-  通过后展示 email / name / 用户 ID；前缀 `crsr_` 仅作提示不硬拒，401/403 按明确证据口径判定。
+  `GET {base_url}/v0/me`（默认 `https://api.cursor.com`，Base URL 可改）做真实联网验证，
+  按实际回包识别 `userEmail` / `apiKeyName`（及 `userId` / 姓名等）并展示邮箱 / Key 名称 /
+  用户 ID；前缀 `crsr_` 仅作提示不硬拒，401/403 按明确证据口径判定。提供只读操作：
+  账号信息（`account_info`）、模型列表（`list_models`）、云智能体列表（`list_agents`）与
+  智能体详情（`get_agent`）。
 - **Cloudflare Tunnel**：新增云服务商插件（`cloud_cloudflare_tunnel`），对 Account Tag、
-  Tunnel ID、Tunnel Secret（Base64 解码 32 字节）与可选 Zone ID 做**本地格式校验**；
-  不发起网络请求、不启动 `cloudflared tunnel run`，格式通过时如实返回 `unknown`（未验证），
-  格式错误判 `invalid`。
+  Tunnel ID、Tunnel Secret（Base64 解码 32 字节）与可选 Zone ID 做格式校验后，临时生成
+  credentials JSON 与最小 ingress 配置并调用本机 `cloudflared` 执行短时注册探测（真实联网
+  校验，需要安装 `cloudflared` 或配置可选字段 `cloudflared_path`；探测结束立即终止子进程并
+  清理临时文件）：看到 `Registered tunnel connection` 判 `valid`，明确认证 / 凭据错误判
+  `invalid`，超时、无明确结论或缺少 `cloudflared` 判 `error`；Tunnel Secret 在日志与提示中
+  统一脱敏。声明 `batch_verify: false`（仅支持手动单条验证），并提供「注册探测」
+  （`probe`）操作。
+  涉及版本：`dev_gitee` 1.1.0、`api_cursor` 1.1.0、`cloud_cloudflare_tunnel` 1.1.0。
 
 ### 变更
 
