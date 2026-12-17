@@ -47,6 +47,7 @@ CREATE TABLE settings (
 | `mcp_port` | MCP Server 监听端口（1–65535，默认 `8765`；被占用时报错不自动换） | `"8765"` |
 | `mcp_enabled` | 上次 MCP 开关（`"1"` = 桌面/Web 启动时自动恢复；CLI `mcp start` 成功写 1，停止写 0） | `"1"` |
 | `tls_version` | 全局默认 TLS 版本（`auto` / `1.0` / `1.1` / `1.2` / `1.3`） | `"auto"` |
+| `tls_verify` | 全局默认证书校验（`on` = 校验；空 / `off` = 不校验，默认） | `""` |
 | `auto_verify` | 保存时自动验证 | `"true"` |
 | `log_level` | 日志级别 | `"INFO"` |
 | `verify_proxy` | **全局代理地址的快照**（由 `global_proxy_id` 解析后写入，供 `VAULT_PROXY` 环境变量那条老通道用） | `"socks5://127.0.0.1:10808"` |

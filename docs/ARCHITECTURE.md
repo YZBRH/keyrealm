@@ -185,8 +185,8 @@ plugins/
 │   │   ├── manifest.json
 │   │   └── plugin.py
 │   ├── deepseek/
-│   └── …                     # 共 20 个 LLM 子插件
-├── api/                      # API 服务类别：firecrawl / tavily / metaso / fofa / coze / dify / google_api_credentials / baidu_ai（百度 AI 开放平台，含千帆 v2）/ langfuse / tikhub / cursor（共 11 个）
+│   └── …                     # 共 21 个 LLM 子插件
+├── api/                      # API 服务类别：firecrawl / tavily / metaso / fofa / coze / dify / google_api_credentials / baidu_ai（百度 AI 开放平台，含千帆 v2）/ langfuse / tikhub（共 10 个）
 ├── dns/                      # 域名解析：dnspod / duckdns / godaddy
 ├── dev/                      # 开发者平台：github / huggingface / wandb / npm / gitee
 ├── im/                       # 即时通讯：feishu / dingtalk / wecom / telegram / telegram_apihash / discord / qq_bot / wechat_ilink / wechat_mp / wechat_miniprogram（dingtalk、wecom 为「应用 / Webhook 双形态」）
@@ -202,9 +202,9 @@ plugins/
 > `mail/gateway` 是短信网关 / 接码服务商（一个插件内按 manifest 的 `vendor` 分派校验），它调用的就是普通
 > HTTPS API；放在 `mail/` 与 SMTP 同类别，不再单开类别。
 
-> 十二个类别共 77 个子插件：llm 20 / api 11 / im 10 / cloud 13 / storage 2 / dns 3 / dev 5 / map 3 /
+> 十二个类别共 77 个子插件：llm 21 / api 10 / im 10 / cloud 13 / storage 2 / dns 3 / dev 5 / map 3 /
 > exchange 3 / mail 2 / netdisk 1 / remote 4。
-> `cloudflare_tunnel` 先做格式校验，再通过本机 `cloudflared` 子进程做真实注册探测（`USES_PROXY = False` 仅表示不经过框架 HTTP 代理，不代表离线；`batch_verify = false`，仅支持手动单条验证）。
+> `cloudflare_tunnel` 先做格式校验，再由插件**原生实现**直连 Cloudflare 边缘完成短时注册握手（HTTP/2 + Cap'n Proto，`batch_verify = false` 仅支持手动单条验证；出网走框架代理设置）。
 > 类别目录**不再强制**带共享模块——通用原语已上收 `backend/plugin_sdk.py`（框架暴露给插件的唯一接口层）；
 > 只有类别确有「类别特有」工具时才建一个（现仅 `llm/llm_common.py`、`mail/mail_common.py`、
 > `storage/storage_common.py + storage/storage_s3v4.py`、`remote/remote_common.py` 四例；**类别级共享模块必须带类别前缀**，

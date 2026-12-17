@@ -12,26 +12,66 @@
 
 ### 新增
 
+- **TLS 证书校验开关（默认不校验，可开启）**：验证目标常是自签证书的自建站（LLM 中转、
+  内网服务），默认校验会让它们一律 `ConnectError (CERTIFICATE_VERIFY_FAILED)`。框架
+  `plugin_sdk` 的 `make_client()` / `ssl_context()` 默认**不校验**证书（TLS **版本**
+  策略不受影响、可组合生效）；新增凭据保留键 `_tls_verify`（空/`off` = 不校验，
+  `on` = 开启标准证书校验），按「凭据 > 插件/类别预设 > 全局 `tls_verify`」逐级解析，
+  与 `_tls_version` 同一套继承链。凭据编辑表单与默认设置对话框的「TLS 版本」处新增
+  「证书校验」下拉，「系统设置」新增全局「TLS 证书校验」项；对象存储插件的
+  `skip_tls_verify` 显式字段与 SMTP/IMAP 固定不校验行为不变。
+- **DashScope MaaS 专属端点形状识别**：`llm_dashscope` 识别 MaaS 专属端点
+  （`https://llm-<id>.<region>.maas.aliyuncs.com/api/v1`）的非 OpenAI 形状——
+  `GET {base}/models` 回 200 且 `success:true` + `output.models`（非空、元素含 `model`）
+  时判 `valid`，附加信息带模型数与首个模型；缺 models / 空 models / 非 JSON 仍判
+  `error`，恶意/网关页不会误判。共享 `llm_protocols` 新增 `probe_models_response`
+  （返回判定结果 + 原始响应，供厂商做自家形状的二次识别），`probe_openai_models`
+  行为不变。
+
+### 变更
+
+- **LLM 403 实名认证归 restricted**：共享 `llm_protocols` 的 models / chat / Responses
+  判定识别「identity verification / 实名认证」文案——Key 被服务端识别、仅账号需完成
+  实名认证的情况判 `restricted`（原判 `error`，误导向「无法确认凭证状态」）；明确的
+  凭据无效证据（`Invalid API key` 等）仍优先判 `invalid`。实测覆盖硅基流动
+  `{"message":"Access denied: please complete identity verification before trying again."}`。
+  以上三条共享层/框架行为变化同批生效，涉及版本（20 个 LLM 插件全部 patch+1）：
+  `llm_anthropic` 1.0.9、`llm_ark` 1.1.10、`llm_codebuddy` 1.0.12、`llm_dashscope` 1.1.9、
+  `llm_deepseek` 1.0.10、`llm_gemini` 1.1.10、`llm_glm` 1.3.11、`llm_huawei_maas` 1.0.9、
+  `llm_litellm` 1.0.10、`llm_mimo` 1.1.9、`llm_minimax` 1.1.10、`llm_moonshot` 1.0.10、
+  `llm_newapi` 1.1.9、`llm_nvidia` 1.1.9、`llm_openai` 1.0.12、
+  `llm_openai_compatible` 1.2.10、`llm_openrouter` 1.0.13、`llm_sensenova` 1.0.9、
+  `llm_siliconflow` 1.0.9、`llm_wenxin` 1.1.10。
+
+### 修复
+
 - **Gitee**：新增开发者平台插件（`dev_gitee`），以私人令牌调用 `GET /api/v5/user` 做真实
   联网验证，通过后展示账号名 / 昵称 / 用户 ID；401/403 仅在正文给出明确凭据无效证据时判
   `invalid`（403 权限不足判 `restricted`，裸 401/403 与 5xx 均判 `error`），错误正文中的
-  令牌统一脱敏。提供只读操作：账号信息（`account_info`）、我的仓库（`list_repos`，支持
-  分页）、仓库详情（`repo_detail`）与 Issue 列表（`list_issues`）。
-- **Cursor**：新增 API 服务插件（`api_cursor`），以 `Authorization: Bearer` 调用
+  令牌统一脱敏。提供操作：账号信息（`account_info`）、我的仓库（`list_repos`，支持分页，
+  行内「仓库详情」/「Issue 列表」/「打包下载」下钻且右键菜单文案各自唯一）、仓库详情
+  （`repo_detail`）、Issue 列表（`list_issues`）与打包下载（`download_repo`，
+  `GET /api/v5/repos/{owner}/{repo}/zip[/ref]` 流式另存为 zip 归档，404/403 脱敏报错）。
+  前端行内右键菜单的 label 改为优先展示插件声明的文案（无声明才回退「打开」）。
+- **Cursor**：新增插件（`api_cursor`，2026-12-18 起归入 LLM 模型类别，`credential_type`
+  与存量凭据不受影响），以 `Authorization: Bearer` 调用
   `GET {base_url}/v0/me`（默认 `https://api.cursor.com`，Base URL 可改）做真实联网验证，
   按实际回包识别 `userEmail` / `apiKeyName`（及 `userId` / 姓名等）并展示邮箱 / Key 名称 /
   用户 ID；前缀 `crsr_` 仅作提示不硬拒，401/403 按明确证据口径判定。提供只读操作：
   账号信息（`account_info`）、模型列表（`list_models`）、云智能体列表（`list_agents`）与
   智能体详情（`get_agent`）。
 - **Cloudflare Tunnel**：新增云服务商插件（`cloud_cloudflare_tunnel`），对 Account Tag、
-  Tunnel ID、Tunnel Secret（Base64 解码 32 字节）与可选 Zone ID 做格式校验后，临时生成
-  credentials JSON 与最小 ingress 配置并调用本机 `cloudflared` 执行短时注册探测（真实联网
-  校验，需要安装 `cloudflared` 或配置可选字段 `cloudflared_path`；探测结束立即终止子进程并
-  清理临时文件）：看到 `Registered tunnel connection` 判 `valid`，明确认证 / 凭据错误判
-  `invalid`，超时、无明确结论或缺少 `cloudflared` 判 `error`；Tunnel Secret 在日志与提示中
-  统一脱敏。声明 `batch_verify: false`（仅支持手动单条验证），并提供「注册探测」
-  （`probe`）操作。
-  涉及版本：`dev_gitee` 1.1.0、`api_cursor` 1.1.0、`cloud_cloudflare_tunnel` 1.1.0。
+  Tunnel ID、Tunnel Secret（Base64 解码 32 字节）与可选 Zone ID 做格式校验后，由插件
+  **原生实现**直连 Cloudflare 边缘（region1/2.argotunnel.com:7844，SNI `h2.cftunnel.com`）
+  完成一次短时注册握手——HTTP/2 服务端会话等边缘打开 control-stream，再以手写 Cap'n Proto
+  RPC 客户端发送 `Bootstrap` + pipelined `Call registerConnection`（协议复现自 cloudflared
+  `connection/*.go` 与 `tunnelrpc`，布局经 pycapnp 真实 schema 交叉验证），**无需安装
+  cloudflared**：边缘返回 connectionDetails（含机房代码）判 `valid`，明确拒绝（如
+  `Failed to get tunnel` / `Invalid tunnel secret`）判 `invalid`，连不上 / 超时 / 协议
+  异常判 `error`；收到结论立即 Finish + GOAWAY 断开，不建立真实隧道流量，Tunnel Secret
+  只进注册报文、日志与提示统一脱敏；出网走框架代理设置。声明 `batch_verify: false`
+  （仅支持手动单条验证），并提供「注册探测」（`probe`）操作。
+  涉及版本：`dev_gitee` 1.2.0、`api_cursor` 1.1.0、`cloud_cloudflare_tunnel` 1.2.0。
 
 ### 变更
 
@@ -49,12 +89,12 @@
   仍判 `error`）；OpenRouter `/auth/key` 401/403 纳入 `User not found`；Gemini
   `/models` 同时检查 `error.status` 与 `details[].reason`，`UNAUTHENTICATED` 不再被更细的
   `ACCOUNT_STATE_INVALID` 遮蔽。
-  涉及版本：`llm_anthropic` 1.0.8、`llm_ark` 1.1.9、`llm_dashscope` 1.1.8、
-  `llm_deepseek` 1.0.9、`llm_gemini` 1.1.9、`llm_glm` 1.3.10、`llm_huawei_maas` 1.0.8、
-  `llm_litellm` 1.0.9、`llm_mimo` 1.1.8、`llm_minimax` 1.1.9、`llm_moonshot` 1.0.9、
-  `llm_newapi` 1.1.8、`llm_nvidia` 1.1.8、`llm_openai` 1.0.11、
-  `llm_openai_compatible` 1.2.9、`llm_openrouter` 1.0.12、`llm_sensenova` 1.0.8、
-  `llm_siliconflow` 1.0.8、`llm_wenxin` 1.1.9。
+  涉及版本：`llm_anthropic` 1.0.9、`llm_ark` 1.1.10、`llm_dashscope` 1.1.9、
+  `llm_deepseek` 1.0.10、`llm_gemini` 1.1.10、`llm_glm` 1.3.11、`llm_huawei_maas` 1.0.9、
+  `llm_litellm` 1.0.10、`llm_mimo` 1.1.9、`llm_minimax` 1.1.10、`llm_moonshot` 1.0.10、
+  `llm_newapi` 1.1.9、`llm_nvidia` 1.1.9、`llm_openai` 1.0.12、
+  `llm_openai_compatible` 1.2.10、`llm_openrouter` 1.0.13、`llm_sensenova` 1.0.9、
+  `llm_siliconflow` 1.0.9、`llm_wenxin` 1.1.10。
 
 ## [1.8.0] - 2026-12-17
 

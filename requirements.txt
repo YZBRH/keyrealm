@@ -14,6 +14,10 @@ paramiko>=3.4
 # 只用于 plugins/remote/rdp，缺失时该插件会明确报错而不是把「服务可达」当成凭据有效。
 aardwolf>=0.2.16
 httpx[socks]>=0.27
+# h2：Cloudflare Tunnel 凭据的原生边缘握手（plugins/cloud/cloudflare_tunnel）
+# 需要 HTTP/2 服务端会话——纯 Python（连带 hpack / hyperframe），无 C 扩展。
+# 缺 h2 时该插件的校验会明确报「缺少 HTTP/2 库」而不是把网络错误当成凭据无效。
+h2>=4.1
 # PySocks：邮箱（SMTP/IMAP）走 SOCKS / HTTP CONNECT 隧道用。注释单独一行——
 # 写在包名后面容易被「按行取值」的解析器当成版本约束（构建脚本自己会先剥掉注释，
 # 但别的工具不一定）。

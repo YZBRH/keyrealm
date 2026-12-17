@@ -551,12 +551,15 @@ class VaultApi:
     def delete_proxy_chain(self, chain_id: str):
         return api.delete_proxy_chain(chain_id)
 
-    # ── TLS 版本策略 ──────────────────────────────────────
+    # ── TLS 策略（版本 + 证书校验） ───────────────────────
     def get_tls_options(self):
         return api.get_tls_options()
 
     def set_tls_version(self, value):
         return api.set_tls_version(value)
+
+    def set_tls_verify(self, value):
+        return api.set_tls_verify(value)
 
     # ── 类别 / 插件默认设置 ────────────────────────────────
     def get_credential_defaults(self, credential_type: str):
