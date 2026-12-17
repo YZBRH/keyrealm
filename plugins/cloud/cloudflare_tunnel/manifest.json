@@ -1,0 +1,46 @@
+{
+  "name": "Cloudflare Tunnel",
+  "version": "1.0.0",
+  "credential_type": "cloud_cloudflare_tunnel",
+  "author": "Keyrealm",
+  "description": "校验 Cloudflare Tunnel 凭据格式（离线校验，不连接 Cloudflare）",
+  "icon": "🚇",
+  "fields": [
+    {
+      "key": "account_tag",
+      "label": "Account Tag",
+      "type": "text",
+      "required": true,
+      "placeholder": "32 位十六进制 Account ID"
+    },
+    {
+      "key": "tunnel_id",
+      "label": "Tunnel ID",
+      "type": "text",
+      "required": true,
+      "placeholder": "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+    },
+    {
+      "key": "tunnel_secret",
+      "label": "Tunnel Secret",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "placeholder": "Base64 编码的 32 字节密钥（通常为 44 个字符）",
+      "hint": "仅做本地格式校验：不会启动 cloudflared tunnel run，也不会连接 Cloudflare"
+    },
+    {
+      "key": "zone_id",
+      "label": "Zone ID",
+      "type": "text",
+      "required": false,
+      "placeholder": "可选；32 位十六进制"
+    },
+    {
+      "key": "notes",
+      "label": "备注",
+      "type": "textarea",
+      "required": false
+    }
+  ]
+}

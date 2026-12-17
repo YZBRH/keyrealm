@@ -1,0 +1,24 @@
+{
+  "name": "Gitee",
+  "version": "1.0.0",
+  "credential_type": "dev_gitee",
+  "author": "Keyrealm",
+  "description": "验证 Gitee 私人令牌有效性",
+  "icon": "🔴",
+  "fields": [
+    {
+      "key": "access_token",
+      "label": "私人令牌",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "placeholder": "在 Gitee「设置 → 安全设置 → 私人令牌」生成"
+    },
+    {
+      "key": "notes",
+      "label": "备注",
+      "type": "textarea",
+      "required": false
+    }
+  ]
+}

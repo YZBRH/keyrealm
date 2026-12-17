@@ -1,0 +1,33 @@
+{
+  "name": "Cursor",
+  "version": "1.0.0",
+  "credential_type": "api_cursor",
+  "author": "Keyrealm",
+  "description": "验证 Cursor API Key 有效性",
+  "icon": "🖱️",
+  "fields": [
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "placeholder": "crsr_...",
+      "hint": "Cursor API Key 通常以 crsr_ 开头（仅提示，不强制校验前缀）"
+    },
+    {
+      "key": "base_url",
+      "label": "Base URL",
+      "type": "url",
+      "required": false,
+      "placeholder": "留空使用默认地址",
+      "default": "https://api.cursor.com"
+    },
+    {
+      "key": "notes",
+      "label": "备注",
+      "type": "textarea",
+      "required": false
+    }
+  ]
+}
