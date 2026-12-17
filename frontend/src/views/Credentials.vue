@@ -1518,6 +1518,7 @@ const ACCOUNT_INFO_LABELS = {
   hostingSite: 'Hosting 站点',
   token_expires_in: '令牌有效期（秒）',
   project_number: '项目号',
+  tunnel_id: 'Tunnel ID',
 }
 
 // 除余额/使用率/组织外，其余字段的展示顺序（只定顺序，不再限制条数）

@@ -1,4 +1,4 @@
-"""Gitee 插件单测：validate + verify 分支（FakeClient，不联网）。"""
+"""Gitee 插件单测：validate + verify + actions 分支（FakeClient，不联网）。"""
 from __future__ import annotations
 
 import importlib.util
@@ -56,12 +56,37 @@ class FakeClient:
         return self.response
 
 
+class SeqClient(FakeClient):
+    """按顺序返回多个响应，供一次操作测试多次请求（当前操作均为单请求）。"""
+    def __init__(self, *responses):
+        super().__init__()
+        self.responses = list(responses)
+
+    def get(self, url, headers=None, params=None, **kwargs):
+        self.calls.append({"url": url, "headers": headers or {}, "params": params or {}})
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
 def _verify(response, data=None):
     client = FakeClient(response)
     original = plugin.make_client
     plugin.make_client = lambda *a, **k: client
     try:
         result = plugin.verify(data if data is not None else DATA)
+    finally:
+        plugin.make_client = original
+    return result, client
+
+
+def _action(action_id, params=None, data=None, *responses):
+    client = SeqClient(*responses)
+    original = plugin.make_client
+    plugin.make_client = lambda *a, **k: client
+    try:
+        result = plugin.run_action(action_id, params or {}, data if data is not None else DATA)
     finally:
         plugin.make_client = original
     return result, client
@@ -174,8 +199,205 @@ def test_verify_redacts_token_in_error_snippet():
     assert "rejected" in result.message
 
 
-def test_no_actions_declared():
-    assert not hasattr(plugin, "actions")
+def test_actions_declared_only_with_token():
+    assert plugin.actions(None) == []
+    assert plugin.actions({}) == []
+    assert plugin.actions({"access_token": "   "}) == []
+
+    acts = plugin.actions(DATA)
+    assert [a["id"] for a in acts] == [
+        "account_info", "list_repos", "repo_detail", "list_issues"]
+    by_id = {a["id"]: a for a in acts}
+    assert by_id["list_repos"]["kind"] == "list"
+    assert [f["key"] for f in by_id["list_repos"]["fields"]] == ["page", "per_page"]
+    row_actions = {r["id"]: r for r in by_id["list_repos"]["row_actions"]}
+    assert row_actions["repo_detail"]["params"] == {
+        "owner": "$row.owner", "repo": "$row.name"}
+    assert row_actions["list_issues"]["params"] == {
+        "owner": "$row.owner", "repo": "$row.name"}
+    assert [f["key"] for f in by_id["repo_detail"]["fields"]] == ["owner", "repo"]
+    assert by_id["repo_detail"]["fields"][0]["required"] is True
+    assert "state" in {f["key"] for f in by_id["list_issues"]["fields"]}
+
+
+def test_action_account_info_success_and_errors():
+    payload = {
+        "id": 1938200, "login": "alice", "name": "Alice", "type": "User",
+        "email": None, "public_repos": 15, "followers": 2, "following": 3,
+        "created_at": "2018-05-16T14:27:34+08:00",
+    }
+    result, client = _action("account_info", {}, DATA, FakeResponse(payload))
+    assert result["ok"] is True, result
+    fields = {row["field"]: row["value"] for row in result["rows"]}
+    assert fields["用户名"] == "alice"
+    assert fields["用户 ID"] == "1938200"
+    assert fields["邮箱"] == "—"
+    call = client.calls[0]
+    assert call["url"] == "https://gitee.com/api/v5/user"
+    assert call["params"] == {"access_token": TOKEN}
+
+    result, _ = _action(
+        "account_info", {}, DATA,
+        FakeResponse({"message": f"bad token {TOKEN}"}, status=401))
+    assert result["ok"] is False
+    assert "401" in result["error"]
+    assert TOKEN not in result["error"]
+
+    result, _ = _action("account_info", {}, DATA, FakeResponse({"message": "ok"}))
+    assert result["ok"] is False
+    assert "无法确认账号信息" in result["error"]
+
+    result, _ = _action("account_info", {}, DATA, FakeResponse(_NOT_JSON, 200))
+    assert result["ok"] is False
+    assert "不是预期的 JSON" in result["error"]
+
+
+def test_action_list_repos_success_pagination_and_errors():
+    repos = [
+        {
+            "name": "repo-a", "private": True, "language": "Python",
+            "updated_at": "2026-12-01T00:00:00+08:00",
+            "stargazers_count": 3, "forks_count": 1, "default_branch": "main",
+            "owner": {"login": "alice"},
+        },
+        {
+            "name": "repo-b", "private": False, "language": None,
+            "updated_at": "2026-11-01T00:00:00+08:00",
+            "stargazers_count": 0, "forks_count": 0, "default_branch": "master",
+            "namespace": {"path": "org-a"},
+        },
+    ]
+    result, client = _action(
+        "list_repos", {"page": "2", "per_page": "2"}, DATA, FakeResponse(repos))
+    assert result["ok"] is True, result
+    assert result["total"] == 2 and result["has_more"] is True
+    assert result["rows"][0]["name"] == "repo-a"
+    assert result["rows"][0]["owner"] == "alice"
+    assert result["rows"][0]["private"] == "私有"
+    assert result["rows"][1]["owner"] == "org-a"
+    assert result["rows"][1]["private"] == "公开"
+    assert result["rows"][1]["language"] == "—"
+    call = client.calls[0]
+    assert call["url"] == "https://gitee.com/api/v5/user/repos"
+    assert call["params"] == {
+        "access_token": TOKEN, "page": 2, "per_page": 2, "sort": "updated"}
+
+    result, client = _action(
+        "list_repos", {"page": "0", "per_page": "999"}, DATA, FakeResponse([]))
+    assert result["ok"] is True and result["total"] == 0
+    assert client.calls[0]["params"]["page"] == 1
+    assert client.calls[0]["params"]["per_page"] == 100
+
+    result, _ = _action("list_repos", {}, DATA, FakeResponse({"message": "x"}))
+    assert result["ok"] is False
+    assert "格式异常" in result["error"]
+
+    result, _ = _action(
+        "list_repos", {}, DATA,
+        FakeResponse({"message": f"denied {TOKEN}"}, status=403))
+    assert result["ok"] is False
+    assert TOKEN not in result["error"]
+
+
+def test_action_repo_detail_success_errors_and_path_encoding():
+    payload = {
+        "full_name": "alice/repo-a", "private": False, "description": "demo",
+        "language": "Python", "default_branch": "main",
+        "stargazers_count": 3, "forks_count": 1, "watchers_count": 3,
+        "open_issues_count": 2, "license": "MIT",
+        "created_at": "2026-01-01T00:00:00+08:00",
+        "updated_at": "2026-12-01T00:00:00+08:00",
+        "pushed_at": "2026-12-02T00:00:00+08:00",
+        "html_url": "https://gitee.com/alice/repo-a", "owner": {"login": "alice"},
+    }
+    result, client = _action(
+        "repo_detail", {"owner": "a b", "repo": "r/x"}, DATA, FakeResponse(payload))
+    assert result["ok"] is True, result
+    fields = {row["field"]: row["value"] for row in result["rows"]}
+    assert fields["全名"] == "alice/repo-a"
+    assert fields["许可证"] == "MIT"
+    assert client.calls[0]["url"] == "https://gitee.com/api/v5/repos/a%20b/r%2Fx"
+    assert client.calls[0]["params"] == {"access_token": TOKEN}
+
+    for params in ({}, {"owner": "alice"}, {"repo": "repo-a"}):
+        result, _ = _action("repo_detail", params, DATA, FakeResponse(payload))
+        assert result["ok"] is False
+        assert "缺少 owner 或 repo" in result["error"]
+
+    result, _ = _action(
+        "repo_detail", {"owner": "alice", "repo": "missing"}, DATA,
+        FakeResponse({"message": f"not found {TOKEN}"}, status=404))
+    assert result["ok"] is False
+    assert "404" in result["error"]
+    assert TOKEN not in result["error"]
+
+    result, _ = _action(
+        "repo_detail", {"owner": "alice", "repo": "repo-a"}, DATA,
+        FakeResponse(["not", "object"]))
+    assert result["ok"] is False
+    assert "格式异常" in result["error"]
+
+
+def test_action_list_issues_success_and_errors():
+    issues = [
+        {
+            "number": 7, "title": "Fix bug", "state": "open",
+            "user": {"login": "bob"}, "comments": 2,
+            "created_at": "2026-12-01T00:00:00+08:00",
+            "updated_at": "2026-12-02T00:00:00+08:00",
+        },
+        {"id": 99, "title": "Closed", "state": "closed", "user": {"name": "Amy"}},
+    ]
+    result, client = _action(
+        "list_issues",
+        {"owner": "alice", "repo": "repo-a", "state": "all", "per_page": "10"},
+        DATA, FakeResponse(issues))
+    assert result["ok"] is True, result
+    assert result["total"] == 2
+    assert result["rows"][0]["number"] == 7
+    assert result["rows"][0]["user"] == "bob"
+    assert result["rows"][1]["number"] == 99
+    assert result["rows"][1]["user"] == "Amy"
+    call = client.calls[0]
+    assert call["url"] == "https://gitee.com/api/v5/repos/alice/repo-a/issues"
+    assert call["params"] == {
+        "access_token": TOKEN, "state": "all", "page": 1, "per_page": 10}
+
+    result, client = _action(
+        "list_issues", {"owner": "alice", "repo": "repo-a", "state": "weird"},
+        DATA, FakeResponse([]))
+    assert result["ok"] is True
+    assert client.calls[0]["params"]["state"] == "open"
+
+    result, _ = _action("list_issues", {"owner": "alice"}, DATA, FakeResponse([]))
+    assert result["ok"] is False
+    assert "缺少 owner 或 repo" in result["error"]
+
+    result, _ = _action(
+        "list_issues", {"owner": "alice", "repo": "repo-a"}, DATA,
+        FakeResponse({"message": f"bad {TOKEN}"}, status=401))
+    assert result["ok"] is False
+    assert TOKEN not in result["error"]
+
+
+def test_action_errors_missing_token_unknown_and_exception_redaction():
+    result, client = _action("account_info", {}, {}, FakeResponse({}))
+    assert result["ok"] is False
+    assert "缺少私人令牌" in result["error"]
+    assert client.calls == []
+
+    result, _ = _action("nope", {}, DATA, FakeResponse({}))
+    assert result["ok"] is False
+    assert "未知操作" in result["error"]
+
+    result, _ = _action(
+        "account_info", {}, DATA, httpx.ConnectError(f"boom {TOKEN}"))
+    assert result["ok"] is False
+    assert "执行异常" in result["error"]
+    assert TOKEN not in result["error"]
+
+
+def test_display_summary():
     assert plugin.get_display_summary(DATA) == "Gitee"
 
 

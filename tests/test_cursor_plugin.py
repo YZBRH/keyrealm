@@ -1,4 +1,4 @@
-"""Cursor 插件单测：validate + verify 分支（FakeClient，不联网）。"""
+"""Cursor 插件单测：validate + verify + actions 分支（FakeClient，不联网）。"""
 from __future__ import annotations
 
 import importlib.util
@@ -56,12 +56,36 @@ class FakeClient:
         return self.response
 
 
+class SeqClient(FakeClient):
+    def __init__(self, *responses):
+        super().__init__()
+        self.responses = list(responses)
+
+    def get(self, url, headers=None, params=None, **kwargs):
+        self.calls.append({"url": url, "headers": headers or {}, "params": params or {}})
+        response = self.responses.pop(0)
+        if isinstance(response, Exception):
+            raise response
+        return response
+
+
 def _verify(response, data=None):
     client = FakeClient(response)
     original = plugin.make_client
     plugin.make_client = lambda *a, **k: client
     try:
         result = plugin.verify(data if data is not None else DATA)
+    finally:
+        plugin.make_client = original
+    return result, client
+
+
+def _action(action_id, params=None, data=None, *responses):
+    client = SeqClient(*responses)
+    original = plugin.make_client
+    plugin.make_client = lambda *a, **k: client
+    try:
+        result = plugin.run_action(action_id, params or {}, data if data is not None else DATA)
     finally:
         plugin.make_client = original
     return result, client
@@ -93,6 +117,26 @@ def test_verify_valid_extracts_account_info():
     assert call["url"] == "https://api.cursor.com/v0/me"
     assert call["headers"]["Authorization"] == f"Bearer {API_KEY}"
     assert call["headers"]["Accept"] == "application/json"
+
+
+def test_verify_valid_real_v0_and_v1_shapes():
+    result, _ = _verify(FakeResponse({
+        "apiKeyName": "AI_Coding",
+        "createdAt": "2026-08-04T07:06:55.378Z",
+        "userEmail": "dev@example.com",
+    }))
+    assert result.status == "valid", result
+    assert result.account_info == {
+        "email": "dev@example.com", "key_name": "AI_Coding"}
+
+    result, _ = _verify(FakeResponse({
+        "apiKeyName": "Prod", "userEmail": "dev@example.com", "userId": 314,
+        "userFirstName": "Bo", "userLastName": "He",
+    }))
+    assert result.status == "valid", result
+    assert result.account_info == {
+        "email": "dev@example.com", "name": "Bo He",
+        "user_id": 314, "key_name": "Prod"}
 
 
 def test_verify_valid_custom_base_url_and_nested_identity():
@@ -127,6 +171,7 @@ def test_verify_200_non_expected_json_is_error():
         FakeResponse({"error": "invalid_api_key"}, 200),
         FakeResponse(["not", "a", "user"], 200),
         FakeResponse({"email": "", "id": None}, 200),
+        FakeResponse({"apiKeyName": "  ", "userEmail": ""}, 200),
     ):
         result, _ = _verify(response)
         assert result.status == "error", (response.text, result)
@@ -193,8 +238,181 @@ def test_verify_redacts_key_in_error_snippet():
     assert "rejected" in result.message
 
 
-def test_no_actions_declared():
-    assert not hasattr(plugin, "actions")
+def test_actions_declared_only_with_valid_credentials():
+    assert plugin.actions(None) == []
+    assert plugin.actions({}) == []
+    assert plugin.actions({"api_key": "  "}) == []
+    assert plugin.actions({"api_key": API_KEY, "base_url": "ftp://x"}) == []
+
+    acts = plugin.actions(DATA)
+    assert [a["id"] for a in acts] == [
+        "account_info", "list_models", "list_agents", "get_agent"]
+    by_id = {a["id"]: a for a in acts}
+    assert by_id["list_agents"]["kind"] == "list"
+    assert [f["key"] for f in by_id["list_agents"]["fields"]] == ["limit", "cursor"]
+    assert by_id["list_agents"]["row_actions"][0]["id"] == "get_agent"
+    assert by_id["list_agents"]["row_actions"][0]["params"] == {"id": "$row.id"}
+    assert by_id["get_agent"]["fields"][0]["key"] == "id"
+    assert by_id["get_agent"]["fields"][0]["required"] is True
+
+
+def test_action_account_info_success_and_errors():
+    payload = {
+        "apiKeyName": "AI_Coding",
+        "createdAt": "2026-08-04T07:06:55.378Z",
+        "userEmail": "dev@example.com",
+    }
+    result, client = _action("account_info", {}, DATA, FakeResponse(payload))
+    assert result["ok"] is True, result
+    fields = {row["field"]: row["value"] for row in result["rows"]}
+    assert fields["Key 名称"] == "AI_Coding"
+    assert fields["邮箱"] == "dev@example.com"
+    assert fields["创建时间"] == "2026-08-04T07:06:55.378Z"
+    call = client.calls[0]
+    assert call["url"] == "https://api.cursor.com/v0/me"
+    assert call["headers"]["Authorization"] == f"Bearer {API_KEY}"
+
+    result, _ = _action(
+        "account_info", {}, DATA,
+        FakeResponse({"error": f"bad {API_KEY}"}, status=401))
+    assert result["ok"] is False
+    assert "401" in result["error"]
+    assert API_KEY not in result["error"]
+
+    result, _ = _action("account_info", {}, DATA, FakeResponse({"status": "ok"}))
+    assert result["ok"] is False
+    assert "无法确认账号信息" in result["error"]
+
+    result, _ = _action("account_info", {}, DATA, FakeResponse(_NOT_JSON, 200))
+    assert result["ok"] is False
+    assert "不是预期的 JSON" in result["error"]
+
+
+def test_action_list_models_success_and_errors():
+    payload = {"models": ["composer-2.5", "gpt-5.6-sol-high"]}
+    result, client = _action("list_models", {}, DATA, FakeResponse(payload))
+    assert result["ok"] is True, result
+    assert result["rows"] == [
+        {"model": "composer-2.5"}, {"model": "gpt-5.6-sol-high"}]
+    assert client.calls[0]["url"] == "https://api.cursor.com/v0/models"
+
+    result, _ = _action("list_models", {}, DATA, FakeResponse({"models": "x"}))
+    assert result["ok"] is False
+    assert "格式异常" in result["error"]
+
+    result, _ = _action(
+        "list_models", {}, DATA,
+        FakeResponse({"message": f"denied {API_KEY}"}, status=403))
+    assert result["ok"] is False
+    assert "403" in result["error"]
+    assert API_KEY not in result["error"]
+
+
+def test_action_list_agents_success_params_and_errors():
+    payload = {
+        "agents": [
+            {
+                "id": "bc-1", "name": "Agent One", "status": "RUNNING",
+                "source": {"repository": "github.com/o/r", "ref": "main"},
+                "createdAt": "2026-08-06T03:45:51.407Z",
+                "linesAdded": 5, "filesChanged": 2,
+            },
+            {
+                "id": "bc-2", "name": "Agent Two", "status": "FINISHED",
+                "source": {}, "target": {"url": "https://cursor.com/agents/bc-2"},
+            },
+        ],
+        "nextCursor": "next-token",
+    }
+    result, client = _action(
+        "list_agents", {"limit": "999", "cursor": "abc"}, DATA, FakeResponse(payload))
+    assert result["ok"] is True, result
+    assert result["total"] == 2
+    assert result["has_more"] is True
+    assert result["rows"][0]["id"] == "bc-1"
+    assert result["rows"][0]["repository"] == "github.com/o/r"
+    assert result["rows"][0]["lines_added"] == 5
+    assert result["rows"][1]["repository"] == "—"
+    call = client.calls[0]
+    assert call["url"] == "https://api.cursor.com/v0/agents"
+    assert call["params"] == {"limit": 100, "cursor": "abc"}
+
+    result, client = _action(
+        "list_agents", {}, DATA, FakeResponse({"agents": [], "nextCursor": None}))
+    assert result["ok"] is True and result["has_more"] is False
+    assert client.calls[0]["params"] == {"limit": 20}
+
+    result, _ = _action("list_agents", {}, DATA, FakeResponse({"agents": "x"}))
+    assert result["ok"] is False
+    assert "格式异常" in result["error"]
+
+    result, _ = _action(
+        "list_agents", {}, DATA,
+        FakeResponse({"message": f"missing {API_KEY}"}, status=404))
+    assert result["ok"] is False
+    assert "404" in result["error"]
+    assert API_KEY not in result["error"]
+
+
+def test_action_get_agent_success_and_errors():
+    payload = {
+        "id": "bc/1", "name": "Agent", "status": "FINISHED",
+        "source": {"repository": "github.com/o/r", "ref": "main",
+                   "prUrl": "https://github.com/o/r/pull/1"},
+        "target": {"url": "https://cursor.com/agents/bc/1",
+                   "branchName": "agent-branch", "prUrl": "https://github.com/o/r/pull/1"},
+        "createdAt": "2026-08-06T03:45:51.407Z",
+        "linesAdded": 1, "filesChanged": 2,
+    }
+    result, client = _action("get_agent", {"id": "bc/1"}, DATA, FakeResponse(payload))
+    assert result["ok"] is True, result
+    fields = {row["field"]: row["value"] for row in result["rows"]}
+    assert fields["ID"] == "bc/1"
+    assert fields["目标分支"] == "agent-branch"
+    assert fields["变更文件数"] == "2"
+    assert client.calls[0]["url"] == "https://api.cursor.com/v0/agents/bc%2F1"
+
+    result, _ = _action("get_agent", {}, DATA, FakeResponse(payload))
+    assert result["ok"] is False
+    assert "缺少智能体 ID" in result["error"]
+
+    result, _ = _action(
+        "get_agent", {"id": "bc-1"}, DATA,
+        FakeResponse({"message": f"bad {API_KEY}"}, status=401))
+    assert result["ok"] is False
+    assert API_KEY not in result["error"]
+
+    result, _ = _action(
+        "get_agent", {"id": "bc-1"}, DATA, FakeResponse({"message": "x"}, status=200))
+    assert result["ok"] is False
+    assert "格式异常" in result["error"]
+
+
+def test_action_errors_missing_key_bad_base_unknown_and_exception():
+    result, client = _action("account_info", {}, {}, FakeResponse({}))
+    assert result["ok"] is False
+    assert "缺少 API Key" in result["error"]
+    assert client.calls == []
+
+    result, client = _action(
+        "account_info", {}, {"api_key": API_KEY, "base_url": "api.cursor.com"},
+        FakeResponse({}))
+    assert result["ok"] is False
+    assert "Base URL" in result["error"]
+    assert client.calls == []
+
+    result, _ = _action("nope", {}, DATA, FakeResponse({}))
+    assert result["ok"] is False
+    assert "未知操作" in result["error"]
+
+    result, _ = _action(
+        "account_info", {}, DATA, httpx.ConnectError(f"boom {API_KEY}"))
+    assert result["ok"] is False
+    assert "执行异常" in result["error"]
+    assert API_KEY not in result["error"]
+
+
+def test_display_summary():
     assert plugin.get_display_summary(DATA) == "Cursor"
 
 

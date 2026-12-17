@@ -1,10 +1,11 @@
 {
   "name": "Cloudflare Tunnel",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "credential_type": "cloud_cloudflare_tunnel",
   "author": "Keyrealm",
-  "description": "校验 Cloudflare Tunnel 凭据格式（离线校验，不连接 Cloudflare）",
+  "description": "通过本机 cloudflared 真实注册校验 Cloudflare Tunnel 凭据（仅支持手动单条验证），并提供注册探测操作",
   "icon": "🚇",
+  "batch_verify": false,
   "fields": [
     {
       "key": "account_tag",
@@ -27,7 +28,7 @@
       "required": true,
       "sensitive": true,
       "placeholder": "Base64 编码的 32 字节密钥（通常为 44 个字符）",
-      "hint": "仅做本地格式校验：不会启动 cloudflared tunnel run，也不会连接 Cloudflare"
+      "hint": "验证时会临时启动 cloudflared 连接 Cloudflare 边缘做短时注册探测（仅手动单条验证），不会修改隧道配置"
     },
     {
       "key": "zone_id",
@@ -35,6 +36,14 @@
       "type": "text",
       "required": false,
       "placeholder": "可选；32 位十六进制"
+    },
+    {
+      "key": "cloudflared_path",
+      "label": "cloudflared 路径",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空从 PATH 查找 cloudflared",
+      "hint": "可选。指定 cloudflared 可执行文件路径；未安装或不在 PATH 时填写"
     },
     {
       "key": "notes",
