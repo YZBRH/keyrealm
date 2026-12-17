@@ -13,9 +13,12 @@
 
 只读操作（均需令牌，错误正文统一脱敏，绝不回显令牌）：
 - ``account_info`` (list) 当前用户信息（``GET /api/v5/user``）
-- ``list_repos`` (list) 我的仓库（``GET /api/v5/user/repos``，支持分页）
+- ``list_repos`` (list) 我的仓库（``GET /api/v5/user/repos``，支持分页；行内「仓库详情」
+  /「Issue 列表」/「打包下载」下钻）
 - ``repo_detail`` (list) 仓库详情（``GET /api/v5/repos/{owner}/{repo}``）
 - ``list_issues`` (list) 仓库 Issue 列表（``GET /api/v5/repos/{owner}/{repo}/issues``）
+- ``download_repo`` (form) 打包下载仓库源码 zip 归档（``GET /api/v5/repos/{owner}/{repo}/zip``，
+  路径由前端「另存为」选好后经 params 传入）
 
 仅从框架层 backend.plugin_sdk 复用通用工具。
 """
@@ -27,6 +30,7 @@ from urllib.parse import quote, quote_plus
 from backend.plugin_sdk import (
     VerifyResult,
     body_snippet,
+    download_to_file,
     guarded,
     json_any,
     make_client,
@@ -333,12 +337,31 @@ def actions(data: dict) -> list[dict]:
                 {"key": "default_branch", "label": "默认分支", "width": 130, "mono": True},
             ],
             "row_actions": [
-                {"id": "repo_detail", "label": "详情",
+                {"id": "download_repo", "label": "打包下载",
                  "params": {"owner": "$row.owner", "repo": "$row.name"}},
-                {"id": "list_issues", "label": "Issues",
+                {"id": "repo_detail", "label": "仓库详情",
+                 "params": {"owner": "$row.owner", "repo": "$row.name"}},
+                {"id": "list_issues", "label": "Issue 列表",
                  "params": {"owner": "$row.owner", "repo": "$row.name"}},
             ],
             "empty_text": "该令牌下没有可见的仓库",
+        },
+        {
+            "id": "download_repo",
+            "name": "打包下载",
+            "kind": "form",
+            "group": "仓库",
+            "order": 35,
+            "description": "下载仓库源码 zip 归档（默认分支或指定分支 / 标签 / Commit）",
+            "fields": [
+                {"key": "owner", "label": "属主", "type": "text", "required": True,
+                 "placeholder": "用户名或组织名"},
+                {"key": "repo", "label": "仓库名", "type": "text", "required": True},
+                {"key": "ref", "label": "分支/标签/Commit", "type": "text",
+                 "placeholder": "留空 = 默认分支"},
+            ],
+            "submit": "下载",
+            "save_to": {"key": "path", "default_name": "$row.name.zip"},
         },
         {
             "id": "repo_detail",
@@ -592,16 +615,45 @@ def _run_list(action_id: str, params: dict, token: str) -> dict:
     return {"ok": False, "error": "未知操作"}
 
 
+def _run_download(params: dict, token: str) -> dict:
+    owner = (params.get("owner") or "").strip()
+    repo = (params.get("repo") or "").strip()
+    ref = (params.get("ref") or "").strip()
+    path = (params.get("path") or "").strip()
+    if not owner or not repo:
+        return {"ok": False, "error": "缺少 owner 或 repo"}
+    if not path:
+        return {"ok": False, "error": "未指定保存路径"}
+
+    # ref 里可能含 "/"（如 feature/x），保留斜杠交给 Gitee 解析；其余字符转义
+    url = f"{_repo_path(owner, repo)}/zip"
+    params_qs = {"access_token": token}
+    if ref:
+        url += f"/{quote(ref, safe='/')}"
+
+    with make_client() as client:
+        with client.stream("GET", url, params=params_qs, headers=_headers()) as resp:
+            if resp.status_code != 200:
+                return {"ok": False,
+                        "error": _action_error(resp, token, f"{owner}/{repo} 打包下载")}
+            ok, message = download_to_file(resp, path)
+    if not ok:
+        return {"ok": False, "error": message}
+    return {"ok": True, "output": f"已保存到 {message}"}
+
+
 def run_action(action_id: str, params: dict, data: dict) -> dict:
-    """执行只读操作：账号信息 / 仓库列表 / 仓库详情 / Issue 列表（绝不回显令牌）。"""
+    """执行只读操作：账号信息 / 仓库列表 / 仓库详情 / Issue 列表 / 打包下载（绝不回显令牌）。"""
     data = data or {}
     params = params or {}
     token = _field(data, TOKEN_FIELD)
     if not token:
         return {"ok": False, "error": "缺少私人令牌"}
     params = {k: v for k, v in params.items()
-              if k in ("owner", "repo", "state", "page", "per_page")}
+              if k in ("owner", "repo", "state", "page", "per_page", "ref", "path")}
     try:
+        if action_id == "download_repo":
+            return _run_download(params, token)
         return _run_list(action_id, params, token)
     except Exception as exc:  # noqa: BLE001 - 操作边界兜底
         return {"ok": False, "error": f"执行异常：{type(exc).__name__}"}

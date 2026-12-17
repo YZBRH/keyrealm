@@ -1,6 +1,7 @@
 """Gitee 插件单测：validate + verify + actions 分支（FakeClient，不联网）。"""
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import sys
@@ -38,6 +39,35 @@ class FakeResponse:
         return self._payload
 
 
+class FakeResponse:
+    def __init__(self, payload, status=200, text=None):
+        self._payload = payload
+        self.status_code = status
+        if text is not None:
+            self.text = text
+        elif payload is _NOT_JSON:
+            self.text = "<html>portal page</html>"
+        else:
+            self.text = json.dumps(payload, ensure_ascii=False)
+
+    def json(self):
+        if self._payload is _NOT_JSON:
+            raise ValueError("not json")
+        return self._payload
+
+
+class FakeStreamResponse:
+    """流式响应桩：download_to_file 只用 status_code 与 iter_bytes。"""
+
+    def __init__(self, chunks, status=200):
+        self._chunks = list(chunks)
+        self.status_code = status
+
+    def iter_bytes(self, chunk_size):
+        for chunk in self._chunks:
+            yield chunk
+
+
 class FakeClient:
     def __init__(self, response=None):
         self.response = response
@@ -55,6 +85,12 @@ class FakeClient:
             raise self.response
         return self.response
 
+    def stream(self, method, url, headers=None, params=None, **kwargs):
+        self.calls.append({"url": url, "headers": headers or {}, "params": params or {}})
+        if isinstance(self.response, Exception):
+            raise self.response
+        return contextlib.nullcontext(self.response)
+
 
 class SeqClient(FakeClient):
     """按顺序返回多个响应，供一次操作测试多次请求（当前操作均为单请求）。"""
@@ -62,12 +98,19 @@ class SeqClient(FakeClient):
         super().__init__()
         self.responses = list(responses)
 
-    def get(self, url, headers=None, params=None, **kwargs):
-        self.calls.append({"url": url, "headers": headers or {}, "params": params or {}})
+    def _next(self):
         response = self.responses.pop(0)
         if isinstance(response, Exception):
             raise response
         return response
+
+    def get(self, url, headers=None, params=None, **kwargs):
+        self.calls.append({"url": url, "headers": headers or {}, "params": params or {}})
+        return self._next()
+
+    def stream(self, method, url, headers=None, params=None, **kwargs):
+        self.calls.append({"url": url, "headers": headers or {}, "params": params or {}})
+        return contextlib.nullcontext(self._next())
 
 
 def _verify(response, data=None):
@@ -206,18 +249,26 @@ def test_actions_declared_only_with_token():
 
     acts = plugin.actions(DATA)
     assert [a["id"] for a in acts] == [
-        "account_info", "list_repos", "repo_detail", "list_issues"]
+        "account_info", "list_repos", "download_repo", "repo_detail", "list_issues"]
     by_id = {a["id"]: a for a in acts}
     assert by_id["list_repos"]["kind"] == "list"
     assert [f["key"] for f in by_id["list_repos"]["fields"]] == ["page", "per_page"]
+    # 行内动作 label 必须唯一且明确（右键菜单不能出现重复文案）
     row_actions = {r["id"]: r for r in by_id["list_repos"]["row_actions"]}
-    assert row_actions["repo_detail"]["params"] == {
-        "owner": "$row.owner", "repo": "$row.name"}
-    assert row_actions["list_issues"]["params"] == {
-        "owner": "$row.owner", "repo": "$row.name"}
+    assert row_actions["repo_detail"]["label"] == "仓库详情"
+    assert row_actions["list_issues"]["label"] == "Issue 列表"
+    assert row_actions["download_repo"]["label"] == "打包下载"
+    labels = [r["label"] for r in by_id["list_repos"]["row_actions"]]
+    assert len(labels) == len(set(labels))
+    for rid in ("repo_detail", "list_issues", "download_repo"):
+        assert row_actions[rid]["params"] == {"owner": "$row.owner", "repo": "$row.name"}
     assert [f["key"] for f in by_id["repo_detail"]["fields"]] == ["owner", "repo"]
     assert by_id["repo_detail"]["fields"][0]["required"] is True
     assert "state" in {f["key"] for f in by_id["list_issues"]["fields"]}
+    # download_repo：form 型 + save_to
+    assert by_id["download_repo"]["kind"] == "form"
+    assert by_id["download_repo"]["save_to"] == {"key": "path", "default_name": "$row.name.zip"}
+    assert [f["key"] for f in by_id["download_repo"]["fields"]] == ["owner", "repo", "ref"]
 
 
 def test_action_account_info_success_and_errors():
@@ -394,6 +445,59 @@ def test_action_errors_missing_token_unknown_and_exception_redaction():
         "account_info", {}, DATA, httpx.ConnectError(f"boom {TOKEN}"))
     assert result["ok"] is False
     assert "执行异常" in result["error"]
+    assert TOKEN not in result["error"]
+
+
+def test_action_download_repo_success_ref_and_path():
+    import tempfile
+
+    tmp_path = Path(tempfile.mkdtemp(prefix="gitee-dl-"))
+    target = tmp_path / "repo.zip"
+    result, client = _action(
+        "download_repo",
+        {"owner": "a b", "repo": "r/x", "ref": "feature/x", "path": str(target)},
+        DATA, FakeStreamResponse([b"PK\x03\x04", b"payload"]))
+    assert result["ok"] is True, result
+    assert "已保存到" in result["output"]
+    assert target.read_bytes() == b"PK\x03\x04payload"
+    assert not (tmp_path / "repo.zip.part").exists()
+    call = client.calls[0]
+    # ref 里的 "/" 保留给 Gitee 解析，其余字符转义；access_token 走查询串
+    assert call["url"] == "https://gitee.com/api/v5/repos/a%20b/r%2Fx/zip/feature/x"
+    assert call["params"] == {"access_token": TOKEN}
+
+
+def test_action_download_repo_missing_params():
+    result, _ = _action("download_repo", {"repo": "r"}, DATA, FakeStreamResponse([b"x"]))
+    assert result["ok"] is False
+    assert "缺少 owner 或 repo" in result["error"]
+
+    result, _ = _action(
+        "download_repo", {"owner": "a", "repo": "r"}, DATA, FakeStreamResponse([b"x"]))
+    assert result["ok"] is False
+    assert "未指定保存路径" in result["error"]
+
+
+def test_action_download_repo_http_errors_redact_token():
+    import tempfile
+
+    tmp_path = Path(tempfile.mkdtemp(prefix="gitee-dl-err-"))
+    target = tmp_path / "missing.zip"
+    result, _ = _action(
+        "download_repo",
+        {"owner": "alice", "repo": "missing", "path": str(target)},
+        DATA, FakeStreamResponse([b"x"], status=404))
+    assert result["ok"] is False
+    assert "404" in result["error"]
+    assert TOKEN not in result["error"]
+    assert not target.exists()
+
+    result, _ = _action(
+        "download_repo",
+        {"owner": "alice", "repo": "private", "path": str(target)},
+        DATA, FakeStreamResponse([b"x"], status=403))
+    assert result["ok"] is False
+    assert "403" in result["error"]
     assert TOKEN not in result["error"]
 
 

@@ -4,7 +4,7 @@
   "credential_type": "api_cursor",
   "author": "Keyrealm",
   "description": "验证 Cursor API Key 有效性，并提供账号、模型与云智能体查询",
-  "icon": "🖱️",
+  "icon": "logo.png",
   "fields": [
     {
       "key": "api_key",

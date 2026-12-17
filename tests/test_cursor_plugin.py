@@ -11,7 +11,7 @@ import httpx
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-PLUGIN_PATH = ROOT / "plugins" / "api" / "cursor" / "plugin.py"
+PLUGIN_PATH = ROOT / "plugins" / "llm" / "cursor" / "plugin.py"
 spec = importlib.util.spec_from_file_location("cursor_plugin_test", PLUGIN_PATH)
 plugin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plugin)

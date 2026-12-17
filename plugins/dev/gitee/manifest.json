@@ -1,10 +1,10 @@
 {
   "name": "Gitee",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "credential_type": "dev_gitee",
   "author": "Keyrealm",
-  "description": "验证 Gitee 私人令牌有效性，并提供账号信息、仓库与 Issue 查询",
-  "icon": "🔴",
+  "description": "验证 Gitee 私人令牌有效性，并提供账号信息、仓库 / Issue 查询与仓库打包下载",
+  "icon": "logo.png",
   "fields": [
     {
       "key": "access_token",

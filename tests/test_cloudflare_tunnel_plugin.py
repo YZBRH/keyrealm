@@ -1,23 +1,30 @@
-"""Cloudflare Tunnel 插件单测：格式校验 + 真实探测语义（fake cloudflared，不连真实 Cloudflare）。"""
+"""Cloudflare Tunnel 插件单测：格式校验 + 原生边缘握手（协议层打桩，不连真实 Cloudflare）。
+
+边缘应答 fixture（``_EDGE_RETURN_BOOTSTRAP`` / ``_EDGE_RETURN_REJECT``）是 2026-12-18
+用假凭据对真实边缘（region1.argotunnel.com:7844）捕获的应答原文：前者是 Bootstrap
+应答（answerId=0，content 为 capability 指针），后者是 registerConnection 的拒绝应答
+（ConnectionResponse.error，cause="Failed to get tunnel"）。编码器黄金字节
+（``_GOLDEN_*``）锁定手写 Cap'n Proto 消息的字节布局，防止回归。
+"""
 from __future__ import annotations
 
 import base64
-import contextlib
 import importlib.util
 import json
-import os
 import sys
-import tempfile
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+PLUGIN_DIR = ROOT / "plugins" / "cloud" / "cloudflare_tunnel"
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(PLUGIN_DIR))
 
-PLUGIN_PATH = ROOT / "plugins" / "cloud" / "cloudflare_tunnel" / "plugin.py"
+PLUGIN_PATH = PLUGIN_DIR / "plugin.py"
 spec = importlib.util.spec_from_file_location("cloudflare_tunnel_plugin_test", PLUGIN_PATH)
 plugin = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(plugin)
+
+import cloudflared_protocol  # noqa: E402  # 与插件同目录，spec 加载时经 sys.path 导入
 
 ACCOUNT_TAG = "0123456789abcdef0123456789abcdef"
 ZONE_ID = "fedcba9876543210fedcba9876543210"
@@ -30,78 +37,60 @@ DATA = {
     "zone_id": ZONE_ID,
 }
 
-_FAKE_PREAMBLE = """\
-import json, os, sys, time
-args = sys.argv[1:]
-def arg(name):
-    return args[args.index(name) + 1]
-creds_path = arg("--credentials-file")
-config_path = arg("--config")
-with open(creds_path, encoding="utf-8") as fh:
-    creds = json.load(fh)
-with open(config_path, encoding="utf-8") as fh:
-    config_text = fh.read()
-secret = creds.get("TunnelSecret", "")
-marker = os.environ.get("FAKE_CF_MARKER")
-if marker:
-    try:
-        mode = oct(os.stat(creds_path).st_mode & 0o777)
-    except OSError:
-        mode = ""
-    with open(marker, "w", encoding="utf-8") as fh:
-        json.dump({
-            "config": config_path, "creds": creds_path,
-            "creds_data": creds, "config_text": config_text,
-            "args": args, "pid": os.getpid(), "mode": mode,
-        }, fh)
-"""
+# ── 真实边缘应答 fixture（假凭据捕获） ──────────────────
+_EDGE_RETURN_BOOTSTRAP = bytes.fromhex(
+    "000000000b000000000000000100010003000000000000000000000002000100"
+    "0000000001000000000000000000000000000000000002000300000000000000"
+    "0100000017000000040000000100010001000000000000000000000000000000")
+_EDGE_RETURN_REJECT = bytes.fromhex(
+    "0000000012000000000000000100010003000000000000000000000002000100"
+    "0100000001000000000000000000000000000000000002000400000000000100"
+    "2500000007000000000000000100010000000000000000000000000002000100"
+    "00ca9a3b00000000010000000000000001000000aa0000004661696c65642074"
+    "6f206765742074756e6e656c000000000000000001000100")
+
+# ── 编码器黄金字节（锁定字节布局） ────────────────────────
+_GOLDEN_BOOTSTRAP = bytes.fromhex(
+    "0000000005000000000000000100010008000000000000000000000001000100"
+    "00000000000000000000000000000000")
+_GOLDEN_FINISH0 = bytes.fromhex(
+    "0000000004000000000000000100010004000000000000000000000001000000"
+    "0000000000000000")
+_GOLDEN_CALL = bytes.fromhex(
+    "000000002d000000000000000100010002000000000000000000000003000300"
+    "01000000000000009754e87fec9516f700000000000000000800000001000100"
+    "1400000000000200000000000000000000000000010000000000000001000100"
+    "0000000000000000000000000000000004000000010003000100000000000000"
+    "0000000000000000080000000000020031000000820000003400000001000200"
+    "050000000a010000150000000201000030313233343536373839616263646566"
+    "3031323334353637383961626364656600000000000000000001020304050607"
+    "08090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f1234567812341234"
+    "1234123456789abc000000000000000004000000000004000000000000000000"
+    "0d00000002000000090000000e000000110000007a000000150000003a000000"
+    "050000000a000000000000000000000000000000000000006b65797265616c6d"
+    "2d70726f62650000707974686f6e0000")
 
 
-@contextlib.contextmanager
-def _fake_exe(body: str):
-    with tempfile.TemporaryDirectory(prefix="kr-cf-test-") as tmp:
-        script = Path(tmp) / "fake-cloudflared"
-        script.write_text(f"#!{sys.executable}\n" + _FAKE_PREAMBLE + body,
-                          encoding="utf-8")
-        script.chmod(0o755)
-        marker = Path(tmp) / "marker.json"
-        old = os.environ.get("FAKE_CF_MARKER")
-        os.environ["FAKE_CF_MARKER"] = str(marker)
-        try:
-            yield script, marker
-        finally:
-            if old is None:
-                os.environ.pop("FAKE_CF_MARKER", None)
-            else:
-                os.environ["FAKE_CF_MARKER"] = old
-
-
-def _assert_process_dead(pid: int) -> None:
-    deadline = time.time() + 3
-    while time.time() < deadline:
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
-        except PermissionError:
-            return
-        time.sleep(0.05)
-    raise AssertionError(f"fake cloudflared 进程未终止: pid={pid}")
+def _patch_probe(monkey_outcome: dict):
+    """把插件的边缘探测替换成固定结果，返回还原函数。"""
+    original = plugin.cloudflared_protocol.probe_registration
+    plugin.cloudflared_protocol.probe_registration = lambda *a, **k: monkey_outcome
+    return lambda: setattr(plugin.cloudflared_protocol, "probe_registration", original)
 
 
 def test_constants_and_manifest():
-    assert plugin.USES_PROXY is False
+    # 原生实现走框架代理（sdk.proxy()），模块不再声明 USES_PROXY=False
+    assert getattr(plugin, "USES_PROXY", True) is True
     assert not hasattr(plugin, "LOCAL_VERIFY")
     assert not hasattr(plugin, "make_client")
     assert plugin.get_display_summary(DATA) == "Cloudflare Tunnel"
     mf = json.loads(
-        (ROOT / "plugins" / "cloud" / "cloudflare_tunnel" / "manifest.json")
-        .read_text(encoding="utf-8"))
-    assert mf["version"] == "1.1.0"
+        (PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
+    assert mf["version"] == "1.2.0"
     assert mf["batch_verify"] is False
+    assert mf["icon"] == "logo.png"
     keys = [f["key"] for f in mf["fields"]]
-    assert keys == ["account_tag", "tunnel_id", "tunnel_secret", "zone_id",
-                    "cloudflared_path", "notes"]
+    assert keys == ["account_tag", "tunnel_id", "tunnel_secret", "zone_id", "notes"]
     assert "离线" not in mf["description"]
 
 
@@ -115,10 +104,6 @@ def test_validate_valid_and_optional_zone():
     # 大小写十六进制均接受
     assert plugin.validate({**DATA, "account_tag": ACCOUNT_TAG.upper(),
                             "tunnel_id": TUNNEL_ID.upper()}) == []
-    # cloudflared_path 可选
-    assert plugin.validate({**DATA, "cloudflared_path": "/usr/local/bin/cloudflared"}) == []
-    assert plugin.validate({**DATA, "cloudflared_path": "bad\npath"}) == [
-        "cloudflared_path 不能包含换行或空字符"]
 
 
 def test_validate_missing_and_empty():
@@ -162,180 +147,106 @@ def test_validate_bad_zone_id():
     assert errors == ["Zone ID 应为 32 位十六进制字符"]
 
 
-def test_verify_invalid_format_is_invalid_and_does_not_spawn():
-    bad_secret = "definitely-not-a-valid-secret"
-    with _fake_exe("print('INF should not run', flush=True)\n") as (script, marker):
-        result = plugin.verify({**DATA, "tunnel_secret": bad_secret,
-                                "cloudflared_path": str(script)})
+def test_verify_invalid_format_short_circuits_before_probe():
+    called = []
+    restore = _patch_probe({})
+    original = plugin.cloudflared_protocol.probe_registration
+
+    def spy(*args, **kwargs):
+        called.append(args)
+        return original(*args, **kwargs)
+
+    plugin.cloudflared_protocol.probe_registration = spy
+    try:
+        result = plugin.verify({**DATA, "tunnel_secret": "definitely-not-a-valid-secret"})
         assert result.status == "invalid", result
         assert "Tunnel Secret" in result.message
-        assert bad_secret not in result.message
-        assert not marker.exists()
-
-    result = plugin.verify({})
-    assert result.status == "invalid", result
-    assert "配置数据为空" in result.message
-
-    result = plugin.verify({"account_tag": ACCOUNT_TAG})
-    assert result.status == "invalid", result
-    assert "Tunnel ID 不能为空" in result.message
-    assert "Tunnel Secret 不能为空" in result.message
-
-
-def test_verify_success_registers_and_cleans_up():
-    body = (
-        "print('INF Starting tunnel', flush=True)\n"
-        "print('INF Registered tunnel connection connIndex=0 location=lax13 "
-        "protocol=quic', flush=True)\n"
-        "time.sleep(30)\n"
-    )
-    with _fake_exe(body) as (script, marker):
-        data = {**DATA, "cloudflared_path": str(script)}
-        started = time.time()
-        result = plugin.verify(data)
-        elapsed = time.time() - started
-        assert result.status == "valid", result
-        assert "已成功注册" in result.message
-        assert result.account_info == {"tunnel_id": TUNNEL_ID}
-        assert SECRET not in result.message
-        assert elapsed < 6, f"成功路径应立即返回，实际 {elapsed:.2f}s"
-
-        info = json.loads(marker.read_text(encoding="utf-8"))
-        assert info["creds_data"] == {
-            "AccountTag": ACCOUNT_TAG, "TunnelID": TUNNEL_ID,
-            "TunnelSecret": SECRET}
-        assert "--no-autoupdate" in info["args"]
-        assert "run" in info["args"]
-        assert TUNNEL_ID in info["args"]
-        assert "--credentials-file" in info["args"]
-        assert "ingress:" in info["config_text"]
-        assert "http_status:404" in info["config_text"]
-        if os.name != "nt":
-            assert info["mode"] == "0o600"
-        assert not Path(info["config"]).exists()
-        assert not Path(info["creds"]).exists()
-        assert not Path(info["config"]).parent.exists()
-        _assert_process_dead(info["pid"])
-
-
-def test_verify_invalid_log_marks_invalid_and_cleans_up():
-    body = (
-        "print('ERR Register tunnel error from server side "
-        "error=\"Unauthorized: Invalid tunnel secret\" connIndex=0', flush=True)\n"
-        "time.sleep(30)\n"
-    )
-    with _fake_exe(body) as (script, marker):
-        result = plugin.verify({**DATA, "cloudflared_path": str(script)})
-        assert result.status == "invalid", result
-        assert "凭据无效" in result.message
-        assert "Invalid tunnel secret" in result.message
-        assert SECRET not in result.message
-        info = json.loads(marker.read_text(encoding="utf-8"))
-        assert not Path(info["config"]).parent.exists()
-        _assert_process_dead(info["pid"])
-
-
-def test_verify_timeout_is_error_and_kills_process():
-    body = "print('INF Starting tunnel', flush=True)\ntime.sleep(30)\n"
-    original_timeout = plugin.PROBE_TIMEOUT
-    plugin.PROBE_TIMEOUT = 0.6
-    try:
-        with _fake_exe(body) as (script, marker):
-            started = time.time()
-            result = plugin.verify({**DATA, "cloudflared_path": str(script)})
-            elapsed = time.time() - started
-            assert result.status == "error", result
-            assert "无法确认" in result.message and "未完成注册" in result.message
-            assert SECRET not in result.message
-            assert elapsed < 6, f"超时路径应立即结束，实际 {elapsed:.2f}s"
-            info = json.loads(marker.read_text(encoding="utf-8"))
-            assert not Path(info["config"]).parent.exists()
-            _assert_process_dead(info["pid"])
+        assert not called  # 格式不过不发起任何网络行为
+        assert plugin.verify({}).status == "invalid"
     finally:
-        plugin.PROBE_TIMEOUT = original_timeout
+        restore()
 
 
-def test_verify_early_exit_is_error():
-    body = (
-        "print('ERR unrelated failure', flush=True)\n"
-        "sys.exit(2)\n"
-    )
-    with _fake_exe(body) as (script, marker):
-        result = plugin.verify({**DATA, "cloudflared_path": str(script)})
-        assert result.status == "error", result
-        assert "无法确认" in result.message
-        assert "退出" in result.message
-        assert SECRET not in result.message
-        info = json.loads(marker.read_text(encoding="utf-8"))
-        assert not Path(info["config"]).parent.exists()
-
-
-def test_verify_missing_binary_returns_error():
-    with tempfile.TemporaryDirectory(prefix="kr-cf-missing-") as tmp:
-        missing = Path(tmp) / "no-such-cloudflared"
-        result = plugin.verify({**DATA, "cloudflared_path": str(missing)})
-        assert result.status == "error", result
-        assert "未找到" in result.message and "cloudflared" in result.message
-
-    original_which = plugin.shutil.which
-    plugin.shutil.which = lambda _name: None
+def test_verify_registered_maps_valid_with_location():
+    restore = _patch_probe({"kind": "registered", "location": "LAX",
+                            "uuid": "aa" * 16, "remotely_managed": False})
     try:
         result = plugin.verify(DATA)
+        assert result.status == "valid", result
+        assert "LAX" in result.message
+        assert result.account_info == {"tunnel_id": TUNNEL_ID, "edge_location": "LAX"}
+        assert SECRET not in result.message
     finally:
-        plugin.shutil.which = original_which
-    assert result.status == "error", result
-    assert "未找到 cloudflared" in result.message
-    assert "cloudflared_path" in result.message
+        restore()
 
 
-def test_verify_non_executable_path_returns_error():
-    if os.name == "nt":
-        return
-    with tempfile.TemporaryDirectory(prefix="kr-cf-noexec-") as tmp:
-        path = Path(tmp) / "cloudflared"
-        path.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-        path.chmod(0o600)
-        result = plugin.verify({**DATA, "cloudflared_path": str(path)})
-        assert result.status == "error", result
-        assert "不可执行" in result.message or "未找到可执行" in result.message
-
-
-def test_verify_spawn_failure_cleans_tempdir():
-    with tempfile.TemporaryDirectory(prefix="kr-cf-badbin-") as tmp:
-        badbin = Path(tmp) / "bad-cloudflared"
-        badbin.write_bytes(b"\x00\x01not-an-executable")
-        badbin.chmod(0o755)
-        captured: list[str] = []
-        original_mkdtemp = plugin.tempfile.mkdtemp
-
-        def fake_mkdtemp(*args, **kwargs):
-            path = original_mkdtemp(*args, **kwargs)
-            captured.append(path)
-            return path
-
-        plugin.tempfile.mkdtemp = fake_mkdtemp
-        try:
-            result = plugin.verify({**DATA, "cloudflared_path": str(badbin)})
-        finally:
-            plugin.tempfile.mkdtemp = original_mkdtemp
-        assert result.status == "error", result
-        assert "无法启动 cloudflared" in result.message or "无法确认" in result.message
-        assert captured and not Path(captured[0]).exists()
-
-
-def test_verify_redacts_secret_echoed_in_log():
-    body = (
-        "print('ERR Unauthorized: Invalid tunnel secret ' + secret, flush=True)\n"
-        "time.sleep(30)\n"
-    )
-    with _fake_exe(body) as (script, marker):
-        result = plugin.verify({**DATA, "cloudflared_path": str(script)})
+def test_verify_rejected_maps_invalid_and_masks_secret_echo():
+    restore = _patch_probe({"kind": "rejected",
+                            "detail": f"bad credentials {SECRET} near tunnel"})
+    try:
+        result = plugin.verify(DATA)
         assert result.status == "invalid", result
         assert SECRET not in result.message
-        assert "凭据无效" in result.message
-        info = json.loads(marker.read_text(encoding="utf-8"))
-        assert not Path(info["config"]).parent.exists()
-        _assert_process_dead(info["pid"])
+        assert "bad credentials" in result.message  # 非敏感上下文保留
+    finally:
+        restore()
+
+
+def test_verify_error_maps_error():
+    restore = _patch_probe({"kind": "error", "detail": "无法连接 Cloudflare 边缘"})
+    try:
+        result = plugin.verify(DATA)
+        assert result.status == "error", result
+        assert "无法确认" in result.message
+    finally:
+        restore()
+
+
+def test_probe_registration_without_h2_is_error():
+    original = cloudflared_protocol._h2_connection
+    cloudflared_protocol._h2_connection = None
+    try:
+        outcome = cloudflared_protocol.probe_registration(
+            ACCOUNT_TAG, TUNNEL_ID, SECRET, timeout_s=3)
+    finally:
+        cloudflared_protocol._h2_connection = original
+    assert outcome["kind"] == "error"
+    assert "HTTP/2" in outcome["detail"]
+
+
+def test_encoder_golden_bytes():
+    assert cloudflared_protocol.build_bootstrap_message() == _GOLDEN_BOOTSTRAP
+    assert cloudflared_protocol.build_finish_message(0) == _GOLDEN_FINISH0
+    call = cloudflared_protocol.build_register_connection_call(
+        ACCOUNT_TAG, base64.b64decode(SECRET), TUNNEL_ID,
+        conn_index=0, client_id=b"", version="keyrealm-probe")
+    assert call == _GOLDEN_CALL
+
+
+def test_decoder_parses_real_edge_rejection():
+    """真实边缘拒绝应答（假凭据捕获）→ 提取 cause="Failed to get tunnel"。"""
+    parsed = cloudflared_protocol.parse_edge_message(
+        cloudflared_protocol._MessageView(_EDGE_RETURN_REJECT))
+    assert parsed["answer_id"] == 1
+    assert parsed["results"]["kind"] == "error"
+    assert parsed["results"]["cause"] == "Failed to get tunnel"
+
+
+def test_decoder_ignores_bootstrap_return():
+    parsed = cloudflared_protocol.parse_edge_message(
+        cloudflared_protocol._MessageView(_EDGE_RETURN_BOOTSTRAP))
+    assert parsed["answer_id"] == 0
+    assert parsed["results"] is None
+
+
+def test_decoder_rejects_garbage():
+    for bad in (b"", b"\x00", b"\xff" * 8, b"not a capnp message at all....."):
+        try:
+            cloudflared_protocol.parse_edge_message(
+                cloudflared_protocol._MessageView(bad))
+        except (cloudflared_protocol.EdgeProtocolError, ValueError):
+            continue
+        raise AssertionError(f"应拒绝垃圾输入: {bad!r}")
 
 
 def test_actions_probe_success_and_unknown():
@@ -346,21 +257,17 @@ def test_actions_probe_success_and_unknown():
     assert [a["id"] for a in acts] == ["probe"]
     assert acts[0]["kind"] == "list"
 
-    body = (
-        "print('INF Registered tunnel connection connIndex=0 location=lax13', flush=True)\n"
-        "time.sleep(30)\n"
-    )
-    with _fake_exe(body) as (script, marker):
-        data = {**DATA, "cloudflared_path": str(script)}
-        result = plugin.run_action("probe", {}, data)
+    restore = _patch_probe({"kind": "registered", "location": "HKG",
+                            "uuid": "bb" * 16, "remotely_managed": False})
+    try:
+        result = plugin.run_action("probe", {}, DATA)
         assert result["ok"] is True, result
         fields = {row["item"]: row["value"] for row in result["rows"]}
         assert "有效" in fields["结果"]
         assert fields["Tunnel ID"] == TUNNEL_ID
         assert SECRET not in json.dumps(result, ensure_ascii=False)
-        info = json.loads(marker.read_text(encoding="utf-8"))
-        assert not Path(info["config"]).parent.exists()
-        _assert_process_dead(info["pid"])
+    finally:
+        restore()
 
     result = plugin.run_action("unknown", {}, DATA)
     assert result["ok"] is False
