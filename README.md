@@ -33,7 +33,7 @@
 
 ### 插件化
 
-- 一个服务一个插件，现目前共有 **74 个插件、12 个类别**（见[支持的服务](#支持的服务)）。
+- 一个服务一个插件，现目前共有 **77 个插件、12 个类别**（见[支持的服务](#支持的服务)）。
 - 插件放在程序目录的 `plugins/` 下，**放入即加载、删除即卸载**，无需安装器；临时停用无需删目录，在界面里禁用即可（状态记在 `plugins/.state.json`）。
 - 禁用**不动磁盘目录**：名下凭据照常显示、可编辑、可导出，只是「操作」「验证」置灰、批量验证自动跳过，禁用≠删除，快速找回插件。
 
@@ -124,13 +124,13 @@
 | 类别 | 数量 | 服务 |
 |---|---:|---|
 | LLM 模型 | 20 | OpenAI（含 Codex / ChatGPT 登录态）、Anthropic、Gemini、DeepSeek、Moonshot、智谱 GLM、阿里百炼、火山方舟、文心、MiniMax、NVIDIA、OpenRouter、硅基流动、华为云 MaaS、商汤日日新、小米 MiMo、LiteLLM API、CodeBuddy、兼容接口、New API |
-| API 服务 | 10 | Firecrawl、Tavily、秘塔 AI 搜索、Coze（扣子）、Dify、FOFA、Langfuse、TikHub、Google API、百度 AI 开放平台（含千帆 v2 bce-v3） |
+| API 服务 | 11 | Firecrawl、Tavily、秘塔 AI 搜索、Coze（扣子）、Dify、FOFA、Langfuse、TikHub、Google API、百度 AI 开放平台（含千帆 v2 bce-v3）、Cursor |
 | 即时通讯 | 10 | 飞书、钉钉、企业微信、Telegram（Bot / api_id+hash）、Discord、QQ 频道机器人、微信 iLink Bot、微信公众号、微信小程序 |
-| 云服务商 | 12 | 阿里云、腾讯云、AWS、GCP、华为云、Firebase、京东云、UCloud、百度智能云、火山引擎、天翼云、Cloudflare |
+| 云服务商 | 13 | 阿里云、腾讯云、AWS、GCP、华为云、Firebase、京东云、UCloud、百度智能云、火山引擎、天翼云、Cloudflare、Cloudflare Tunnel（离线格式校验） |
 | 对象存储 | 2 | S3 兼容对象存储（MinIO / Ceph 等自建）、匿名对象存储（公开桶检测：匿名列举/读取/写探测） |
 | 网盘 | 1 | 百度网盘（access_token；账号信息含容量 / 文件列表 / 搜索 / 详情 / 下载） |
 | 域名解析 | 3 | DNSPod、DuckDNS、GoDaddy |
-| 开发者平台 | 4 | GitHub、Hugging Face、Weights & Biases、npm |
+| 开发者平台 | 5 | GitHub、Hugging Face、Weights & Biases、npm、Gitee |
 | 地图 | 3 | 高德地图、百度地图、腾讯地图（腾讯位置服务） |
 | 交易所 | 3 | OKX、Binance、国信证券（Skill 网关 / 开放 API） |
 | 邮箱 / 短信 | 2 | 通用 SMTP（覆盖 Gmail / QQ / 163 / 126 等）、短信 / 接码网关 |

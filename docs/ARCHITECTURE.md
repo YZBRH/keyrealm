@@ -186,11 +186,11 @@ plugins/
 │   │   └── plugin.py
 │   ├── deepseek/
 │   └── …                     # 共 20 个 LLM 子插件
-├── api/                      # API 服务类别：firecrawl / tavily / metaso / fofa / coze / dify / google_api_credentials / baidu_ai（百度 AI 开放平台，含千帆 v2）/ langfuse / tikhub（共 10 个）
+├── api/                      # API 服务类别：firecrawl / tavily / metaso / fofa / coze / dify / google_api_credentials / baidu_ai（百度 AI 开放平台，含千帆 v2）/ langfuse / tikhub / cursor（共 11 个）
 ├── dns/                      # 域名解析：dnspod / duckdns / godaddy
-├── dev/                      # 开发者平台：github / huggingface / wandb / npm
+├── dev/                      # 开发者平台：github / huggingface / wandb / npm / gitee
 ├── im/                       # 即时通讯：feishu / dingtalk / wecom / telegram / telegram_apihash / discord / qq_bot / wechat_ilink / wechat_mp / wechat_miniprogram（dingtalk、wecom 为「应用 / Webhook 双形态」）
-├── cloud/                    # 云服务商：aliyun / tencentcloud / aws / gcp / huaweicloud / firebase / jdcloud / ucloud / baiducloud / volcengine / ctyun / cloudflare（另含 google_sa.py 协议级共享模块）
+├── cloud/                    # 云服务商：aliyun / tencentcloud / aws / gcp / huaweicloud / firebase / jdcloud / ucloud / baiducloud / volcengine / ctyun / cloudflare / cloudflare_tunnel（另含 google_sa.py 协议级共享模块）
 ├── map/                      # 地图：amap（高德）/ baidu（百度）/ tencent（腾讯位置服务）
 ├── exchange/                 # 交易所：okx / binance / guosen（Skill 网关与开放 API 两类密钥）
 ├── storage/                  # 对象存储：s3（任意 S3 兼容 / MinIO）/ anon（匿名桶探测）（另含 storage_s3v4.py、storage_common.py 类别共享模块）
@@ -202,8 +202,9 @@ plugins/
 > `mail/gateway` 是短信网关 / 接码服务商（一个插件内按 manifest 的 `vendor` 分派校验），它调用的就是普通
 > HTTPS API；放在 `mail/` 与 SMTP 同类别，不再单开类别。
 
-> 十二个类别共 74 个子插件：llm 20 / api 10 / im 10 / cloud 12 / storage 2 / dns 3 / dev 4 / map 3 /
+> 十二个类别共 77 个子插件：llm 20 / api 11 / im 10 / cloud 13 / storage 2 / dns 3 / dev 5 / map 3 /
 > exchange 3 / mail 2 / netdisk 1 / remote 4。
+> `cloudflare_tunnel` 是纯离线格式校验插件（`USES_PROXY = False` / `LOCAL_VERIFY = True`，格式通过时 `verify` 返回 `unknown`）。
 > 类别目录**不再强制**带共享模块——通用原语已上收 `backend/plugin_sdk.py`（框架暴露给插件的唯一接口层）；
 > 只有类别确有「类别特有」工具时才建一个（现仅 `llm/llm_common.py`、`mail/mail_common.py`、
 > `storage/storage_common.py + storage/storage_s3v4.py`、`remote/remote_common.py` 四例；**类别级共享模块必须带类别前缀**，

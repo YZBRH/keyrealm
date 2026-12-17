@@ -1,36 +1,41 @@
 # Keyrealm 插件能力与操作审计
 
-- 日期：2026-12-12（2026-12-15 复核更新）
+- 日期：2026-12-12（2026-12-15 复核更新；2026-12-18 增补 3 个仅验证插件）
 - 仓库：`/home/kali/vibecoding/Keyrealm`
 - 范围：`plugins/` 下全部 `manifest.json` 与各 `plugin.py` 的 `actions()` / `run_action()`
 
 ## 一、范围与方法
 
-1. 扫描 `plugins/` 下全部 74 个插件的 `manifest.json`，共 12 个类别（api、cloud、dev、dns、exchange、im、llm、mail、map、netdisk、remote、storage）。
+1. 扫描 `plugins/` 下全部 77 个插件的 `manifest.json`，共 12 个类别（api、cloud、dev、dns、exchange、im、llm、mail、map、netdisk、remote、storage）。
 2. 按框架的加载方式（插件目录 + 类别父目录临时加入 `sys.path`）动态导入每个 `plugin.py`，构造覆盖全部字段的 dummy data，并枚举所有 `select` 选项，调用 `actions(data)` 取并集；再逐项核对 `run_action()` 的 `id` 分支。
 3. 操作名从源码 `actions()` 真实返回中提取（不是从文档转抄）；条件性操作在表内注明触发条件。
 4. 统计口径：同一插件内因模式互斥而不会同时出现的操作也分别列出（如百度 AI 新旧平台、钉钉/企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态）。
 
 ## 二、总结
 
-- 共 **74 个插件 / 12 个类别**；**72 个插件有操作**，操作声明合计 **220 条**（含互斥模式）。
-- 本轮新增 **3 个服务**：
+- 共 **77 个插件 / 12 个类别**；**72 个插件有操作**，操作声明合计 **220 条**（含互斥模式）。
+- 2026-12-18 增补：新增 3 个仅验证插件（`dev_gitee`、`api_cursor`、`cloud_cloudflare_tunnel`），均未声明操作，操作总数保持 220 条。
+- 上一轮（1.8.0）新增 **3 个服务**：
   1. 百度智能云千帆 v2（`api_baidu_ai` 增加 `bce_v3` 认证模式与「模型列表」）
   2. Langfuse（`api_langfuse`）
   3. TikHub（`api_tikhub`）
-- **2 个插件没有安全只读操作面**（`actions()` 未定义，按钮置灰）：
+- **5 个插件未提供操作**（`actions()` 未定义，按钮置灰）：
   - `api/google_api_credentials`：API Key 与 OAuth 客户端密钥是应用级密钥，没有可枚举资源，也没有除「验证本身」之外的只读查询端点；强行做列表/读取只会产生假操作。
   - `remote/rdp`：RDP 没有无副作用的读接口；任何操作都是登录尝试，会在目标侧留下认证记录，因此只做凭据验证，不提供操作。
+  - `dev/gitee`：仅做令牌验证，账号信息随 `verify` 的 `account_info` 返回，未额外声明操作。
+  - `api/cursor`：仅做 API Key 验证，账号信息随 `verify` 的 `account_info` 返回，未额外声明操作。
+  - `cloud/cloudflare_tunnel`：仅做本地格式校验（不发起网络请求、不建立隧道），无可用只读 API 操作。
 
 ## 三、按类别操作清单
 
 > 格式：`操作 id`（中文名）。标「写操作」的会修改远端数据或发送消息；标「需…」的是 `actions()` 的触发条件。
 
-### 3.1 API 服务（10 个插件 / 27 条操作）
+### 3.1 API 服务（11 个插件 / 27 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
 | 百度 AI 开放平台（`api_baidu_ai`） | 1.2.2 | `probe_permissions`（权限枚举）；`list_face_groups`（人脸库分组列表）；`list_face_users`（人脸库成员列表）；`refresh_access_token`（用 AK/SK 换取新 access_token）；`list_models`（模型列表，仅 `bce_v3` 模式） |
+| Cursor（`api_cursor`） | 1.0.0 | 无操作（仅验证；账号信息随验证返回） |
 | 字节扣子 Coze（`api_coze`） | 1.1.1 | `workspaces`（查看工作区）；`list_bots`（Bot 列表）；`bot_detail`（Bot 详情） |
 | Dify（`api_dify`） | 1.0.1 | `app_info`（应用信息）；`app_parameters`（应用参数）；`chat`（对话）；`run_workflow`（运行工作流） |
 | Firecrawl（`api_firecrawl`） | 1.2.0 | `scrape`（抓取网页）；`map`（站点地图）；`search`（搜索） |
@@ -41,7 +46,7 @@
 | Tavily（`api_tavily`） | 1.2.0 | `search`（执行搜索）；`extract`（网页抽取）；`map`（站点地图） |
 | TikHub（`api_tikhub`） | 1.0.2 | `user_info`（当前用户信息）；`video_detail`（作品详情） |
 
-### 3.2 云服务商（12 个插件 / 60 条操作）
+### 3.2 云服务商（13 个插件 / 60 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
@@ -49,6 +54,7 @@
 | AWS（`cloud_aws`） | 1.0.7 | `whoami`（查看调用者身份）；`list_regions`（区域列表）；`list_instances`（云主机实例列表）；`list_buckets`（对象存储桶列表）；`list_objects`（对象浏览）；`download_object`（下载对象）；`download_prefix`（打包下载（zip）） |
 | 百度智能云（`cloud_baiducloud`） | 1.0.2 | `list_users`（IAM 子用户列表）；`list_groups`（IAM 用户组列表）；`list_roles`（IAM 角色列表）；`list_policies`（IAM 权限策略列表）；`list_buckets`（BOS 存储桶列表）；`list_objects`（BOS 对象浏览） |
 | Cloudflare（`cloud_cloudflare`） | 1.0.2 | `list_zones`（站点列表）；`list_dns_records`（DNS 记录）；`set_dns_record`（新增 / 修改 DNS 记录，写操作） |
+| Cloudflare Tunnel（`cloud_cloudflare_tunnel`） | 1.0.0 | 无操作（仅凭据格式离线校验） |
 | 天翼云（`cloud_ctyun`） | 1.0.4 | `list_regions`（地域列表） |
 | Firebase 管理密钥（`firebase_admin`） | 1.1.0 | `details`（获取详细信息）；`list_apps`（应用列表） |
 | GCP 服务账号（`cloud_gcp`） | 1.2.0 | `list_projects`（项目列表）；`list_buckets`（存储桶列表）；`list_instances`（云主机列表）；`list_service_accounts`（服务账号列表） |
@@ -58,10 +64,11 @@
 | UCloud（`cloud_ucloud`） | 1.0.0 | `whoami`（账号信息）；`list_regions`（地域列表）；`list_projects`（项目列表）；`list_hosts`（云主机列表）；`list_eips`（弹性 IP 列表）；`list_firewalls`（防火墙列表） |
 | 火山引擎（`cloud_volcengine`） | 1.1.1 | `whoami`（账号信息）；`list_regions`（地域列表）；`list_zones`（可用区列表）；`list_instances`（云服务器列表）；`list_images`（镜像列表） |
 
-### 3.3 开发者平台（4 个插件 / 14 条操作）
+### 3.3 开发者平台（5 个插件 / 14 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
+| Gitee（`dev_gitee`） | 1.0.0 | 无操作（仅验证；账号信息随验证返回） |
 | GitHub（`dev_github`） | 1.0.1 | `account_info`（账号信息）；`list_repos`（我的仓库）；`repo_detail`（仓库详情）；`download_repo`（打包下载） |
 | HuggingFace（`dev_huggingface`） | 1.1.0 | `account_info`（查看账号信息）；`my_models`（我的模型）；`my_datasets`（我的数据集）；`my_spaces`（我的 Spaces）；`search_models`（模型搜索） |
 | npm（`dev_npm`） | 1.1.0 | `whoami`（当前用户）；`list_tokens`（访问令牌列表）；`user_profile`（用户资料） |
@@ -102,26 +109,26 @@
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
-| Anthropic（`llm_anthropic`） | 1.0.7 | `chat`（简单对话） |
-| 火山方舟（`llm_ark`） | 1.1.8 | `chat`（简单对话） |
+| Anthropic（`llm_anthropic`） | 1.0.8 | `chat`（简单对话） |
+| 火山方舟（`llm_ark`） | 1.1.9 | `chat`（简单对话） |
 | 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.11 | `token_info`（登录态信息，需 access_token） |
-| 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.7 | `chat`（简单对话） |
-| DeepSeek（`llm_deepseek`） | 1.0.8 | `chat`（简单对话） |
-| Google Gemini（`llm_gemini`） | 1.1.8 | `chat`（简单对话） |
-| 智谱 GLM（`llm_glm`） | 1.3.9 | `chat`（简单对话） |
-| 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.7 | `chat`（简单对话） |
-| LiteLLM API（`llm_litellm`） | 1.0.8 | `chat`（简单对话） |
-| 小米 MiMo（`llm_mimo`） | 1.1.7 | `chat`（简单对话） |
-| MiniMax（`llm_minimax`） | 1.1.8 | `chat`（简单对话） |
-| 月之暗面 Moonshot（`llm_moonshot`） | 1.0.8 | `chat`（简单对话） |
-| New API（`llm_newapi`） | 1.1.7 | `chat`（简单对话） |
-| NVIDIA NIM（`llm_nvidia`） | 1.1.7 | `chat`（简单对话） |
-| OpenAI（`llm_openai`） | 1.0.10 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
-| 兼容接口（`llm_openai_compatible`） | 1.2.8 | `chat`（简单对话） |
-| OpenRouter（`llm_openrouter`） | 1.0.11 | `chat`（简单对话） |
-| 商汤 SenseNova（`llm_sensenova`） | 1.0.7 | `chat`（简单对话） |
-| 硅基流动 SiliconFlow（`llm_siliconflow`） | 1.0.7 | `chat`（简单对话） |
-| 百度文心（`llm_wenxin`） | 1.1.8 | `chat`（简单对话） |
+| 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.8 | `chat`（简单对话） |
+| DeepSeek（`llm_deepseek`） | 1.0.9 | `chat`（简单对话） |
+| Google Gemini（`llm_gemini`） | 1.1.9 | `chat`（简单对话） |
+| 智谱 GLM（`llm_glm`） | 1.3.10 | `chat`（简单对话） |
+| 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.8 | `chat`（简单对话） |
+| LiteLLM API（`llm_litellm`） | 1.0.9 | `chat`（简单对话） |
+| 小米 MiMo（`llm_mimo`） | 1.1.8 | `chat`（简单对话） |
+| MiniMax（`llm_minimax`） | 1.1.9 | `chat`（简单对话） |
+| 月之暗面 Moonshot（`llm_moonshot`） | 1.0.9 | `chat`（简单对话） |
+| New API（`llm_newapi`） | 1.1.8 | `chat`（简单对话） |
+| NVIDIA NIM（`llm_nvidia`） | 1.1.8 | `chat`（简单对话） |
+| OpenAI（`llm_openai`） | 1.0.11 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
+| 兼容接口（`llm_openai_compatible`） | 1.2.9 | `chat`（简单对话） |
+| OpenRouter（`llm_openrouter`） | 1.0.12 | `chat`（简单对话） |
+| 商汤 SenseNova（`llm_sensenova`） | 1.0.8 | `chat`（简单对话） |
+| 硅基流动 SiliconFlow（`llm_siliconflow`） | 1.0.8 | `chat`（简单对话） |
+| 百度文心（`llm_wenxin`） | 1.1.9 | `chat`（简单对话） |
 
 ### 3.8 邮箱 / 短信（2 个插件 / 4 条操作）
 

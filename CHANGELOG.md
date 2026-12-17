@@ -10,11 +10,41 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **Gitee**：新增开发者平台插件（`dev_gitee`），以私人令牌调用 `GET /api/v5/user` 验证，
+  通过后展示账号名 / 昵称 / 用户 ID；401/403 仅在正文给出明确凭据无效证据时判 `invalid`
+  （403 权限不足判 `restricted`，裸 401/403 与 5xx 均判 `error`），错误正文中的令牌统一脱敏。
+- **Cursor**：新增 API 服务插件（`api_cursor`），以 `Authorization: Bearer` 调用
+  `GET {base_url}/v0/me`（默认 `https://api.cursor.com`，Base URL 可改）验证 API Key，
+  通过后展示 email / name / 用户 ID；前缀 `crsr_` 仅作提示不硬拒，401/403 按明确证据口径判定。
+- **Cloudflare Tunnel**：新增云服务商插件（`cloud_cloudflare_tunnel`），对 Account Tag、
+  Tunnel ID、Tunnel Secret（Base64 解码 32 字节）与可选 Zone ID 做**本地格式校验**；
+  不发起网络请求、不启动 `cloudflared tunnel run`，格式通过时如实返回 `unknown`（未验证），
+  格式错误判 `invalid`。
+
 ### 变更
 
 - **MiniMax M Plan 套餐档位**：按额度接口的 `current_interval_status == 3`（Scale 档无
   5 小时窗口）将「套餐」显示为 `MiniMax M Plan Scale`，其余档位及缺失/非法值保持
   `MiniMax M Plan`；验证消息中的套餐名同步显示。
+
+### 修复
+
+- **LLM 明确鉴权失败证据补全**：共享 `llm_protocols` 的 401/403/400 凭据无效证据补充
+  SiliconFlow / 兼容接口 `Token is invalid`、DashScope `InvalidApiKey` /
+  `Invalid API-key provided`、Ark `API key doesn't exist`、GLM `身份验证失败`、兼容接口
+  `invalid key` / 印尼语 `tidak valid` 与 400 `expired_key` / `expired key`；NewAPI 的
+  `Invalid token` 仅在同时带 `type=new_api_error` 时判 `invalid`（裸 `Invalid token`
+  仍判 `error`）；OpenRouter `/auth/key` 401/403 纳入 `User not found`；Gemini
+  `/models` 同时检查 `error.status` 与 `details[].reason`，`UNAUTHENTICATED` 不再被更细的
+  `ACCOUNT_STATE_INVALID` 遮蔽。
+  涉及版本：`llm_anthropic` 1.0.8、`llm_ark` 1.1.9、`llm_dashscope` 1.1.8、
+  `llm_deepseek` 1.0.9、`llm_gemini` 1.1.9、`llm_glm` 1.3.10、`llm_huawei_maas` 1.0.8、
+  `llm_litellm` 1.0.9、`llm_mimo` 1.1.8、`llm_minimax` 1.1.9、`llm_moonshot` 1.0.9、
+  `llm_newapi` 1.1.8、`llm_nvidia` 1.1.8、`llm_openai` 1.0.11、
+  `llm_openai_compatible` 1.2.9、`llm_openrouter` 1.0.12、`llm_sensenova` 1.0.8、
+  `llm_siliconflow` 1.0.8、`llm_wenxin` 1.1.9。
 
 ## [1.8.0] - 2026-12-17
 

@@ -33,7 +33,8 @@ plugins/
 │   ├── coze/
 │   ├── dify/
 │   ├── fofa/
-│   └── google_api_credentials/
+│   ├── google_api_credentials/
+│   └── cursor/
 ├── dns/                        # 类别目录（域名解析）
 │   ├── category.json
 │   ├── dnspod/
@@ -44,7 +45,8 @@ plugins/
 │   ├── github/
 │   ├── huggingface/
 │   ├── npm/
-│   └── wandb/
+│   ├── wandb/
+│   └── gitee/
 ├── im/                         # 类别目录（即时通讯）
 │   ├── category.json
 │   ├── feishu/
@@ -71,7 +73,8 @@ plugins/
 │   ├── baiducloud/             # 百度智能云 BCE（签名器 bce_signer.py）
 │   ├── volcengine/             # 火山引擎（签名器 volc_signer.py）
 │   ├── ctyun/                  # 天翼云 EOP（签名器 eop_signer.py）
-│   └── cloudflare/             # Cloudflare（API Token / Email + Global API Key）
+│   ├── cloudflare/             # Cloudflare（API Token / Email + Global API Key）
+│   └── cloudflare_tunnel/      # Cloudflare Tunnel（离线格式校验：Account Tag / Tunnel ID / Secret）
 ├── map/                        # 类别目录（地图）
 │   ├── category.json
 │   ├── amap/                   # 高德地图 Key（Web 服务 / JS API / iOS / Android / 小程序）
@@ -261,7 +264,7 @@ plugins/
 >    （alpha 不动）——否则缩到 16px 时透明区的黑 RGB 会被插值污染，在深色底上留一圈深灰边
 >    （图标本身的深色可见度另由 `backend/icon_ink.py` 判定）。
 > 4. **位图长边压在 128px 以内**——渲染位最大 22px，640×640 纯属浪费（当初 20 张 640² 缩到 128² 后，
->    冷启动分析总耗时从 232 ms 降至 66 ms；**当前 74 插件 / 69 张 logo 实测约 76 ms**）。
+>    冷启动分析总耗时从 232 ms 降至 66 ms；**当前 77 插件 / 69 张 logo 实测约 76 ms**）。
 >    位图一律缩到 **128×128**（LANCZOS，保 alpha）；
 >    例外是原生就小的图（如 `qq_bot` 官方 favicon 只有 62×62 且无更高清源，原样保留，不做假放大）。
 
@@ -609,7 +612,7 @@ def quota_probe(data: dict):
 「用哪个代理」是**每个凭据的通用设置**，默认所有插件都会出现该选项——判据是插件**默认走代理**
 （对应 `backend/plugin_manager.plugin_uses_proxy()`，默认 `True`）。
 
-确实**完全不走网络**的插件在模块级显式声明即可把它从界面上隐去（框架仍支持该声明；当前没有内置插件完全不走网络）：
+确实**完全不走网络**的插件在模块级显式声明即可把它从界面上隐去（例如 `cloudflare_tunnel` 纯离线格式校验）：
 
 ```python
 USES_PROXY = False   # 本插件无出网请求，代理选项没有意义
@@ -618,7 +621,7 @@ USES_PROXY = False   # 本插件无出网请求，代理选项没有意义
 插件里只有**部分能力**纯本地时，另有两个模块级标记，让匿名模式不误拦这些调用（联网操作仍照常受约束）：
 
 ```python
-LOCAL_VERIFY = True             # verify() 纯本地，不发请求（当前无内置插件使用）
+LOCAL_VERIFY = True             # verify() 纯本地，不发请求（如 cloudflare_tunnel）
 LOCAL_ACTIONS = {"token_info"}  # 这些 action 纯本地
 ```
 
@@ -1118,14 +1121,14 @@ codebuddy（腾讯 CodeBuddy 客户端登录态）。
 > ——**1.0 之前不考虑向下兼容（含旧版本数据库）**，旧的 `llm_glm_anthropic` /
 > `llm_anthropic_compatible` 类型不再有对应插件，那类凭据直接在界面上删掉、按新插件重建即可。
 
-**api/ 类别（10 个）**：firecrawl（网页抓取）、tavily（搜索）、metaso（秘塔 AI 搜索）、fofa（FOFA 网络空间测绘）、
+**api/ 类别（11 个）**：firecrawl（网页抓取）、tavily（搜索）、metaso（秘塔 AI 搜索）、fofa（FOFA 网络空间测绘）、
 coze（字节扣子）、dify（Dify 应用 / 工作流）、langfuse（Langfuse Public API）、tikhub（TikHub 社媒数据 API）、
 google_api_credentials（Google API，一对 key/secret）、baidu_ai（百度 AI 开放平台，credential_type=`api_baidu_ai`；
-支持 AK/SK、直填 access_token 与千帆 v2 的 bce-v3 API Key）。
+支持 AK/SK、直填 access_token 与千帆 v2 的 bce-v3 API Key）、cursor（Cursor API Key，Bearer 验证 `GET /v0/me`）。
 
 **dns/ 类别（3 个）**：dnspod、duckdns、godaddy。
 
-**dev/ 类别（4 个）**：github（令牌）、huggingface、wandb（Weights & Biases）、npm（npm 访问令牌）。
+**dev/ 类别（5 个）**：github（令牌）、huggingface、wandb（Weights & Biases）、npm（npm 访问令牌）、gitee（Gitee 私人令牌，`GET /api/v5/user`）。
 
 **im/ 类别（10 个）**：feishu（飞书）、dingtalk（钉钉）、wecom（企业微信）、telegram（Bot）、discord（Webhook）、
 qq_bot（QQ 频道机器人）、wechat_ilink（微信 iLink Bot）、telegram_apihash（Telegram API ID / Hash）、
@@ -1137,11 +1140,12 @@ wechat_mp（微信公众号）、wechat_miniprogram（微信小程序）。
 `cgi-bin/token` 换 access_token（只读；顺带取关注者列表 / 小程序基础信息与接口配额），二者据
 拿到的是公众号还是小程序的凭据分别独立成插件——同 AppID 在两种主体下不通用。
 
-**cloud/ 类别（12 个）**：aliyun（阿里云 AK/SK）、tencentcloud（腾讯云 SecretId/Key）、aws（AWS Access Key）、
+**cloud/ 类别（13 个）**：aliyun（阿里云 AK/SK）、tencentcloud（腾讯云 SecretId/Key）、aws（AWS Access Key）、
 gcp（GCP 服务账号）、huaweicloud（华为云 AK/SK）、firebase（Firebase 管理密钥）、
 jdcloud（京东云 AK/SK）、ucloud（UCloud PublicKey/PrivateKey）、baiducloud（百度智能云 BCE AK/SK）、
 volcengine（火山引擎 AK/SK，可选 STS 临时凭据的 session_token）、ctyun（天翼云 AK/SK）、
-cloudflare（Cloudflare API Token，或 Email + Global API Key）。
+cloudflare（Cloudflare API Token，或 Email + Global API Key）、
+cloudflare_tunnel（Cloudflare Tunnel：Account Tag / Tunnel ID / Tunnel Secret / 可选 Zone ID；**仅本地格式校验**，不联网、不启动 `cloudflared tunnel run`，格式通过时返回 `unknown` / 未验证）。
 国内五家（京东云 / UCloud / 百度智能云 / 火山引擎 / 天翼云）**一律只用只读接口做校验**
 （IAM 列举 / GetRegion / DescribeRegions / 资源池列表），且各自提供一组只读查询操作
 （身份、地域、可用区、云主机等）；`region` / `region_id` 为选填默认地域，只影响查询与部分端点选择，
@@ -1222,7 +1226,7 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
 > 批量并发取 token 会互相作废、还可能打断同一账号下其它正在运行的系统
 > （插件本身走 `stable_token` + `force_refresh=false`，只在账号当前没有可用 token 时才新签发）。
 
-> 本节共 **74 个**、**12 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
+> 本节共 **77 个**、**12 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
 > 「插件管理」里的**禁用**即可（状态记在 `plugins/.state.json`，见 §1.1），无需删除目录——
 > 禁用后其功能选项在界面置灰、批量验证自动跳过，其凭据**状态显示为「插件禁用」（派生，重新启用
 > 即回弹）、且不许再给它添加凭据**，而编辑 / 删除与已有数据照常保留。
@@ -1369,12 +1373,14 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
 - **remote**：ftp —— 目录浏览（`list_dir`）· 下载文件（`download`，`save_to`，带进度、可取消）·
   telnet —— Banner（`banner`）· ssh —— SSH 控制台（`console`）与文件管理（`files`）
 
-> 以上按**声明了操作（`actions()`）**的插件列举。以下 2 个**未定义 `actions()`**、
-> 目前只做凭据验证：`api/google_api_credentials`（原 `api/app_secret`）与 `remote/rdp`。
-> 前者只校验收到的应用级密钥对（Google API Key / OAuth Client Secret），验证用的只读接口不返回
-> 可浏览的资源；后者只做 CredSSP/NLA 登录校验（默认**不**回退完整登录，显式开启
+> 以上按**声明了操作（`actions()`）**的插件列举。以下 5 个**未定义 `actions()`**、
+> 目前只做凭据验证：`api/google_api_credentials`（原 `api/app_secret`）、`remote/rdp`、
+> `dev/gitee`、`api/cursor` 与 `cloud/cloudflare_tunnel`。
+> `google_api_credentials` 只校验收到的应用级密钥对（Google API Key / OAuth Client Secret），验证用的只读接口不返回
+> 可浏览的资源；`rdp` 只做 CredSSP/NLA 登录校验（默认**不**回退完整登录，显式开启
 > 「允许回退完整登录」后才在服务器不支持 NLA 时回退一次完整 RDP 登录并立即断开），
-> 不建立桌面会话，故不提供列表 / 表单操作。
+> 不建立桌面会话，故不提供列表 / 表单操作。`gitee` / `cursor` 的账号信息随验证直接返回；
+> `cloudflare_tunnel` 只做本地格式校验，不发起任何网络请求（返回 `unknown`）。
 
 > **按权限显隐**：aliyun / tencentcloud / aws / huaweicloud / firebase / dify / feishu / github
 > **以及新增的 jdcloud / ucloud / baiducloud / volcengine / ctyun** 实现了
