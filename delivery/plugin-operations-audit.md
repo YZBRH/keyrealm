@@ -112,7 +112,7 @@
 | 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.7 | `chat`（简单对话） |
 | LiteLLM API（`llm_litellm`） | 1.0.8 | `chat`（简单对话） |
 | 小米 MiMo（`llm_mimo`） | 1.1.7 | `chat`（简单对话） |
-| MiniMax（`llm_minimax`） | 1.1.7 | `chat`（简单对话） |
+| MiniMax（`llm_minimax`） | 1.1.8 | `chat`（简单对话） |
 | 月之暗面 Moonshot（`llm_moonshot`） | 1.0.8 | `chat`（简单对话） |
 | New API（`llm_newapi`） | 1.1.7 | `chat`（简单对话） |
 | NVIDIA NIM（`llm_nvidia`） | 1.1.7 | `chat`（简单对话） |

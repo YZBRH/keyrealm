@@ -10,6 +10,12 @@
 
 ## [Unreleased]
 
+### 变更
+
+- **MiniMax M Plan 套餐档位**：按额度接口的 `current_interval_status == 3`（Scale 档无
+  5 小时窗口）将「套餐」显示为 `MiniMax M Plan Scale`，其余档位及缺失/非法值保持
+  `MiniMax M Plan`；验证消息中的套餐名同步显示。
+
 ## [1.8.0] - 2026-12-17
 
 ### 新增
