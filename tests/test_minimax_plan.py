@@ -35,15 +35,19 @@ class _FakeClient:
         return self.response
 
 
-def _plan_payload():
+def _plan_with(row: dict) -> dict:
     return {
-        "model_remains": [{
-            "model_name": "general",
-            "current_interval_remaining_percent": 56,
-            "current_weekly_remaining_percent": 77,
-        }],
+        "model_remains": [{"model_name": "general", **row}],
         "base_resp": {"status_code": 0, "status_msg": "success"},
     }
+
+
+def _plan_payload():
+    return _plan_with({
+        "current_interval_status": 1,
+        "current_interval_remaining_percent": 56,
+        "current_weekly_remaining_percent": 77,
+    })
 
 
 def test_parse_plan_windows():
@@ -51,6 +55,86 @@ def test_parse_plan_windows():
     assert plan["套餐"] == "MiniMax M Plan"
     assert plan["五小时剩余"] == "56%"
     assert plan["周剩余"] == "77%"
+
+
+def test_parse_plan_normal_statuses_keep_default_name():
+    for status in (1, 2, "1", "2"):
+        plan = mm._parse_plan(_plan_with({
+            "current_interval_status": status,
+            "current_interval_remaining_percent": 56,
+            "current_weekly_remaining_percent": 77,
+        }))
+        assert plan["套餐"] == "MiniMax M Plan", status
+
+
+def test_parse_plan_scale_without_interval_window():
+    plan = mm._parse_plan(_plan_with({
+        "current_interval_status": 3,
+        "current_weekly_remaining_percent": 77,
+    }))
+    assert plan["套餐"] == "MiniMax M Plan Scale"
+    assert "五小时剩余" not in plan
+    assert plan["周剩余"] == "77%"
+
+
+def test_parse_plan_scale_even_with_interval_field():
+    plan = mm._parse_plan(_plan_with({
+        "current_interval_status": 3,
+        "current_interval_remaining_percent": 56,
+        "current_weekly_remaining_percent": 77,
+    }))
+    assert plan["套餐"] == "MiniMax M Plan Scale"
+    assert plan["五小时剩余"] == "56%"
+    assert plan["周剩余"] == "77%"
+
+
+def test_parse_plan_scale_accepts_string_status():
+    for status in ("3", " 3 "):
+        plan = mm._parse_plan(_plan_with({
+            "current_interval_status": status,
+            "current_weekly_remaining_percent": 77,
+        }))
+        assert plan["套餐"] == "MiniMax M Plan Scale", status
+
+
+def test_parse_plan_missing_or_invalid_status_not_scale():
+    for status in (None, "", "abc", "3.0", "03", 0, 4, True, False):
+        plan = mm._parse_plan(_plan_with({
+            "current_interval_status": status,
+            "current_weekly_remaining_percent": 77,
+        }))
+        assert plan["套餐"] == "MiniMax M Plan", status
+    # 既没有 status == 3，又缺少 5 小时窗口字段：保守保持默认套餐名
+    plan = mm._parse_plan(_plan_with({
+        "current_weekly_remaining_percent": 77,
+    }))
+    assert plan["套餐"] == "MiniMax M Plan"
+    assert plan["周剩余"] == "77%"
+
+
+def test_verify_message_uses_parsed_plan_name():
+    for plan_name in ("MiniMax M Plan", "MiniMax M Plan Scale"):
+        result = mm.VerifyResult(status="valid", message="凭证有效，余额不足")
+        with patch.object(mm, "probe_openai_models", lambda *a, **k: result), \
+                patch.object(mm, "_fetch_plan", lambda data: {"套餐": plan_name}):
+            verified = mm._verify({
+                "api_key": "sk-test",
+                "base_url": "https://api.minimax.cn/v1",
+            })
+        assert verified.message == f"凭证有效，使用 {plan_name} 套餐"
+        assert verified.account_info["套餐"] == plan_name
+
+
+def test_verify_non_plan_behavior_unchanged():
+    result = mm.VerifyResult(status="valid", message="凭证有效")
+    with patch.object(mm, "probe_openai_models", lambda *a, **k: result), \
+            patch.object(mm, "_fetch_plan", lambda data: None):
+        verified = mm._verify({
+            "api_key": "sk-test",
+            "base_url": "https://api.minimax.cn/v1",
+        })
+    assert verified.message == "凭证有效"
+    assert verified.account_info is None
 
 
 def test_parse_plan_without_subscription():

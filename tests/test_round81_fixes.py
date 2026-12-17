@@ -33,13 +33,17 @@ def _manifests() -> dict[str, str]:
     return versions
 
 
-def _unreleased() -> str:
+def _section(version: str) -> str:
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     for section in re.split(r"(?m)^## \[", changelog)[1:]:
-        body = section.split("\n", 1)[1] if "\n" in section else ""
-        if body.strip():
+        head, _, body = section.partition("\n")
+        if head.startswith(version + "]"):
             return body
     return ""
+
+
+def _unreleased() -> str:
+    return _section("Unreleased")
 
 
 def test_unreleased_versions_match_manifests():
@@ -65,6 +69,9 @@ def test_unreleased_versions_match_manifests():
 def test_unreleased_fixes_are_merged_net_changes():
     """同类缺陷合并为净变化条目，不再保留多轮中间态标题。"""
     unreleased = _unreleased()
+    if "### 修复" not in unreleased:
+        # 新周期的 Unreleased 可能只含「变更」；上一发行版的合并条目仍在 1.8.0 校验
+        unreleased = _section("1.8.0")
     fixes = unreleased.split("### 修复", 1)[1]
     titles = re.findall(r"^- \*\*(.+?)\*\*", fixes, flags=re.M)
     assert len(titles) == len(set(titles)), "Unreleased 修复存在重复条目标题"

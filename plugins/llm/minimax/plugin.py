@@ -60,7 +60,7 @@ def _origin(base_url: str) -> str:
 
 
 def _parse_plan(payload) -> dict | None:
-    """解析 /v1/token_plan/remains：只取百分比窗口，不臆造套餐名/到期日。"""
+    """解析 /v1/token_plan/remains：取百分比窗口，并按状态区分 M Plan / Scale。"""
     if not isinstance(payload, dict):
         return None
     base = payload.get("base_resp")
@@ -75,7 +75,18 @@ def _parse_plan(payload) -> dict | None:
         row = next((r for r in rows if isinstance(r, dict)), None)
     if not row:
         return None
-    info = {"套餐": "MiniMax M Plan"}
+    # 接口不返回套餐名；Scale 档没有 5 小时窗口，对应 current_interval_status == 3
+    # （1 正常、2 已用尽、3 无此限制）。仅明确为 3 时标为 Scale，其余保守保持默认。
+    status = row.get("current_interval_status")
+    if isinstance(status, bool):
+        is_scale = False
+    elif isinstance(status, (int, float)):
+        is_scale = status == 3
+    elif isinstance(status, str):
+        is_scale = status.strip() == "3"
+    else:
+        is_scale = False
+    info = {"套餐": "MiniMax M Plan Scale" if is_scale else "MiniMax M Plan"}
     for key, label in (("current_interval_remaining_percent", "五小时剩余"),
                        ("current_weekly_remaining_percent", "周剩余")):
         value = row.get(key)
@@ -152,7 +163,8 @@ def _verify(data: dict) -> VerifyResult:
         if plan:
             result.account_info = {**(result.account_info or {}), **plan}
             if any(word in (result.message or "") for word in ("欠费", "余额不足")):
-                result.message = "凭证有效，使用 MiniMax M Plan 套餐"
+                plan_name = plan.get("套餐") or "MiniMax M Plan"
+                result.message = f"凭证有效，使用 {plan_name} 套餐"
     return result
 
 
