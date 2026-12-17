@@ -1112,6 +1112,8 @@ def _is_auth_failure_text(text: str) -> bool:
 _CREDENTIAL_INVALID_MARKERS = (
     "invalid_api_key",
     "invalid api key",
+    "invalid api-key",
+    "invalidapikey",
     "api key not valid",
     "please pass a valid api key",
     "incorrect api key",
@@ -1122,9 +1124,24 @@ _CREDENTIAL_INVALID_MARKERS = (
     "invalid_credentials",
     "invalid_token",
     "token_expired",
+    "token is invalid",
+    "invalid key",
+    "api key doesn't exist",
+    "api key does not exist",
     "authentication_error",
     "invalid_grant",
     "unauthorized_client",
+    "expired_key",
+    "expired key",
+    "身份验证失败",
+    "tidak valid",
+)
+
+# 单看一个字段不足以判 invalid、但固定配对后属于凭据失效证据的组合。
+# NewAPI 的 401 用 ``type=new_api_error`` + ``message="Invalid token …"`` 表示令牌失效；
+# 裸 ``Invalid token`` 是通用/WAF 也会写的自然语言，不能单独作为证据。
+_INVALID_EVIDENCE_PAIRS = (
+    ("new_api_error", "invalid token"),
 )
 
 
@@ -1157,10 +1174,17 @@ def _credential_invalid_evidence(payload, snippet: str) -> bool:
     """
     if isinstance(payload, (dict, list, str)):
         texts = [text.lower() for text in _collect_json_strings(payload)]
-        return any(
+        if any(
             marker in text
             for text in texts
             for marker in _CREDENTIAL_INVALID_MARKERS
+        ):
+            return True
+        # 成对证据仍要求每个短语各自出现在某个字符串值里（不跨值拼接字符）。
+        return any(
+            any(left in text for text in texts)
+            and any(right in text for text in texts)
+            for left, right in _INVALID_EVIDENCE_PAIRS
         )
     lowered = (snippet or "").lower()
     return any(marker in lowered for marker in (

@@ -61,6 +61,7 @@ _INVALID_KEY_MARKERS = (
     "invalid_credentials",
     "authentication_error",
     "no auth credentials found",
+    "user not found",
 )
 
 

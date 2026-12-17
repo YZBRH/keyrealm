@@ -170,7 +170,10 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
     # 401 也是 Google 契约里的「凭据无效」，但必须由结构化错误信封给出明确证据
     # （status=UNAUTHENTICATED / reason=API_KEY_INVALID / 点名 API Key 的固定文案）：
     # WAF / 代理返回的 HTML 401、空 401 或只有泛化文案的 JSON 401 不能判 invalid。
+    # error.status 与 details[].reason 都要看：reason 可能是更细的 ACCOUNT_STATE_INVALID，
+    # 不能让它遮蔽 status=UNAUTHENTICATED。
     if (reason == "API_KEY_INVALID"
+            or err_status == "UNAUTHENTICATED"
             or signal == "UNAUTHENTICATED"
             or any(hint in text for text in texts for hint in _INVALID_KEY_HINTS)):
         return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")

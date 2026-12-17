@@ -1,6 +1,6 @@
 {
   "name": "商汤 SenseNova",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "credential_type": "llm_sensenova",
   "author": "Keyrealm",
   "description": "验证 商汤日日新 SenseNova API Key 有效性",

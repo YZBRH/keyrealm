@@ -1,6 +1,6 @@
 {
   "name": "OpenRouter",
-  "version": "1.0.11",
+  "version": "1.0.12",
   "credential_type": "llm_openrouter",
   "author": "Keyrealm",
   "description": "验证 OpenRouter API Key 有效性",

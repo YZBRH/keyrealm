@@ -68,23 +68,7 @@ def test_unreleased_versions_match_manifests():
 
 def test_unreleased_fixes_are_merged_net_changes():
     """同类缺陷合并为净变化条目，不再保留多轮中间态标题。"""
-    unreleased = _unreleased()
-    if "### 修复" not in unreleased:
-        # 新周期的 Unreleased 可能只含「变更」；上一发行版的合并条目仍在 1.8.0 校验
-        unreleased = _section("1.8.0")
-    fixes = unreleased.split("### 修复", 1)[1]
-    titles = re.findall(r"^- \*\*(.+?)\*\*", fixes, flags=re.M)
-    assert len(titles) == len(set(titles)), "Unreleased 修复存在重复条目标题"
-
-    for merged in (
-        "**LLM 协议层与相关插件验证假绿 / 假红**",
-        "**其他插件 401/403 JSON 凭据无效证据匹配（同类 sweep）**",
-        "**钉钉验证判定**",
-        "**短信网关验证判定与脱敏**",
-    ):
-        assert merged in fixes, f"缺少合并后的净变化条目：{merged}"
-
-    for superseded in (
+    superseded = (
         "**同类 sweep：5xx 欠费结论与跨字段 JSON 证据匹配**",
         "**401/403 JSON 凭据无效证据漏判顶层非对象 JSON**",
         "**LLM 探针凭据无效证据漏判**",
@@ -94,8 +78,30 @@ def test_unreleased_fixes_are_merged_net_changes():
         "**短信网关验证**",
         "**短信网关 Basic 令牌脱敏**",
         "**短信网关判定加固**",
+    )
+
+    # 1.8.0 已发布段的合并条目需完整保留，且不得残留中间态标题
+    released_fixes = _section("1.8.0").split("### 修复", 1)[1]
+    for merged in (
+        "**LLM 协议层与相关插件验证假绿 / 假红**",
+        "**其他插件 401/403 JSON 凭据无效证据匹配（同类 sweep）**",
+        "**钉钉验证判定**",
+        "**短信网关验证判定与脱敏**",
     ):
-        assert superseded not in fixes, f"仍残留已被合并的中间态条目：{superseded}"
+        assert merged in released_fixes, f"1.8.0 缺少合并后的净变化条目：{merged}"
+
+    for title in superseded:
+        assert title not in released_fixes, f"1.8.0 仍残留已被合并的中间态条目：{title}"
+
+    # 新周期的 Unreleased 若含修复段，同样要求净变化标题去重、无中间态残留
+    unreleased = _unreleased()
+    if "### 修复" not in unreleased:
+        return
+    fixes = unreleased.split("### 修复", 1)[1]
+    titles = re.findall(r"^- \*\*(.+?)\*\*", fixes, flags=re.M)
+    assert len(titles) == len(set(titles)), "Unreleased 修复存在重复条目标题"
+    for title in superseded:
+        assert title not in fixes, f"Unreleased 仍残留已被合并的中间态条目：{title}"
 
 
 def test_repo_docs_audit_and_mock_versions_match_manifests():
