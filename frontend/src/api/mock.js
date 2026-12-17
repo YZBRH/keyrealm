@@ -142,6 +142,7 @@ function createState() {
     // 类别 / 插件默认设置（键：`category:<名>` / `plugin:<credential_type>`）
     presetScopes: {},
     tlsVersion: 'auto',
+    tlsVerify: '',
     updateToken: '',
     schedules: [
       { id: 1, name: '每日全量验证', trigger_type: 'cron', trigger_args: { hour: 2, minute: 0 }, target_scope: 'all', target_id: null, credential_ids: [], enabled: true, last_run_at: daysAgo(1), next_run_at: daysAgo(-1), created_at: daysAgo(20) },
@@ -276,7 +277,7 @@ export function createMockApi() {
     JSON.stringify(targetFieldsOf(plugin, data).map((t) => [t.key, t.value]))
 
   // ── 默认设置 / TLS / 简易操作 的公共辅助 ─────────────────
-  const RESERVED_KEYS = ['_proxy_mode', '_proxy_id', '_tls_version']
+  const RESERVED_KEYS = ['_proxy_mode', '_proxy_id', '_tls_version', '_tls_verify']
 
   /** 可预设字段：非敏感、未标 preset:false、不以 _ 开头（与后端 preset_store 同口径）。 */
   const presetableFields = (plugin) => (plugin?.fields_schema || []).filter(
@@ -1369,17 +1370,42 @@ export function createMockApi() {
       return { ok: true, enabled: state.anonymousMode }
     },
 
-    // ── 全局 TLS 版本 ─────────────────────────────────────
+    // ── 全局 TLS 版本 / 证书校验 ───────────────────────────
     async get_tls_options() {
       await delay(40)
-      return { ok: true, tls_version: state.tlsVersion, tls_versions: [...TLS_VERSIONS] }
+      return {
+        ok: true,
+        tls_version: state.tlsVersion,
+        tls_versions: [...TLS_VERSIONS],
+        tls_verify: state.tlsVerify,
+        tls_verify_values: ['', 'off', 'on'],
+      }
     },
 
     async set_tls_version(value = '') {
       await delay(40)
       const text = String(value || '').trim().toLowerCase()
       state.tlsVersion = TLS_VERSIONS.includes(text) ? text : 'auto'
-      return { ok: true, tls_version: state.tlsVersion, tls_versions: [...TLS_VERSIONS] }
+      return {
+        ok: true,
+        tls_version: state.tlsVersion,
+        tls_versions: [...TLS_VERSIONS],
+        tls_verify: state.tlsVerify,
+        tls_verify_values: ['', 'off', 'on'],
+      }
+    },
+
+    async set_tls_verify(value = '') {
+      await delay(40)
+      const text = String(value || '').trim().toLowerCase()
+      state.tlsVerify = text === 'on' ? 'on' : ''
+      return {
+        ok: true,
+        tls_version: state.tlsVersion,
+        tls_versions: [...TLS_VERSIONS],
+        tls_verify: state.tlsVerify,
+        tls_verify_values: ['', 'off', 'on'],
+      }
     },
 
     // ── 类别 / 插件默认设置 ───────────────────────────────
@@ -1393,6 +1419,7 @@ export function createMockApi() {
         uses_proxy: !!plugin,
         inherited_proxy: '',
         inherited_tls: state.tlsVersion,
+        inherited_tls_verify: state.tlsVerify || '',
         tls_versions: [...TLS_VERSIONS],
       }
     },

@@ -78,6 +78,29 @@ _SUBSCRIPTION_KEYWORDS = (
     "不存在coding plan",
 )
 
+# 「Key 被识别、但账号需完成实名认证才能使用」——restricted（有效但受限），不是密钥被拒。
+# 实测硅基流动 403：{"data":null,"message":"Access denied: please complete identity
+# verification before trying again."}（未实名账号调 API 一律如此）；国内厂商普遍用
+# 「实名」表述，同一含义统一归 restricted。
+_IDENTITY_VERIFICATION_KEYWORDS = (
+    "identity verification",
+    "identity_verification",
+    "real-name verification",
+    "实名认证",
+    "需实名",
+    "请完成实名",
+)
+
+
+def is_identity_verification_required(text: str) -> bool:
+    """文本是否表示「账号需完成实名认证后才能使用」。
+
+    这类 403 与「密钥无效」必须分开：Key 已被服务端识别并接受，只是账号层面的
+    限制——判成 invalid 会让人去重发 Key，实际该去平台完成实名认证。
+    """
+    lowered = (text or "").lower()
+    return any(kw in lowered for kw in _IDENTITY_VERIFICATION_KEYWORDS)
+
 
 def _anthropic_root(base_url: str) -> str:
     """Anthropic 协议的站点根：``/v1/messages`` 由本模块自己拼，Base URL 自带 ``/v1`` 要去掉。
@@ -920,14 +943,27 @@ def _request_with_retry(client: httpx.Client, method: str, url: str, **kwargs) -
     return resp
 
 
-def probe_openai_models(base_url: str, api_key: str,
-                        extra_headers: Optional[dict] = None) -> VerifyResult:
-    """OpenAI 协议：GET {base}/models，Bearer 认证。"""
+def probe_models_response(base_url: str, api_key: str,
+                          extra_headers: Optional[dict] = None
+                          ) -> tuple[VerifyResult, httpx.Response]:
+    """OpenAI 协议：GET {base}/models，Bearer 认证；返回 ``(判定结果, 原始响应)``。
+
+    供厂商插件做**自家专属成功形状**的二次识别（如百炼 MaaS 专属端点的
+    ``{"success":true,"output":{"models":[…]}}``）：通用判定不认识时拿到原始响应再判，
+    不必重发请求。不需要原始响应的调用方直接用 `probe_openai_models`。
+    """
     url = base_url.rstrip("/") + "/models"
     headers = {**(extra_headers or {}), "Authorization": f"Bearer {api_key}"}
     with make_client() as client:
         resp = _request_with_retry(client, "GET", url, headers=headers)
-    return _interpret_simple(resp)
+    return _interpret_simple(resp), resp
+
+
+def probe_openai_models(base_url: str, api_key: str,
+                        extra_headers: Optional[dict] = None) -> VerifyResult:
+    """OpenAI 协议：GET {base}/models，Bearer 认证。"""
+    result, _ = probe_models_response(base_url, api_key, extra_headers)
+    return result
 
 
 def probe_openai_responses(base_url: str, api_key: str, model: str,
@@ -974,6 +1010,12 @@ def probe_openai_responses(base_url: str, api_key: str, model: str,
         # 裸 401/403 更可能来自 WAF/代理；有明确鉴权证据才判 invalid。
         if _credential_invalid_evidence(raw_payload, snippet):
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        # Key 被识别、但账号需实名认证：同 `_interpret_simple`，归 restricted。
+        if is_identity_verification_required(snippet):
+            return VerifyResult(
+                status="restricted",
+                message=f"Key 有效，但账号需完成实名认证后才能使用 (HTTP {status})",
+            )
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")
         if snippet:
@@ -1308,6 +1350,12 @@ def _interpret_simple(resp: httpx.Response) -> VerifyResult:
         # 等机器可读码）才是 invalid；泛化的 unauthorized 等文案认不出，归 error。
         if _credential_invalid_evidence(raw_payload, snippet):
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        # Key 被识别、但账号需实名认证：归 restricted（有效但受限），让人去平台实名。
+        if is_identity_verification_required(snippet):
+            return VerifyResult(
+                status="restricted",
+                message=f"Key 有效，但账号需完成实名认证后才能使用 (HTTP {status})",
+            )
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")
         if snippet:
@@ -1405,6 +1453,12 @@ def _interpret_chat(resp: httpx.Response) -> VerifyResult:
             return VerifyResult(status="valid", message="凭证有效，但账户欠费或无可用额度")
         if _credential_invalid_evidence(raw_payload, snippet):
             return VerifyResult(status="invalid", message=f"凭证无效 (HTTP {status})")
+        # Key 被识别、但账号需实名认证：同 `_interpret_simple`，归 restricted。
+        if is_identity_verification_required(snippet):
+            return VerifyResult(
+                status="restricted",
+                message=f"Key 有效，但账号需完成实名认证后才能使用 (HTTP {status})",
+            )
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")
         if snippet:

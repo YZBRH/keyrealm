@@ -98,6 +98,23 @@ def test_403_html_is_error():
     assert result.status == "error"
 
 
+def test_403_identity_verification_is_restricted():
+    """未实名账号 403「Access denied: please complete identity verification…」= restricted。
+
+    实测正文：{"data":null,"message":"Access denied: please complete identity
+    verification before trying again."} —— Key 被服务端识别，只是账号需实名认证。
+    """
+    result = _verify(403, '{"data":null,"message":"Access denied: '
+                          'please complete identity verification before trying again."}')
+    assert result.status == "restricted"
+    assert "实名认证" in result.message
+
+
+def test_403_identity_verification_cn_is_restricted():
+    result = _verify(403, '{"message":"请完成实名认证后再试"}')
+    assert result.status == "restricted"
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

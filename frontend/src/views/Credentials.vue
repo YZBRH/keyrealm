@@ -1024,7 +1024,7 @@ function returnToPreviousList() {
 
 // ── 列表行的右键菜单 / 双击 ────────────────────────────────
 // 列表不再有「操作」列：下载、打包下载等收进右键菜单；下钻类动作（打开桶 / 文件夹）
-// 由双击直接触发，菜单里只在没有其它可用动作时才补一个「打开」。
+// 由双击直接触发，菜单 label 用插件给的 rowAction.label，没给的下钻项才兜底成「打开」。
 
 const listCtx = ref({ visible: false, x: 0, y: 0, row: null, actions: [] })
 let listCtxToken = 0
@@ -1094,10 +1094,12 @@ function closeListContextMenu() {
 
 function listCtxLabel(rowAction) {
   const target = findAction(rowAction.id)
-  const label = target && (target.kind || '') === 'list'
+  // 插件显式给的 label 优先（如「仓库详情」/「打开目录」）；未给 label 的
+  // 下钻类（list）目标沿用历史的「打开」兜底
+  const fallback = target && (target.kind || '') === 'list'
     ? '打开'
     : (rowAction.label || rowAction.id)
-  return withWriteHint(label, !!(target && target.write))
+  return withWriteHint(rowAction.label || fallback, !!(target && target.write))
 }
 
 function runListCtxAction(rowAction) {

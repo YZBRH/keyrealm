@@ -1,7 +1,8 @@
-"""按调用生效的 TLS 版本策略上下文 —— 框架与插件之间「本次调用用哪个 TLS 版本」的通道。
+"""按调用生效的 TLS 策略上下文（版本 + 证书校验）——框架与插件之间的通道。
 
 与 ``vault_proxy_ctx`` 同构：``main.py`` 以固定别名注册进 ``sys.modules``，插件侧
-``plugin_sdk.tls_version()`` 懒查；值放 ``threading.local()``，并发调用互不干扰。
+``plugin_sdk.tls_version()`` / ``plugin_sdk.tls_verify()`` 懒查；值放 ``threading.local()``，
+并发调用互不干扰。
 """
 from __future__ import annotations
 
@@ -32,3 +33,25 @@ def begin(value: Value) -> Value:
 def end(token: Value) -> None:
     """还原成 ``begin()`` 返回的旧值。"""
     _tls.value = token
+
+# ── 证书校验开关（_tls_verify） ────────────────────────────
+# 与版本同一通道、独立槽位：``off``/``""`` = 不校验（默认），``on`` = 校验。
+
+_verify = threading.local()
+
+
+def current_verify() -> Value:
+    """本线程当前的校验覆盖值。"""
+    return getattr(_verify, "value", UNSET)
+
+
+def begin_verify(value: Value) -> Value:
+    """设置本线程校验覆盖值并返回旧值（``end_verify()`` 用它还原）。"""
+    previous = current_verify()
+    _verify.value = value
+    return previous
+
+
+def end_verify(token: Value) -> None:
+    """还原成 ``begin_verify()`` 返回的旧值。"""
+    _verify.value = token

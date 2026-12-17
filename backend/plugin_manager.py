@@ -845,11 +845,12 @@ def _log_tls_policy(what: str, credential_type: str, resolved) -> None:
 
 
 def _scope_bundle(credential_type: str, data: dict) -> tuple:
-    """解析「本次调用该用的代理 + TLS 版本」，并顺带拿到出口日志所需的两个派生值。
+    """解析「本次调用该用的代理 + TLS 版本 + 证书校验」，并顺带拿到出口日志所需的派生值。
 
-    返回 ``(proxy_resolved, tls_resolved, missing_ref, outlet_text)``。结果按解析输入做进程内
-    短 TTL 缓存（见模块顶部 ``_scope_cache`` 的说明）——批量验证里同一插件、同样代理/TLS
-    选择的凭据只真正解析一次。解析优先级仍完全由 ``proxy_store`` / ``tls_store`` 决定。
+    返回 ``(proxy_resolved, tls_resolved, tls_verify_resolved, missing_ref, outlet_text)``。
+    结果按解析输入做进程内短 TTL 缓存（见模块顶部 ``_scope_cache`` 的说明）——批量验证里
+    同一插件、同样代理/TLS 选择的凭据只真正解析一次。解析优先级仍完全由 ``proxy_store`` /
+    ``tls_store`` 决定。
 
     ``missing_ref`` / ``outlet_text`` 只是给日志用的派生值：这里一并算好并随缓存复用，
     避免 ``_log_proxy_outlet`` 每条又跑一遍继承链。它们解析失败绝不能影响验证本身，故
@@ -859,20 +860,22 @@ def _scope_bundle(credential_type: str, data: dict) -> tuple:
     mode = str(data.get(proxy_store.KEY_MODE) or "").strip().lower()
     own_id = str(data.get(proxy_store.KEY_ID) or "")
     own_tls = str(data.get(tls_store.KEY) or "")
+    own_tls_verify = str(data.get(tls_store.VERIFY_KEY) or "")
 
     # 全局代理 id 与环境变量参与缓存键：改全局代理 / 换环境变量后立即失效。读一次
     # ``get_setting`` 是这里唯一保留的每条 DB 查询（远少于缓存前那十几次）。
     global_id = db.get_setting(proxy_store.SETTING_GLOBAL_ID, "") or ""
     env_proxy = proxy_store.env_url() or ""
 
-    key = (credential_type, mode, own_id, own_tls, global_id, env_proxy)
+    key = (credential_type, mode, own_id, own_tls, own_tls_verify, global_id, env_proxy)
     now = time.monotonic()
     hit = _scope_cache.get(key)
     if hit is not None and now - hit[0] < _SCOPE_CACHE_TTL:
-        return hit[1], hit[2], hit[3], hit[4]
+        return hit[1], hit[2], hit[3], hit[4], hit[5]
 
     proxy_resolved = proxy_store.resolve_credential_proxy(data, credential_type)
     tls_resolved = tls_store.resolve(data, credential_type)
+    tls_verify_resolved = tls_store.resolve_verify(data, credential_type)
     try:
         missing_ref = proxy_store.missing_proxy_ref(data, credential_type)
         outlet_text = proxy_store.describe_outlet(proxy_resolved)
@@ -882,27 +885,34 @@ def _scope_bundle(credential_type: str, data: dict) -> tuple:
     with _scope_cache_lock:
         if len(_scope_cache) >= 2048:     # 容量护栏：异常场景下别无限增长
             _scope_cache.clear()
-        _scope_cache[key] = (now, proxy_resolved, tls_resolved, missing_ref, outlet_text)
-    return proxy_resolved, tls_resolved, missing_ref, outlet_text
+        _scope_cache[key] = (now, proxy_resolved, tls_resolved, tls_verify_resolved,
+                             missing_ref, outlet_text)
+    return proxy_resolved, tls_resolved, tls_verify_resolved, missing_ref, outlet_text
 
 
 @contextlib.contextmanager
 def _credential_scopes(credential_type: str, data: dict, what: str):
-    """代理 + TLS 版本两个作用域收在一处并统一记日志。会联网的插件调用都应包在这里。
+    """代理 + TLS 版本 + 证书校验三个作用域收在一处并统一记日志。会联网的插件调用都应包在这里。
 
     作用域的实际进入仍是 ``vault_proxy_ctx.begin/end`` 与 ``vault_tls_ctx.begin/end``
     （与 ``proxy_store.credential_proxy_scope`` 内部做法一致），只是解析结果可能命中
     进程内缓存。
     """
-    proxy_resolved, tls_resolved, missing_ref, outlet_text = _scope_bundle(credential_type, data)
+    proxy_resolved, tls_resolved, tls_verify_resolved, missing_ref, outlet_text = \
+        _scope_bundle(credential_type, data)
     proxy_token = proxy_store.ctx.begin(proxy_resolved)
     tls_token = tls_store.ctx.begin(tls_resolved)
+    verify_token = tls_store.ctx.begin_verify(tls_verify_resolved)
     try:
         _log_proxy_outlet(what, credential_type, proxy_resolved, data,
                           precomputed=(missing_ref, outlet_text))
         _log_tls_policy(what, credential_type, tls_resolved)
+        if tls_verify_resolved is not tls_store.UNSET:
+            _log.info("%s %s：TLS 证书校验 = %s", what, credential_type,
+                      "开启" if str(tls_verify_resolved).lower() == "on" else "关闭")
         yield
     finally:
+        tls_store.ctx.end_verify(verify_token)
         tls_store.ctx.end(tls_token)
         proxy_store.ctx.end(proxy_token)
 

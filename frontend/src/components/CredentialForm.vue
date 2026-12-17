@@ -131,10 +131,12 @@ const usesProxy = ref(true)
 // 后端按「子模块预设 > 上层模块预设 > 全局」算好的实际出口，用于下拉里那项的括注
 const inheritedProxy = ref('')
 
-// ── TLS 版本（空串 = 跟随上层设置） ──────────────────────
+// ── TLS 版本（空串 = 跟随上层设置）与证书校验（空串 = 跟随上层，默认不校验） ──
 const tlsVersion = ref('')
 const inheritedTls = ref('')
 const tlsVersions = ref(['auto', '1.0', '1.1', '1.2', '1.3'])
+const tlsVerify = ref('')
+const inheritedTlsVerify = ref('')
 
 /**
  * 拉取该插件的默认设置。
@@ -147,6 +149,7 @@ async function loadDefaults(credentialType, { apply = false } = {}) {
     usesProxy.value = !res || res.uses_proxy !== false
     inheritedProxy.value = (res && res.inherited_proxy) || ''
     inheritedTls.value = (res && res.inherited_tls) || ''
+    inheritedTlsVerify.value = (res && res.inherited_tls_verify) || ''
     if (res && Array.isArray(res.tls_versions) && res.tls_versions.length) {
       tlsVersions.value = res.tls_versions
     }
@@ -189,6 +192,7 @@ async function resetForm() {
     proxyMode.value = plain._proxy_mode || 'global'
     proxyId.value = plain._proxy_id ?? null
     tlsVersion.value = plain._tls_version || ''
+    tlsVerify.value = plain._tls_verify || ''
     try {
       const full = await api.getCredential(targetId)
       // 防止快速切换时把旧结果写进新表单
@@ -197,6 +201,7 @@ async function resetForm() {
         proxyMode.value = full.data._proxy_mode || 'global'
         proxyId.value = full.data._proxy_id ?? null
         tlsVersion.value = full.data._tls_version || ''
+        tlsVerify.value = full.data._tls_verify || ''
       }
     } catch {
       // 拉取失败则回退到 data_plain（非敏感字段）
@@ -218,6 +223,7 @@ async function resetForm() {
     proxyMode.value = 'global'
     proxyId.value = null
     tlsVersion.value = ''
+    tlsVerify.value = ''
     await loadDefaults(initialType, { apply: true })
   }
   if (formRef.value) formRef.value.clearValidate()
@@ -297,6 +303,8 @@ function buildData() {
   if (proxyMode.value === 'proxy' && proxyId.value) data._proxy_id = proxyId.value
   // TLS 版本：空 = 跟随上层，不写键
   if (tlsVersion.value) data._tls_version = tlsVersion.value
+  // 证书校验：空 = 跟随上层（默认不校验），不写键
+  if (tlsVerify.value) data._tls_verify = tlsVerify.value
   return data
 }
 
@@ -601,11 +609,20 @@ async function submit() {
       </el-form-item>
 
       <el-form-item v-if="usesProxy" label="TLS 版本">
-        <TlsSelect v-model="tlsVersion" :inherit-hint="inheritedTls" :versions="tlsVersions" />
+        <TlsSelect
+          v-model="tlsVersion"
+          v-model:verify="tlsVerify"
+          :inherit-hint="inheritedTls"
+          :verify-inherit-hint="inheritedTlsVerify"
+          :versions="tlsVersions"
+        />
         <div class="field-hint">
           该凭据验证时用哪个 TLS 版本，优先级同上。<strong>auto</strong> 先按标准协商，
           仅当握手失败才回退 TLS 1.2 重试。只开<b>旧版 TLS</b> 的老服务器（如老邮件服务器）
           请直接选<strong>固定 1.1 / 1.0</strong>。
+          <br />
+          证书校验默认<b>关闭</b>（自签证书的自建站可直接验证）；目标有正规证书、
+          需要校验中间人时选「开启校验」。
         </div>
       </el-form-item>
 

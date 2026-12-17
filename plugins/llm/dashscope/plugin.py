@@ -10,14 +10,21 @@
   `https://token-plan.<region>.maas.aliyuncs.com/compatible-mode/v1`，与地域强绑定；
   打到标准百炼端点或错误地域都会 401。套餐额度只能通过阿里云 AK/SK 查控制台，
   推理 Key 本身没有额度接口（见 Keyrealm 的 New API / DashScope 账务审计结论）。
+
+另外识别 **MaaS 专属端点**（`https://llm-<id>.<region>.maas.aliyuncs.com/api/v1`，
+控制台为单个 MaaS 服务生成的推理端点）：它不是 OpenAI 兼容形状，`GET {base}/models`
+回的是 `{"code":null,"success":true,"output":{"total":…,"models":[{"model":…}]}}`——
+按该形状判 valid（附加信息带模型数与首个模型），其余形态仍走通用判定。
 """
 from __future__ import annotations
 
+from typing import Optional
 from urllib.parse import urlsplit
 
-from backend.plugin_sdk import VerifyResult, guarded
+from backend.plugin_sdk import VerifyResult, guarded, json_any
 from llm_common import make_quota_probe
-from llm_protocols import probe_openai_models, chat_completion, fetch_models, chat_completion_stream, resolve_chat_model
+from llm_protocols import (probe_models_response, chat_completion, fetch_models,
+                           chat_completion_stream, resolve_chat_model)
 
 NAME = "阿里云百炼 DashScope"
 DEFAULT_BASE_URL = "https://dashscope.aliyuncs.com/compatible-mode/v1"
@@ -47,6 +54,60 @@ def _is_token_plan_base(base_url: str) -> bool:
     except ValueError:
         return False
     return host.startswith("token-plan.") and host.endswith(".maas.aliyuncs.com")
+
+
+def _is_maas_dedicated_base(base_url: str) -> bool:
+    """是否 MaaS **专属**端点：``*.maas.aliyuncs.com``，但不是 token-plan、
+    也不是 OpenAI 兼容路径（``/compatible-mode/``）。专属端点的路径是 ``/api/v1``。"""
+    try:
+        parts = urlsplit(base_url or "")
+        host = (parts.hostname or "").lower()
+    except ValueError:
+        return False
+    if not host.endswith(".maas.aliyuncs.com") or host.startswith("token-plan."):
+        return False
+    return "compatible-mode" not in (parts.path or "").lower()
+
+
+def _maas_models_result(resp) -> Optional[VerifyResult]:
+    """按 MaaS 专属端点的成功形状识别：200 + ``success:true`` + ``output.models``。
+
+    判得足够严（JSON dict、models 为非空 dict 列表、每个元素带非空 ``model`` 名），
+    HTML / 网关页 / 空列表都不会误入。不匹配返回 None（交回通用判定）。
+    """
+    if resp.status_code != 200:
+        return None
+    payload = json_any(resp)
+    if not isinstance(payload, dict) or payload.get("success") is not True:
+        return None
+    output = payload.get("output")
+    if not isinstance(output, dict):
+        return None
+    models = output.get("models")
+    if not isinstance(models, list) or not models:
+        return None
+    if not all(isinstance(item, dict) and str(item.get("model") or "").strip()
+               for item in models):
+        return None
+    first = str(models[0].get("model") or "").strip()
+    info = {"models": len(models)}
+    if first:
+        info["first_model"] = first
+    return VerifyResult(
+        status="valid",
+        message=f"凭证有效（MaaS 专属端点，{len(models)} 个模型）",
+        account_info=info,
+    )
+
+
+def _probe_models(base_url: str, api_key: str) -> VerifyResult:
+    """探测 /models：MaaS 专属端点先按自家形状识别，其余走通用 OpenAI 判定。"""
+    result, resp = probe_models_response(base_url, api_key)
+    if result.status == "error" and _is_maas_dedicated_base(base_url):
+        maas = _maas_models_result(resp)
+        if maas is not None:
+            return maas
+    return result
 
 
 def _token_plan_region(base_url: str) -> str:
@@ -94,7 +155,7 @@ def _verify(data: dict) -> VerifyResult:
                      + _token_plan_endpoint_hint()),
         )
 
-    result = probe_openai_models(base_url, api_key)
+    result = _probe_models(base_url, api_key)
     plan_base = _is_token_plan_base(base_url)
 
     # 401 常见于「Key 与端点类型 / 地域不匹配」，给出可操作的提示，避免误判 Key 失效。

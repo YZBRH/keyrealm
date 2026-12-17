@@ -43,11 +43,11 @@ def test_manifest_has_token_plan_presets():
     assert PLAN_BJ in values
     assert PLAN_SG in values
     assert STD in values
-    assert manifest["version"] == "1.1.8"
+    assert manifest["version"] == "1.1.9"
 
 
 def test_plan_key_with_standard_base_is_actionable_error():
-    with patch.object(dashscope, "probe_openai_models",
+    with patch.object(dashscope, "_probe_models",
                       lambda *a, **k: (_ for _ in ()).throw(AssertionError("不应发请求"))):
         result = dashscope.verify({"api_key": "sk-sp-test", "base_url": STD})
     assert result.status == "error"
@@ -56,7 +56,7 @@ def test_plan_key_with_standard_base_is_actionable_error():
 
 
 def test_plan_key_with_plan_base_marks_plan():
-    with patch.object(dashscope, "probe_openai_models",
+    with patch.object(dashscope, "_probe_models",
                       lambda *a, **k: VerifyResult(status="valid", message="凭证有效")):
         result = dashscope.verify({"api_key": "sk-sp-test", "base_url": PLAN_BJ})
     assert result.status == "valid"
@@ -64,7 +64,7 @@ def test_plan_key_with_plan_base_marks_plan():
 
 
 def test_plan_key_401_hints_region_binding():
-    with patch.object(dashscope, "probe_openai_models",
+    with patch.object(dashscope, "_probe_models",
                       lambda *a, **k: VerifyResult(status="invalid", message="凭证无效 (HTTP 401)")):
         result = dashscope.verify({"api_key": "sk-sp-test", "base_url": PLAN_SG})
     assert result.status == "invalid"
@@ -73,7 +73,7 @@ def test_plan_key_401_hints_region_binding():
 
 
 def test_standard_key_401_on_plan_base_hints_endpoint_type():
-    with patch.object(dashscope, "probe_openai_models",
+    with patch.object(dashscope, "_probe_models",
                       lambda *a, **k: VerifyResult(status="invalid", message="凭证无效 (HTTP 401)")):
         result = dashscope.verify({"api_key": "sk-test", "base_url": PLAN_BJ})
     assert result.status == "invalid"
@@ -81,7 +81,7 @@ def test_standard_key_401_on_plan_base_hints_endpoint_type():
 
 
 def test_standard_key_and_base_unchanged():
-    with patch.object(dashscope, "probe_openai_models",
+    with patch.object(dashscope, "_probe_models",
                       lambda *a, **k: VerifyResult(status="valid", message="凭证有效")):
         result = dashscope.verify({"api_key": "sk-test", "base_url": STD})
     assert result.status == "valid"

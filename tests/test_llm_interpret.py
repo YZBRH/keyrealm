@@ -57,6 +57,25 @@ def test_models_404_is_error_not_invalid():
     assert result.status == "error"
 
 
+def test_403_identity_verification_is_restricted():
+    """403「需实名认证」：Key 被识别、账号受限 → restricted，不是 invalid/error。"""
+    result = llm_protocols._interpret_simple(_resp(
+        403, '{"data":null,"message":"Access denied: please complete identity '
+             'verification before trying again."}'))
+    assert result.status == "restricted"
+    assert "实名认证" in result.message
+    chat = llm_protocols._interpret_chat(_resp(
+        403, '{"error":{"message":"请完成实名认证后再试"}}'))
+    assert chat.status == "restricted"
+
+
+def test_403_identity_verification_does_not_shadow_invalid_evidence():
+    """同时带「实名」与明确 invalid 证据时，凭据无效证据优先（口径不回退）。"""
+    result = llm_protocols._interpret_simple(_resp(
+        403, '{"message":"Invalid API key, and complete identity verification"}'))
+    assert result.status == "invalid"
+
+
 def test_200_with_business_401_is_invalid():
     """z.ai / bigmodel 的 Anthropic /models 用 HTTP 200 包 401。"""
     result = llm_protocols._interpret_simple(_resp(

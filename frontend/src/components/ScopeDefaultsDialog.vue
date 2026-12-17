@@ -31,9 +31,10 @@ const proxyMode = ref('global')
 const proxyId = ref(null)
 // 该作用域下有没有走代理的插件（没有就不显示代理项——SMTP 这类插件本就不走 HTTP 代理）
 const usesProxy = ref(true)
-// TLS 版本（空 = 不在此层指定）
+// TLS 版本（空 = 不在此层指定）与证书校验（空 = 不在此层指定，默认不校验）
 const tlsVersion = ref('')
 const tlsVersions = ref(['auto', '1.0', '1.1', '1.2', '1.3'])
+const tlsVerify = ref('')
 
 // 条件显隐：预设表单里也按 show_if 只显示当前模式需要的字段
 const visibleFieldList = computed(() => visibleFields(fields.value, values.value))
@@ -64,9 +65,11 @@ async function load() {
     proxyMode.value = raw._proxy_mode || 'global'
     proxyId.value = raw._proxy_id ?? null
     tlsVersion.value = raw._tls_version || ''
+    tlsVerify.value = raw._tls_verify || ''
     delete raw._proxy_mode
     delete raw._proxy_id
     delete raw._tls_version
+    delete raw._tls_verify
     values.value = raw
   } catch (err) {
     ElMessage.error(err.message || '加载默认设置失败')
@@ -95,8 +98,9 @@ async function save() {
     const payload = { ...values.value }
     payload._proxy_mode = proxyMode.value || 'global'
     if (proxyMode.value === 'proxy' && proxyId.value) payload._proxy_id = proxyId.value
-    // TLS 版本：空 = 不在此层指定，不带该键
+    // TLS 版本 / 证书校验：空 = 不在此层指定，不带该键
     if (tlsVersion.value) payload._tls_version = tlsVersion.value
+    if (tlsVerify.value) payload._tls_verify = tlsVerify.value
     const res = await api.setScopeOptions(props.scope, props.scopeKey, payload, props.credentialType)
     if (res && res.ok === false) {
       ElMessage.error(res.message || '保存失败')
@@ -128,6 +132,7 @@ async function clearAll() {
     proxyMode.value = 'global'
     proxyId.value = null
     tlsVersion.value = ''
+    tlsVerify.value = ''
     ElMessage.success('已清空')
     emit('saved')
   } catch (err) {
@@ -162,11 +167,13 @@ async function clearAll() {
         <el-form-item v-if="usesProxy" label="TLS 版本">
           <TlsSelect
             v-model="tlsVersion"
+            v-model:verify="tlsVerify"
             :versions="tlsVersions"
             follow-label="不在此层指定"
           />
           <div class="field-hint">
             在这层固定 TLS 版本，或「不在此层指定」让其继续往上找（插件 → 类别 → 全局）。
+            证书校验默认不校验（自签证书的自建站可直接验证）；「开启校验」按标准证书校验。
           </div>
         </el-form-item>
 

@@ -1,8 +1,9 @@
 """插件 SDK：框架向插件暴露的**唯一**接口层。
 
 提供：结果类型 `VerifyResult`；日志 `log`/`log_debug`；代理 `proxy` 与客户端 `make_client`；
-TLS 版本策略 `tls_version()` 与 `ssl_context()`（`auto`/`1.0`/`1.1`/`1.2`/`1.3`；`make_client`
-自动应用，**走裸 TCP 的插件**（如邮箱的 smtplib / imaplib）用 `ssl_context()` 复用同一策略）；
+TLS 策略 `tls_version()` / `tls_verify()` 与 `ssl_context()`（版本 `auto`/`1.0`/`1.1`/`1.2`/`1.3`；
+**证书校验默认关闭**、凭据保留键 `_tls_verify="on"` 可开启；`make_client` 自动应用，
+**走裸 TCP 的插件**（如邮箱的 smtplib / imaplib）用 `ssl_context()` 复用同一策略）；
 `make_client()` 返回**进程内共享**的 httpx 客户端租约（同样的键复用同一条连接池，批量验证
 不再反复做 TCP+TLS 握手；`VAULT_HTTP_POOL=0` 可退回每次新建，见 `make_client` 文档）；
 响应解析 `safe_json`/`body_snippet`；异常兜底 `guarded`；超时 `TIMEOUT`（默认值）与
@@ -204,6 +205,25 @@ def tls_version() -> str:
         if text in _VALID_MODES:
             return text
     return "auto"
+
+
+def tls_verify() -> bool:
+    """本次请求是否校验 TLS 证书。**默认不校验**（``False``）。
+
+    Keyrealm 的验证目标常是自签证书的自建站（LLM 中转、内网服务），默认校验会让
+    这类站点一律 ``ConnectError (CERTIFICATE_VERIFY_FAILED)``，验证根本做不了——
+    故默认关闭；想开标准校验的凭据在「证书校验」里选「开启」（保留键 ``_tls_verify="on"``）。
+
+    顺序：按调用注入（``vault_tls_ctx``）> 环境变量 ``VAULT_TLS_VERIFY``（``on`` = 校验）>
+    默认不校验。与 TLS **版本**策略（``tls_version()``）互相独立，可组合生效。
+    """
+    ctx = sys.modules.get("vault_tls_ctx")
+    if ctx is not None:
+        value = ctx.current_verify()
+        if value is not ctx.UNSET:
+            return str(value).strip().lower() == "on"
+    raw = os.environ.get("VAULT_TLS_VERIFY", "")
+    return raw.strip().lower() == "on"
 
 
 def _ssl_context(pinned: Optional[str], verify) -> ssl.SSLContext:
@@ -427,10 +447,12 @@ class _ClientLease:
 def make_client(follow_redirects: bool = True,
                 request_timeout: Optional[float] = None,
                 verify: Optional[bool] = None):
-    """借一个 httpx 客户端（自动带上代理、超时与 TLS 版本策略），返回租约包装。
+    """借一个 httpx 客户端（自动带上代理、超时与 TLS 策略），返回租约包装。
 
     ``request_timeout`` 为空时用全局超时 ``timeout()``。
-    ``verify=False`` 关闭证书校验（自签内网自建用）；``None`` = 默认校验。
+    ``verify`` 控制**证书校验**：``None``（默认）按「证书校验」设置解析——
+    凭据 ``_tls_verify`` > 插件/类别预设 > 全局，**默认不校验**（自签内网自建直接能连）；
+    显式传 ``False`` / ``True`` 则强制关闭 / 开启（不受上述设置影响）。
 
     行为对插件透明：照旧 ``with make_client() as client:`` 使用即可。同配置（代理 /
     TLS 版本 / verify / 重定向 / 超时）复用同一个底层客户端与连接池；退出 ``with``
@@ -446,7 +468,9 @@ def make_client(follow_redirects: bool = True,
     # proxy() 在匿名模式下会拒绝直连（抛 RuntimeError），保持与改前一致的失败语义。
     resolved_proxy = proxy()
     tls_mode = tls_version()
-    verify_flag = False if verify is False else True
+    if verify is None:
+        verify = tls_verify()
+    verify_flag = bool(verify)
     resolved_timeout = timeout() if request_timeout is None else request_timeout
     key = (resolved_proxy, tls_mode, verify_flag, follow_redirects, resolved_timeout)
 
@@ -490,8 +514,9 @@ def ssl_context(verify: Optional[bool] = None) -> ssl.SSLContext:
     拿到「按 凭据 > 插件预设 > 类别预设 > 全局默认 解析出的 TLS 版本」建好的上下文。
     典型是邮箱——标准库 ``smtplib`` / ``imaplib`` 走裸 TCP，只认一个 ``ssl_context``。
 
-    ``verify=False`` 关证书校验（自签 / 内网自建），语义同 ``make_client(verify=False)``；
-    ``None`` = 默认校验。
+    ``verify`` 控制**证书校验**：``None``（默认）按「证书校验」设置解析（同
+    ``make_client`` 的 ``_tls_verify`` 链），**默认不校验**；显式传 ``False`` / ``True``
+    则强制关闭 / 开启。语义同 ``make_client(verify=...)``。
 
     与 ``auto`` 的差别：``auto``（默认）就是「按标准协商（≥TLS 1.2）、**不降级**」——
     要连只开 TLS 1.0/1.1 的老服务器，把「TLS 版本」固定成 ``1.0`` / ``1.1``（该档位会自动
@@ -499,7 +524,9 @@ def ssl_context(verify: Optional[bool] = None) -> ssl.SSLContext:
     """
     mode = tls_version()
     pinned = mode if mode in _PINNED_VERSIONS else None
-    return _ssl_context(pinned, verify=False if verify is False else True)
+    if verify is None:
+        verify = tls_verify()
+    return _ssl_context(pinned, verify=bool(verify))
 
 
 def safe_json(response: httpx.Response) -> Optional[dict]:

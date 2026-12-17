@@ -2987,7 +2987,7 @@ def close_proxy_chains() -> None:
 # 与代理同一套逐级继承：凭据 > 插件预设 > 类别预设 > 全局默认（auto）。
 
 def get_tls_options() -> dict:
-    """全局默认 TLS 版本 + 可选值，供「系统设置」渲染。"""
+    """全局默认 TLS 版本 + 证书校验 + 可选值，供「系统设置」渲染。"""
     return {"ok": True, **tls_store.options()}
 
 
@@ -2995,6 +2995,13 @@ def set_tls_version(value="") -> dict:
     """设置全局默认 TLS 版本（``auto`` / ``1.0`` / ``1.1`` / ``1.2`` / ``1.3``）。"""
     result = tls_store.set_global(value)
     _log.info("全局 TLS 版本已设为 %s", result.get("tls_version"))
+    return {"ok": True, **tls_store.options()}
+
+
+def set_tls_verify(value="") -> dict:
+    """设置全局默认证书校验（``on`` = 校验 / 其余 = 不校验，默认）。"""
+    result = tls_store.set_verify_global(value)
+    _log.info("全局 TLS 证书校验已设为 %s", result.get("tls_verify") or "off")
     return {"ok": True, **tls_store.options()}
 
 
@@ -3013,6 +3020,8 @@ def get_credential_defaults(credential_type: str) -> dict:
         "inherited_proxy": proxy_store.describe_inherited(credential_type),
         # 同上，给「TLS 版本」下拉里「跟随上层」那项做括注
         "inherited_tls": tls_store.describe_inherited(credential_type),
+        # 同上，给「证书校验」下拉里「跟随上层」那项做括注
+        "inherited_tls_verify": tls_store.describe_verify_inherited(credential_type),
         "tls_versions": list(tls_store.VERSIONS),
     }
 

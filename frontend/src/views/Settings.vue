@@ -979,11 +979,14 @@ const refreshing = ref(false)
  * 免得以后新增设置项时只改了其中一处。
  * @param {boolean} showSpinner 首屏不必转菊花 —— 页面本来就是空的
  */
-/* ── 全局 TLS 版本 ──────────────────────────────────── */
+/* ── 全局 TLS 版本 / 证书校验 ───────────────────────── */
 const tlsVersion = ref('auto')
 const tlsVersions = ref(['auto', '1.0', '1.1', '1.2', '1.3'])
+const tlsVerify = ref('')
+const tlsVerifyValues = ref(['', 'off', 'on'])
 
 const tlsLabel = (v) => (v === 'auto' ? 'auto（先 TLS 1.3，握手失败回退 1.2）' : `固定 TLS ${v}`)
+const tlsVerifyLabel = (v) => (v === 'on' ? '开启（标准证书校验）' : '关闭（不校验，默认）')
 
 async function loadTls(data) {
   let res = data
@@ -991,6 +994,10 @@ async function loadTls(data) {
   if (!res || res.ok === false) return
   tlsVersion.value = res.tls_version || 'auto'
   if (Array.isArray(res.tls_versions) && res.tls_versions.length) tlsVersions.value = res.tls_versions
+  tlsVerify.value = res.tls_verify || ''
+  if (Array.isArray(res.tls_verify_values) && res.tls_verify_values.length) {
+    tlsVerifyValues.value = res.tls_verify_values
+  }
 }
 
 async function changeTlsVersion(value) {
@@ -1000,6 +1007,16 @@ async function changeTlsVersion(value) {
     return
   }
   ElMessage.success('全局 TLS 版本已更新')
+}
+
+async function changeTlsVerify(value) {
+  const res = await api.setTlsVerify(value).catch(() => null)
+  if (!res || res.ok === false) {
+    ElMessage.error((res && res.message) || '设置失败')
+    return
+  }
+  tlsVerify.value = (res && res.tls_verify) || ''
+  ElMessage.success('全局证书校验已更新')
 }
 
 /** 把批量读取结果分发到各 ref；传入空对象时各 loader 回退为单次读取。 */
@@ -1327,6 +1344,20 @@ onMounted(() => refreshAll(false))
         </div>
         <el-select v-model="tlsVersion" class="proxy-input" @change="changeTlsVersion">
           <el-option v-for="v in tlsVersions" :key="v" :value="v" :label="tlsLabel(v)" />
+        </el-select>
+      </div>
+
+      <!-- 全局默认证书校验：默认不校验（自签证书的自建站可直接验证） -->
+      <div class="setting-row">
+        <div class="setting-info">
+          <div class="setting-label">TLS 证书校验</div>
+          <div class="setting-desc">
+            凭据与各层预设都未指定时用它。默认不校验证书（自签 / 内网自建站可直接验证）；
+            需要防范中间人时选「开启」。
+          </div>
+        </div>
+        <el-select v-model="tlsVerify" class="proxy-input" @change="changeTlsVerify">
+          <el-option v-for="v in tlsVerifyValues" :key="v || 'default'" :value="v" :label="tlsVerifyLabel(v)" />
         </el-select>
       </div>
 

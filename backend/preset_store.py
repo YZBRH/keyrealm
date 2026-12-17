@@ -7,8 +7,8 @@
 - **敏感字段（api_key / token / 密码）永远不可预设**——``preset_defaults.values`` 是**明文列**，
   一旦密钥被写成默认值就是明文落库，比凭据数据泄露更糟。写入、读取、注入三处各剔一次。
 
-代理（``_proxy_mode`` / ``_proxy_id``）与 TLS 版本（``_tls_version``）不是 manifest 字段，
-作为保留键单独放行，见 ``proxy_store`` / ``tls_store``。
+代理（``_proxy_mode`` / ``_proxy_id``）、TLS 版本（``_tls_version``）与证书校验
+（``_tls_verify``）不是 manifest 字段，作为保留键单独放行，见 ``proxy_store`` / ``tls_store``。
 """
 from __future__ import annotations
 
@@ -17,12 +17,13 @@ from typing import Optional
 from . import database as db
 from .proxy_store import KEY_ID, KEY_MODE
 from .tls_store import KEY as KEY_TLS
+from .tls_store import VERIFY_KEY as KEY_TLS_VERIFY
 
 SCOPE_CATEGORY = "category"
 SCOPE_PLUGIN = "plugin"
 
 # 与 manifest 字段无关、但允许预设的保留键
-_RESERVED_KEYS = {KEY_MODE, KEY_ID, KEY_TLS}
+_RESERVED_KEYS = {KEY_MODE, KEY_ID, KEY_TLS, KEY_TLS_VERIFY}
 
 # 公开只读视图：这些键**属于凭据数据但不来自任何 manifest 字段**，凡「按字段表比对」的
 # 校验（如备份导入的未知字段检查）都必须先把它们豁免，否则会把正常的保留键当成脏数据。

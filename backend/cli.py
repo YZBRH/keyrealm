@@ -284,6 +284,9 @@ def _network_summary(cred: dict) -> dict:
         label = "跟随上层 / 全局"
     tls_own = str(data.get(tls_store.KEY) or "").strip().lower()
     tls_effective = tls_own or tls_store.describe_inherited(ctype) or tls_store.global_value()
+    verify_own = tls_store._known_verify(data.get(tls_store.VERIFY_KEY))
+    verify_effective = verify_own or tls_store.verify_inherited(ctype) \
+        or tls_store.verify_global_value()
     return {
         "proxy_mode": mode or "global",
         "proxy_id": proxy_id or None,
@@ -294,6 +297,8 @@ def _network_summary(cred: dict) -> dict:
         "tls_version": tls_own or None,
         "tls_effective": tls_effective,
         "tls_label": tls_own or "跟随上层 / 全局",
+        "tls_verify": verify_own or None,
+        "tls_verify_effective": verify_effective or "off",
     }
 
 
@@ -392,6 +397,7 @@ def cmd_status(args) -> int:
         "plugins_enabled": sum(1 for p in plugins if p.get("enabled")),
         "global_proxy": proxies.get("global_display") or proxies.get("global_url") or None,
         "tls_version": tls.get("tls_version"),
+        "tls_verify": tls.get("tls_verify") or "off",
     }
     human = "\n".join([
         f"版本      : {payload['version']}",
@@ -401,6 +407,7 @@ def cmd_status(args) -> int:
         f"插件      : {payload['plugins_enabled']}/{payload['plugins']} 已启用",
         f"全局代理  : {payload['global_proxy'] or '直连'}",
         f"TLS 版本  : {payload['tls_version']}",
+        f"证书校验  : {'开启' if payload['tls_verify'] == 'on' else '关闭（默认不校验）'}",
     ])
     _emit(args, payload, human)
     return 0
@@ -452,6 +459,8 @@ def cmd_show(args) -> int:
         f"最后验证  : {payload['last_verified_at'] or '-'}",
         f"代理      : {network['proxy_label']} → {network['proxy_outlet']}",
         f"TLS 版本  : {network['tls_label']} → {network['tls_effective']}",
+        f"证书校验  : {network['tls_verify'] or '跟随上层 / 全局'} → "
+        f"{'开启' if network['tls_verify_effective'] == 'on' else '关闭（默认不校验）'}",
         "",
         "字段：",
     ]
@@ -776,13 +785,16 @@ def cmd_proxy_test(args) -> int:
 
 def cmd_tls_show(args) -> int:
     res = api.get_tls_options()
+    verify = res.get("tls_verify") or "off"
     payload = {
         "global": res.get("tls_version"),
         "options": res.get("tls_versions") or [],
+        "verify": verify,
     }
     _emit(args, payload,
           f"全局 TLS 版本：{payload['global']}\n"
-          f"可选值：{', '.join(payload['options'])}")
+          f"可选值：{', '.join(payload['options'])}\n"
+          f"证书校验：{'开启' if verify == 'on' else '关闭（默认不校验）'}")
     return 0
 
 
