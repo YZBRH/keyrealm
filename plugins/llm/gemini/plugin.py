@@ -32,6 +32,7 @@ _INVALID_KEY_HINTS = (
 # 不是「密钥无效」，统一判 restricted（有效但受限）。
 _RESTRICTED_KEY_REASONS = {
     "SERVICE_DISABLED",
+    "CONSUMER_SUSPENDED",
     "ACCESS_DENIED",
     "PERMISSION_DENIED",
     "API_KEY_SERVICE_BLOCKED",
@@ -40,6 +41,19 @@ _RESTRICTED_KEY_REASONS = {
     "API_KEY_ANDROID_APP_BLOCKED",
     "API_KEY_IOS_APP_BLOCKED",
 }
+
+# 受限消息括号里允许展示的具体 reason（其余一律归 OTHER）。
+_DISPLAY_RESTRICTED_REASONS = (
+    "CONSUMER_SUSPENDED",
+    "API_KEY_SERVICE_BLOCKED",
+    "API_KEY_HTTP_REFERRER_BLOCKED",
+    "SERVICE_DISABLED",
+)
+
+# 原生 /v1beta/models 在部分受限 Key 上只回泛化的 ACCESS_DENIED；具体根因在
+# OpenAI 兼容端点 /v1beta/openai/models 的 details[].reason 中。仅在 403 restricted
+# 且原生原因无法落到具体值时做一次 best-effort 补充探测，失败/超时回退 OTHER。
+_REASON_PROBE_TIMEOUT = 5.0
 
 # 余额不可用时的可选校验（设置页开关，默认关闭）：发送最小对话请求判断账户状态
 quota_probe = make_quota_probe(DEFAULT_BASE_URL, "gemini")
@@ -110,19 +124,132 @@ def _collect_strings(value) -> list[str]:
     return out
 
 
+# details[].reason 里已知值的优先顺序（多份 details 时优先取更具体的根因）。
+_REASON_PRIORITY = (
+    "API_KEY_INVALID",
+    "UNAUTHENTICATED",
+    "SERVICE_DISABLED",
+    "CONSUMER_SUSPENDED",
+    "API_KEY_SERVICE_BLOCKED",
+    "API_KEY_HTTP_REFERRER_BLOCKED",
+    "ACCESS_DENIED",
+    "PERMISSION_DENIED",
+    "API_KEY_IP_ADDRESS_BLOCKED",
+    "API_KEY_ANDROID_APP_BLOCKED",
+    "API_KEY_IOS_APP_BLOCKED",
+)
+
+
+def _normalize_code(value) -> str:
+    """把错误码/状态统一成去空白大写串；非字符串或空串返回空串。"""
+    if isinstance(value, str) and value.strip():
+        return value.strip().upper()
+    return ""
+
+
+def _iter_detail_reasons(value):
+    """递归收集 payload 中所有 ``details[].reason``（兼容顶层与嵌套 details）。"""
+    if isinstance(value, dict):
+        details = value.get("details")
+        if isinstance(details, list):
+            items = details
+        elif isinstance(details, dict):
+            items = [details]
+        else:
+            items = []
+        for item in items:
+            if isinstance(item, dict):
+                reason = _normalize_code(item.get("reason"))
+                if reason:
+                    yield reason
+        for key, child in value.items():
+            if key != "details":
+                yield from _iter_detail_reasons(child)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _iter_detail_reasons(item)
+
+
+def _first_error_status(value) -> str:
+    """提取错误 status；优先嵌套的 error.status，再回退当前层 status。"""
+    if isinstance(value, dict):
+        nested = value.get("error")
+        if isinstance(nested, dict):
+            status = _first_error_status(nested)
+            if status:
+                return status
+        status = _normalize_code(value.get("status"))
+        if status:
+            return status
+    elif isinstance(value, list):
+        for item in value:
+            status = _first_error_status(item)
+            if status:
+                return status
+    return ""
+
+
 def _google_error(payload) -> tuple[str, str]:
     """从 Google 错误响应中提取 ``(status, reason)``。
 
-    相关字段通常位于 ``error.status`` 与 ``error.details[].reason``。"""
-    err = payload.get("error") if isinstance(payload, dict) else None
-    if not isinstance(err, dict):
+    相关字段通常位于 ``error.status`` 与 ``error.details[].reason``；兼容顶层/嵌套
+    details 与大小写不一致的上游返回。"""
+    if not isinstance(payload, dict):
         return "", ""
+    status = _first_error_status(payload)
+    reasons = list(_iter_detail_reasons(payload))
     reason = ""
-    for item in err.get("details") or []:
-        if isinstance(item, dict) and item.get("reason"):
-            reason = str(item["reason"])
-            break
-    return str(err.get("status") or ""), reason
+    if reasons:
+        for candidate in _REASON_PRIORITY:
+            if candidate in reasons:
+                reason = candidate
+                break
+        if not reason:
+            reason = reasons[0]
+    return status, reason
+
+
+def _display_reason(reason: str) -> str:
+    """把上游 reason 映射为受限消息括号内允许的 5 种展示值之一。"""
+    normalized = _normalize_code(reason)
+    if normalized in _DISPLAY_RESTRICTED_REASONS:
+        return normalized
+    return "OTHER"
+
+
+def _openai_compat_models_url(base_url: str) -> str:
+    """由原生 Gemini Base URL 推出 OpenAI 兼容端点的 /models 地址。"""
+    root = base_url.rstrip("/")
+    if root.endswith("/openai"):
+        return root + "/models"
+    return root + "/openai/models"
+
+
+def _refine_restricted_reason(base_url: str, api_key: str) -> str:
+    """403 restricted 时 best-effort 从 OpenAI 兼容端点拿具体受限原因。
+
+    仅接受 403 响应且 reason 属于允许展示的具体值；任何网络/TLS/解析失败、超时或
+    非 403 一律返回空串，由调用方回退 OTHER，不影响原有 restricted 结论。
+    """
+    url = _openai_compat_models_url(base_url)
+    headers = {"Authorization": f"Bearer {api_key}"}
+    try:
+        try:
+            client_cm = make_client(request_timeout=_REASON_PROBE_TIMEOUT)
+        except TypeError:
+            # 兼容不接受 request_timeout 的测试桩 / 旧客户端封装
+            client_cm = make_client()
+        with client_cm as client:
+            resp = client.get(url, headers=headers)
+    except Exception:  # noqa: BLE001 - 补充探测失败不影响验证结论
+        return ""
+    if getattr(resp, "status_code", None) != 403:
+        return ""
+    try:
+        _, reason = _google_error(json_any(resp))
+    except Exception:  # noqa: BLE001
+        return ""
+    return reason if reason in _DISPLAY_RESTRICTED_REASONS else ""
 
 
 def _models_success(payload) -> bool:
@@ -186,21 +313,26 @@ def _probe(base_url: str, api_key: str) -> VerifyResult:
         )
 
     if status == 403 and signal in _RESTRICTED_KEY_REASONS:
-        if signal == "SERVICE_DISABLED":
+        display_reason = _display_reason(signal)
+        if display_reason == "OTHER":
+            refined = _refine_restricted_reason(base_url, api_key)
+            if refined:
+                display_reason = refined
+        if display_reason == "SERVICE_DISABLED":
             return VerifyResult(
                 status="restricted",
                 message="Key 有效，但项目未启用 Gemini API（SERVICE_DISABLED）；"
                         "请在 Google Cloud 控制台启用 Generative Language API",
             )
-        if signal in ("ACCESS_DENIED", "PERMISSION_DENIED"):
+        if display_reason in ("API_KEY_SERVICE_BLOCKED", "API_KEY_HTTP_REFERRER_BLOCKED"):
             return VerifyResult(
                 status="restricted",
-                message=f"Key 有效，但权限被拒绝/项目受限（{signal}）",
+                message=f"API Key 有效，但被 API 限制禁止调用 Gemini API（{display_reason}）；"
+                        "请检查 Key 的 API 限制或项目是否已启用 Generative Language API",
             )
         return VerifyResult(
             status="restricted",
-            message=f"API Key 有效，但被 API 限制禁止调用 Gemini API（{signal}）；"
-                    "请检查 Key 的 API 限制或项目是否已启用 Generative Language API",
+            message=f"Key 有效，但权限被拒绝/项目受限（{display_reason}）",
         )
 
     if err_status == "FAILED_PRECONDITION" or any(
