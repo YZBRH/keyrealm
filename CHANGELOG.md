@@ -27,6 +27,18 @@
   `error`，恶意/网关页不会误判。共享 `llm_protocols` 新增 `probe_models_response`
   （返回判定结果 + 原始响应，供厂商做自家形状的二次识别），`probe_openai_models`
   行为不变。
+- **OpenCode Console（原 OpenCode Zen）**：新增 LLM 插件（`llm_opencode` 1.0.0），以
+  `Authorization: Bearer oc_sk_...` 对配置的 OpenAI 兼容 Base URL 调用
+  `GET {base_url}/models` 验证（默认按量付费 `https://opencode.ai/inference/openai/v1`，
+  预设含 OpenCode Go `https://opencode.ai/inference/go/openai/v1` 与旧版
+  `https://opencode.ai/zen/v1`；200 需为 `data` 模型列表，401/403 按明确凭据无效证据判定，
+  5xx 一律 `error`）；有效后 best-effort 调 `GET {origin}/console/api/v2/me` 补充工作区 /
+  凭据类型 / scopes、调 `GET {origin}/inference/go/v1/usage` 补充 Go 的 5 小时 / 周 / 月
+  用量（未订阅 403 或失败不影响结论）。Go 对话端点要求的 `x-opencode-session` 由插件自动
+  发送（`session` 字段优先，留空按 Key 派生稳定会话 ID），并支持可选 `extra_headers`；
+  提供「简单对话」（`chat`，流式）操作与 `probe_chat` 最小对话探测。共享 `llm_protocols`
+  的 `chat_completion` / `chat_completion_stream` / `probe_openai_chat` 与模型列表读取
+  支持透传 `extra_headers`。
 
 ### 变更
 

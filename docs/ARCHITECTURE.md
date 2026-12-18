@@ -185,7 +185,7 @@ plugins/
 │   │   ├── manifest.json
 │   │   └── plugin.py
 │   ├── deepseek/
-│   └── …                     # 共 21 个 LLM 子插件
+│   └── …                     # 共 22 个 LLM 子插件
 ├── api/                      # API 服务类别：firecrawl / tavily / metaso / fofa / coze / dify / google_api_credentials / baidu_ai（百度 AI 开放平台，含千帆 v2）/ langfuse / tikhub（共 10 个）
 ├── dns/                      # 域名解析：dnspod / duckdns / godaddy
 ├── dev/                      # 开发者平台：github / huggingface / wandb / npm / gitee
@@ -202,7 +202,7 @@ plugins/
 > `mail/gateway` 是短信网关 / 接码服务商（一个插件内按 manifest 的 `vendor` 分派校验），它调用的就是普通
 > HTTPS API；放在 `mail/` 与 SMTP 同类别，不再单开类别。
 
-> 十二个类别共 77 个子插件：llm 21 / api 10 / im 10 / cloud 13 / storage 2 / dns 3 / dev 5 / map 3 /
+> 十二个类别共 78 个子插件：llm 22 / api 10 / im 10 / cloud 13 / storage 2 / dns 3 / dev 5 / map 3 /
 > exchange 3 / mail 2 / netdisk 1 / remote 4。
 > `cloudflare_tunnel` 先做格式校验，再由插件**原生实现**直连 Cloudflare 边缘完成短时注册握手（HTTP/2 + Cap'n Proto，`batch_verify = false` 仅支持手动单条验证；出网走框架代理设置）。
 > 类别目录**不再强制**带共享模块——通用原语已上收 `backend/plugin_sdk.py`（框架暴露给插件的唯一接口层）；
