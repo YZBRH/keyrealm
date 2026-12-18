@@ -57,7 +57,7 @@ _GOLDEN_FINISH0 = bytes.fromhex(
     "0000000004000000000000000100010004000000000000000000000001000000"
     "0000000000000000")
 _GOLDEN_CALL = bytes.fromhex(
-    "000000002d000000000000000100010002000000000000000000000003000300"
+    "000000002f000000000000000100010002000000000000000000000003000300"
     "01000000000000009754e87fec9516f700000000000000000800000001000100"
     "1400000000000200000000000000000000000000010000000000000001000100"
     "0000000000000000000000000000000004000000010003000100000000000000"
@@ -66,9 +66,10 @@ _GOLDEN_CALL = bytes.fromhex(
     "3031323334353637383961626364656600000000000000000001020304050607"
     "08090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f1234567812341234"
     "1234123456789abc000000000000000004000000000004000000000000000000"
-    "0d00000002000000090000000e000000110000007a000000150000003a000000"
-    "050000000a000000000000000000000000000000000000006b65797265616c6d"
-    "2d70726f62650000707974686f6e0000")
+    "0d00000082000000110000000e000000190000007a0000001d0000003a000000"
+    "00112233445566778899aabbccddeeff050000000a0000000000000000000000"
+    "00000000000000006b65797265616c6d2d70726f62650000707974686f6e0000")
+_FIXED_CLIENT_ID = bytes.fromhex("00112233445566778899aabbccddeeff")
 
 
 def _patch_probe(monkey_outcome: dict):
@@ -86,7 +87,7 @@ def test_constants_and_manifest():
     assert plugin.get_display_summary(DATA) == "Cloudflare Tunnel"
     mf = json.loads(
         (PLUGIN_DIR / "manifest.json").read_text(encoding="utf-8"))
-    assert mf["version"] == "1.2.0"
+    assert mf["version"] == "1.2.1"
     assert mf["batch_verify"] is False
     assert mf["icon"] == "logo.png"
     keys = [f["key"] for f in mf["fields"]]
@@ -214,13 +215,80 @@ def test_probe_registration_without_h2_is_error():
     assert "HTTP/2" in outcome["detail"]
 
 
+def _decode_register_call(raw: bytes) -> dict:
+    """从 registerConnection Call 中解出 ClientInfo（clientId / version / arch）。"""
+    view = cloudflared_protocol._MessageView(raw)
+    _, m_start, m_data, _ = view.deref_struct(0, 0)
+    _, call_start, call_data, _ = view.deref_struct(0, m_start + m_data)
+    # Call.ptr1 = params (Payload) → content (Params)
+    _, payload_start, _, _ = view.deref_struct(0, call_start + call_data + 1)
+    _, params_start, params_data, _ = view.deref_struct(0, payload_start)
+    # Params.ptr2 = options (ConnectionOptions) → ptr0 = client (ClientInfo)
+    _, opts_start, opts_data, _ = view.deref_struct(
+        0, params_start + params_data + 2)
+    _, client_start, client_data, _ = view.deref_struct(0, opts_start + opts_data)
+    ptr_base = client_start + client_data
+    return {
+        "client_id": view.read_data(0, ptr_base),
+        "version": view.read_text(0, ptr_base + 2),
+        "arch": view.read_text(0, ptr_base + 3),
+    }
+
+
 def test_encoder_golden_bytes():
     assert cloudflared_protocol.build_bootstrap_message() == _GOLDEN_BOOTSTRAP
     assert cloudflared_protocol.build_finish_message(0) == _GOLDEN_FINISH0
     call = cloudflared_protocol.build_register_connection_call(
         ACCOUNT_TAG, base64.b64decode(SECRET), TUNNEL_ID,
-        conn_index=0, client_id=b"", version="keyrealm-probe")
+        conn_index=0, client_id=_FIXED_CLIENT_ID, version="keyrealm-probe")
     assert call == _GOLDEN_CALL
+    decoded = _decode_register_call(call)
+    assert decoded == {
+        "client_id": _FIXED_CLIENT_ID,
+        "version": "keyrealm-probe",
+        "arch": "python",
+    }
+
+
+def test_register_call_client_id_defaults_to_random_uuid4():
+    secret_bytes = base64.b64decode(SECRET)
+    first = _decode_register_call(
+        cloudflared_protocol.build_register_connection_call(
+            ACCOUNT_TAG, secret_bytes, TUNNEL_ID))
+    second = _decode_register_call(
+        cloudflared_protocol.build_register_connection_call(
+            ACCOUNT_TAG, secret_bytes, TUNNEL_ID))
+    for decoded in (first, second):
+        cid = decoded["client_id"]
+        assert len(cid) == 16
+        assert cid != b"\x00" * 16  # 非空原始 UUID
+        assert cid[6] >> 4 == 4    # UUID v4
+        assert cid[8] >> 6 == 2    # RFC 4122 variant
+        assert decoded["version"] == "keyrealm-probe"
+        assert decoded["arch"] == "python"
+    assert first["client_id"] != second["client_id"]
+
+
+def test_register_call_client_id_override_and_validation():
+    secret_bytes = base64.b64decode(SECRET)
+    fixed = bytes.fromhex("00112233445566778899aabbccddeeff")
+    decoded = _decode_register_call(
+        cloudflared_protocol.build_register_connection_call(
+            ACCOUNT_TAG, secret_bytes, TUNNEL_ID, client_id=fixed))
+    assert decoded["client_id"] == fixed
+    # 空值按未传处理（自动生成合法 16 字节）
+    auto = _decode_register_call(
+        cloudflared_protocol.build_register_connection_call(
+            ACCOUNT_TAG, secret_bytes, TUNNEL_ID, client_id=b""))
+    assert len(auto["client_id"]) == 16
+    # 非 16 字节的显式值显式拒绝
+    try:
+        cloudflared_protocol.build_register_connection_call(
+            ACCOUNT_TAG, secret_bytes, TUNNEL_ID, client_id=b"\x01" * 15)
+    except cloudflared_protocol.EdgeProtocolError:
+        pass
+    else:
+        raise AssertionError("非法长度的 client_id 应被拒绝")
 
 
 def test_decoder_parses_real_edge_rejection():

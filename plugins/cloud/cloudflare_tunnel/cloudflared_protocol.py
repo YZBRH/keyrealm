@@ -33,6 +33,7 @@ import socket
 import ssl
 import struct
 import time
+import uuid
 from urllib.parse import unquote, urlsplit
 
 from backend.plugin_sdk import ssl_context as sdk_ssl_context
@@ -231,14 +232,22 @@ def build_register_connection_call(
     tunnel_secret: bytes,
     tunnel_id: str,
     conn_index: int = 0,
-    client_id: bytes = b"",
+    client_id: bytes | None = None,
     version: str = "keyrealm-probe",
 ) -> bytes:
     """Bootstrap + pipelined Call registerConnection（两条独立消息，一次发出）。
 
     Call.target = receiverAnswer{questionId: 0（Bootstrap 的 answerId），transform: []}
     —— 与 cloudflared（zombiezen rpc 客户端）的流水线语义一致。
+
+    ``client_id`` 对应 ``ClientInfo.clientId``：cloudflared 传 16 字节原始 UUID
+    （``ConnectorID[:]``），边缘会拒绝空值；未显式传入时默认每次生成随机 UUID。
     """
+    if not client_id:
+        client_id = uuid.uuid4().bytes
+    elif len(client_id) != 16:
+        raise EdgeProtocolError("Client ID 必须为 16 字节 UUID 原始字节")
+
     b = SegmentBuilder()
     slot = _message_root(b, MSG_CALL)
 

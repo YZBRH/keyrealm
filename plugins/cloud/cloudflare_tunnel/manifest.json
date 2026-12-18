@@ -1,6 +1,6 @@
 {
   "name": "Cloudflare Tunnel",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "credential_type": "cloud_cloudflare_tunnel",
   "author": "Keyrealm",
   "description": "直连 Cloudflare 边缘完成注册握手校验 Tunnel 凭据（无需 cloudflared，仅支持手动单条验证），并提供注册探测操作",
