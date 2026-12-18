@@ -43,7 +43,13 @@ def _section(version: str) -> str:
 
 
 def _unreleased() -> str:
-    return _section("Unreleased")
+    """Unreleased 为空时回落到最新一个非空版本段（当前已发布版本）。"""
+    changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    for section in re.split(r"(?m)^## \[", changelog)[1:]:
+        body = section.split("\n", 1)[1] if "\n" in section else ""
+        if body.strip():
+            return body
+    return ""
 
 
 def test_unreleased_versions_match_manifests():

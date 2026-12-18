@@ -10,6 +10,8 @@
 
 ## [Unreleased]
 
+## [1.8.1] - 2026-12-18
+
 ### 新增
 
 - **TLS 证书校验开关（默认不校验，可开启）**：验证目标常是自签证书的自建站（LLM 中转、
@@ -54,6 +56,9 @@
   `llm_newapi` 1.1.9、`llm_nvidia` 1.1.9、`llm_openai` 1.0.12、
   `llm_openai_compatible` 1.2.10、`llm_openrouter` 1.0.13、`llm_sensenova` 1.0.9、
   `llm_siliconflow` 1.0.9、`llm_wenxin` 1.1.10。
+- **MiniMax M Plan 套餐档位**：按额度接口的 `current_interval_status == 3`（Scale 档无
+  5 小时窗口）将「套餐」显示为 `MiniMax M Plan Scale`，其余档位及缺失/非法值保持
+  `MiniMax M Plan`；验证消息中的套餐名同步显示。
 
 ### 修复
 
@@ -90,15 +95,6 @@
   改为默认每次生成随机 16 字节 UUID（`uuid.uuid4().bytes`），保留显式覆盖与长度校验；
   同步更新编码器黄金字节与单测（默认随机 UUID / 固定覆盖 / 非法长度拒绝）。
   涉及版本：`cloud_cloudflare_tunnel` 1.2.1。
-
-### 变更
-
-- **MiniMax M Plan 套餐档位**：按额度接口的 `current_interval_status == 3`（Scale 档无
-  5 小时窗口）将「套餐」显示为 `MiniMax M Plan Scale`，其余档位及缺失/非法值保持
-  `MiniMax M Plan`；验证消息中的套餐名同步显示。
-
-### 修复
-
 - **LLM 明确鉴权失败证据补全**：共享 `llm_protocols` 的 401/403/400 凭据无效证据补充
   SiliconFlow / 兼容接口 `Token is invalid`、DashScope `InvalidApiKey` /
   `Invalid API-key provided`、Ark `API key doesn't exist`、GLM `身份验证失败`、兼容接口
