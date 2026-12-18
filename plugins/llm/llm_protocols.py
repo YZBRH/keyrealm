@@ -222,7 +222,8 @@ def is_server_error_text(error: str) -> bool:
 
 def chat_completion(base_url: str, api_key: str, model: str, messages: list,
                     protocol: str = "openai", max_tokens: int = 512,
-                    token_param: str = "max_tokens") -> dict:
+                    token_param: str = "max_tokens",
+                    extra_headers: Optional[dict] = None) -> dict:
     """发起一次简单对话。返回 {"ok": bool, "output": str} 或 {"ok": False, "error": str}。
 
     protocol:
@@ -234,6 +235,9 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list,
     官方文档都已把 `max_tokens` 标为 **deprecated**、要求改用 `max_completion_tokens`，
     由这两家插件显式传入。anthropic 协议**必须**用 `max_tokens`（官方就这么定义的），
     gemini 用的是 `maxOutputTokens`、走的是另一条分支，都不受这个参数影响。
+
+    ``extra_headers`` 会合并进请求头（如 OpenCode Go 要求的 ``x-opencode-session``）；
+    协议自身的认证头与 ``Content-Type`` 仍由本函数写入，优先于同名的额外头。
     """
     if not model:
         return {"ok": False, "error": "未指定模型"}
@@ -254,13 +258,14 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list,
                 resp = client.post(
                     f"{root}/models/{model}:generateContent",
                     params={"key": api_key},
-                    headers={"Content-Type": "application/json"},
+                    headers={**(extra_headers or {}), "Content-Type": "application/json"},
                     json={"contents": contents},
                 )
             elif protocol == "anthropic":
                 resp = client.post(
                     _anthropic_root(base_url) + "/v1/messages",
                     headers={
+                        **(extra_headers or {}),
                         "x-api-key": api_key,
                         "anthropic-version": "2023-06-01",
                         "Content-Type": "application/json",
@@ -270,7 +275,11 @@ def chat_completion(base_url: str, api_key: str, model: str, messages: list,
             else:
                 resp = client.post(
                     root + "/chat/completions",
-                    headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+                    headers={
+                        **(extra_headers or {}),
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                    },
                     json={"model": model, "messages": messages, token_param: max_tokens},
                 )
     except httpx.TimeoutException:
@@ -425,7 +434,8 @@ def _reasoning_of(obj: dict, protocol: str) -> str:
 
 def chat_completion_stream(base_url: str, api_key: str, model: str, messages: list,
                            protocol: str = "openai", max_tokens: int = 512,
-                           on_delta=None, token_param: str = "max_tokens") -> dict:
+                           on_delta=None, token_param: str = "max_tokens",
+                           extra_headers: Optional[dict] = None) -> dict:
     """流式对话：每收到一段文本即调用 `on_delta(text)`。
 
     返回 {"ok": True, "output": 全文} 或 {"ok": False, "error": ..., "output": 已收到的部分}。
@@ -457,7 +467,7 @@ def chat_completion_stream(base_url: str, api_key: str, model: str, messages: li
             method="POST",
             url=f"{root}/models/{model}:streamGenerateContent",
             params={"key": api_key, "alt": "sse"},
-            headers={"Content-Type": "application/json"},
+            headers={**(extra_headers or {}), "Content-Type": "application/json"},
             json={"contents": contents},
         )
     elif protocol == "anthropic":
@@ -465,6 +475,7 @@ def chat_completion_stream(base_url: str, api_key: str, model: str, messages: li
             method="POST",
             url=_anthropic_root(base_url) + "/v1/messages",
             headers={
+                **(extra_headers or {}),
                 "x-api-key": api_key,
                 "anthropic-version": "2023-06-01",
                 "Content-Type": "application/json",
@@ -475,7 +486,11 @@ def chat_completion_stream(base_url: str, api_key: str, model: str, messages: li
         request = dict(
             method="POST",
             url=root + "/chat/completions",
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers={
+                **(extra_headers or {}),
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
             json={"model": model, "messages": messages, token_param: max_tokens, "stream": True},
         )
 
@@ -538,7 +553,8 @@ def chat_completion_stream(base_url: str, api_key: str, model: str, messages: li
 
 
 # ── 模型列表（供「简单对话」选择模型）────────────────────
-def _fetch_model_items(protocol: str, base_url: str, api_key: str) -> list:
+def _fetch_model_items(protocol: str, base_url: str, api_key: str,
+                       extra_headers: Optional[dict] = None) -> list:
     """请求模型列表并返回**原始条目**（**走网络、不带缓存**；失败/无权限返回 []）。
 
     与 `fetch_models` 的差别只是**保留全部字段**：只取 id 会把扩展字段丢掉，而欠费探测
@@ -548,6 +564,7 @@ def _fetch_model_items(protocol: str, base_url: str, api_key: str) -> list:
     if not api_key:
         return []
     root = base_url.rstrip("/")
+    extra = extra_headers or {}
     try:
         with make_client() as client:
             if protocol == "gemini":
@@ -559,7 +576,10 @@ def _fetch_model_items(protocol: str, base_url: str, api_key: str) -> list:
                     params = {"key": api_key, "pageSize": 1000}
                     if token:
                         params["pageToken"] = token
-                    resp = client.get(f"{root}/models", params=params)
+                    if extra:
+                        resp = client.get(f"{root}/models", params=params, headers=extra)
+                    else:
+                        resp = client.get(f"{root}/models", params=params)
                     if resp.status_code != 200:
                         return items
                     payload = safe_json(resp)
@@ -577,10 +597,14 @@ def _fetch_model_items(protocol: str, base_url: str, api_key: str) -> list:
                 resp = client.get(
                     _anthropic_root(base_url) + "/v1/models",
                     params={"limit": 100},
-                    headers={"x-api-key": api_key, "anthropic-version": "2023-06-01"},
+                    headers={**extra, "x-api-key": api_key,
+                             "anthropic-version": "2023-06-01"},
                 )
             else:
-                resp = client.get(root + "/models", headers={"Authorization": f"Bearer {api_key}"})
+                resp = client.get(
+                    root + "/models",
+                    headers={**extra, "Authorization": f"Bearer {api_key}"},
+                )
         if resp.status_code != 200:
             return []
         payload = safe_json(resp)
@@ -592,7 +616,8 @@ def _fetch_model_items(protocol: str, base_url: str, api_key: str) -> list:
     return [i for i in (raw or []) if isinstance(i, dict)]
 
 
-def _model_items(protocol: str, base_url: str, api_key: str, force: bool = False) -> list:
+def _model_items(protocol: str, base_url: str, api_key: str, force: bool = False,
+                 extra_headers: Optional[dict] = None) -> list:
     """带 **24h 缓存**的模型条目读取（`force=True` 绕过缓存，供用户手动刷新）。
 
     命中且未过期就直接返回、**不发请求**；否则取一次并回写（见文件上方缓存说明）。
@@ -609,7 +634,7 @@ def _model_items(protocol: str, base_url: str, api_key: str, force: bool = False
             items = entry.get("items")
             if isinstance(items, list):
                 return [i for i in items if isinstance(i, dict)]
-    items = _fetch_model_items(protocol, base_url, api_key)
+    items = _fetch_model_items(protocol, base_url, api_key, extra_headers)
     if items:
         cache = _cache_read()
         # 顺手清掉 7 天没碰过的条目：缓存键含密钥指纹，换 Key / 换站点后旧条目永远不会再命中，
@@ -630,7 +655,8 @@ def _name_of(protocol: str, item: dict) -> str:
     return raw
 
 
-def fetch_models(protocol: str, base_url: str, api_key: str, force: bool = False) -> list:
+def fetch_models(protocol: str, base_url: str, api_key: str, force: bool = False,
+                 extra_headers: Optional[dict] = None) -> list:
     """获取该厂商可用模型列表（best-effort，失败/无权限返回 []）。
 
     ``force=True`` 绕过 24h 缓存并回写——**用户的「刷新模型列表」按钮走这条**，
@@ -641,27 +667,30 @@ def fetch_models(protocol: str, base_url: str, api_key: str, force: bool = False
       - "anthropic"             → GET {base}/v1/models（x-api-key）→ data[].id
       - "gemini"                → GET {base}/models?key=… → models[].name（去掉 "models/" 前缀）
     """
-    names = {_name_of(protocol, item) for item in _model_items(protocol, base_url, api_key, force)}
+    names = {_name_of(protocol, item) for item in
+             _model_items(protocol, base_url, api_key, force, extra_headers)}
     return sorted(n for n in names if n)
 
 
-def model_items(protocol: str, base_url: str, api_key: str, force: bool = False) -> list:
+def model_items(protocol: str, base_url: str, api_key: str, force: bool = False,
+                extra_headers: Optional[dict] = None) -> list:
     """模型清单的**原始条目**（带 24h 缓存；公开封装）。
 
     供**需要读扩展字段**的自定义 `list_models` 用——例如方舟要按 `status` 剔除已关停模型。
     只想拿模型名就用 `fetch_models`。``force=True`` 穿透缓存（用户手动刷新走这条）。
     """
-    return _model_items(protocol, base_url, api_key, force)
+    return _model_items(protocol, base_url, api_key, force, extra_headers)
 
 
 def probe_model_candidates(base_url: str, api_key: str, protocol: str = "openai",
-                           force: bool = False) -> list:
+                           force: bool = False,
+                           extra_headers: Optional[dict] = None) -> list:
     """探测/欠费校验用的**候选模型名**（公开封装，供像 nvidia 这类自己遍历候选的插件复用）。
 
     返回按「像便宜对话模型」排序的候选（可能为空）；结果按 24h 缓存，
     ``force=True`` 穿透缓存（用户手动刷新走这条）。
     """
-    return _probe_model_candidates(base_url, api_key, protocol, force)
+    return _probe_model_candidates(base_url, api_key, protocol, force, extra_headers)
 
 
 def resolve_chat_model(requested: str, list_models) -> str:
@@ -758,7 +787,8 @@ def _cache_write(payload: dict) -> None:
         pass
 
 
-def _probe_model_candidates(base_url: str, api_key: str, protocol: str, force: bool = False) -> list:
+def _probe_model_candidates(base_url: str, api_key: str, protocol: str, force: bool = False,
+                            extra_headers: Optional[dict] = None) -> list:
     """挑探测用的候选模型。
 
     先按厂商声明的输出模态排除**非文本输出**的模型（OpenRouter 的
@@ -771,7 +801,7 @@ def _probe_model_candidates(base_url: str, api_key: str, protocol: str, force: b
 
     字段不存在时（多数厂商只回 `data[].id`）退回老办法：按名字选「便宜款」，再兜底其它模型。
     """
-    items = _model_items(protocol, base_url, api_key, force)
+    items = _model_items(protocol, base_url, api_key, force, extra_headers)
     # **剔掉已关停的**：方舟 `/models` 是过期超集（其中 83/135 条为 `status=="Shutdown"`，
     # 且按创建时间排序、**首项通常是关停款**）。不剔除的话，「按名字像 lite/flash 挑」会优先挑到
     # `doubao-lite-*` 这类早已关停的款，探测多次全部 404。
@@ -1084,7 +1114,8 @@ def probe_anthropic_messages(base_url: str, api_key: str, model: str,
 
 def probe_openai_chat(base_url: str, api_key: str, model: str,
                       timeout: Optional[float] = None,
-                      token_param: str = "max_tokens") -> VerifyResult:
+                      token_param: str = "max_tokens",
+                      extra_headers: Optional[dict] = None) -> VerifyResult:
     """OpenAI 协议：POST {base}/chat/completions（消耗极小额度，可识别欠费）。
 
     ``timeout`` 为空时用全局超时；显式传入则单次请求用它（用于「连试多个候选
@@ -1099,7 +1130,11 @@ def probe_openai_chat(base_url: str, api_key: str, model: str,
     with make_client(request_timeout=timeout) as client:
         resp = _request_with_retry(
             client, "POST", url,
-            headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+            headers={
+                **(extra_headers or {}),
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+            },
             json=body,
         )
     return _interpret_chat(resp)

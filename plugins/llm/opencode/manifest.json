@@ -1,0 +1,80 @@
+{
+  "name": "OpenCode Console",
+  "version": "1.0.0",
+  "credential_type": "llm_opencode",
+  "author": "Keyrealm",
+  "description": "验证 OpenCode Console（原 OpenCode Zen）API Key 有效性，支持 Go 用量查询与模型列表",
+  "icon": "logo.png",
+  "fields": [
+    {
+      "key": "api_key",
+      "label": "API Key",
+      "type": "password",
+      "required": true,
+      "sensitive": true,
+      "placeholder": "oc_sk_...",
+      "hint": "OpenCode Console（原 OpenCode Zen）API Key 通常以 oc_sk_ 开头（仅提示，不强制校验前缀）"
+    },
+    {
+      "key": "base_url",
+      "label": "Base URL",
+      "type": "url",
+      "required": false,
+      "placeholder": "留空使用默认地址",
+      "default": "https://opencode.ai/inference/openai/v1",
+      "presets": [
+        {
+          "label": "按量付费 · OpenAI 兼容",
+          "value": "https://opencode.ai/inference/openai/v1"
+        },
+        {
+          "label": "OpenCode Go 订阅 · OpenAI 兼容",
+          "value": "https://opencode.ai/inference/go/openai/v1"
+        },
+        {
+          "label": "旧版 Zen 端点（兼容）",
+          "value": "https://opencode.ai/zen/v1"
+        }
+      ],
+      "hint": "按量付费（余额）走 /inference/openai/v1；OpenCode Go 订阅走 /inference/go/openai/v1（需发送 x-opencode-session，插件会自动附带）。免费模型仅限 OpenCode 客户端内使用，其他客户端请用付费模型或 Go。"
+    },
+    {
+      "key": "session",
+      "label": "会话 ID（可选）",
+      "type": "text",
+      "required": false,
+      "placeholder": "留空自动生成",
+      "hint": "发送在 x-opencode-session 请求头中。OpenCode Go 要求该头；留空会按 API Key 派生一个稳定会话 ID。"
+    },
+    {
+      "key": "extra_headers",
+      "label": "额外请求头（可选）",
+      "type": "textarea",
+      "required": false,
+      "sensitive": true,
+      "placeholder": "Header: value",
+      "hint": "每行「Header: value」，随验证、模型列表与对话请求发送；Authorization 由 API Key 字段提供，x-opencode-session 优先取「会话 ID」字段。"
+    },
+    {
+      "key": "probe_chat",
+      "label": "验证通过后再发一次对话探测",
+      "type": "checkbox",
+      "required": false,
+      "hint": "验证通过后会额外发一次 max_tokens=1 的对话请求实测账户是否可用（会消耗极少量额度）；已查到 Go 用量时不执行。默认关闭。"
+    },
+    {
+      "key": "probe_model",
+      "label": "探测使用的模型",
+      "type": "model",
+      "required": false,
+      "placeholder": "留空自动选择",
+      "hint": "留空 = 自动从该凭据的模型列表里挑一个便宜的（优先 flash / lite / mini 等，付费款优先于 free 款）。"
+    },
+    {
+      "key": "notes",
+      "label": "备注",
+      "type": "textarea",
+      "required": false
+    }
+  ]
+}
