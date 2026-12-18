@@ -10,6 +10,17 @@
 
 ## [Unreleased]
 
+### 修复
+
+- **Gemini 受限状态原因细分**：`llm_gemini` 1.1.11 的受限消息括号内不再笼统显示
+  `ACCESS_DENIED` / `PERMISSION_DENIED`，而是按上游 `error.details[].reason`
+  （ErrorInfo，兼容顶层/嵌套与大小写）展示具体原因：`CONSUMER_SUSPENDED`、
+  `API_KEY_SERVICE_BLOCKED`、`API_KEY_HTTP_REFERRER_BLOCKED`、`SERVICE_DISABLED`
+  （保留原有中文启用提示），其余/缺失/未知值统一显示 `OTHER`；原生 `/v1beta/models`
+  只回泛化 `ACCESS_DENIED` 时，仅在 403 restricted 分支 best-effort 请求 OpenAI 兼容端点
+  `/v1beta/openai/models` 补全根因（带超时，失败/非 403 回退 `OTHER`，不改判定与脱敏）；
+  `CONSUMER_SUSPENDED` 同步纳入受限判定。valid / invalid / error / 429 / 401 / 裸 403 判定不变。
+
 ## [1.8.1] - 2026-12-18
 
 ### 新增

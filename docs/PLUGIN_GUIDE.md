@@ -603,6 +603,10 @@ def quota_probe(data: dict):
 > `FAILED_PRECONDITION`「出口地区不支持」（key 没问题）；NVIDIA 的 `/models` **根本不鉴权**，
 > 拿它验证会「任何 key 都有效」。判定时读 `error.status` / `details[].reason` / 错误文案，
 > 拿不准就返回 `error`（不是 `invalid`）——**假红（误报失效）比假绿更危险**。
+> 补充：Gemini 的 `403` 受限消息会在括号内展示细分原因（`CONSUMER_SUSPENDED` /
+> `API_KEY_SERVICE_BLOCKED` / `API_KEY_HTTP_REFERRER_BLOCKED` / `SERVICE_DISABLED`，
+> 其余为 `OTHER`）；原生 `/models` 只回泛化 `ACCESS_DENIED` 时会 best-effort 查 OpenAI
+> 兼容端点 `/openai/models` 的 `details[].reason`。
 
 ---
 

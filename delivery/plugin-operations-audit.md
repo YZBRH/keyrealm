@@ -111,7 +111,7 @@
 | 腾讯 CodeBuddy（`llm_codebuddy`） | 1.0.12 | `token_info`（登录态信息，需 access_token） |
 | 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.9 | `chat`（简单对话） |
 | DeepSeek（`llm_deepseek`） | 1.0.10 | `chat`（简单对话） |
-| Google Gemini（`llm_gemini`） | 1.1.10 | `chat`（简单对话） |
+| Google Gemini（`llm_gemini`） | 1.1.11 | `chat`（简单对话） |
 | 智谱 GLM（`llm_glm`） | 1.3.11 | `chat`（简单对话） |
 | 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.9 | `chat`（简单对话） |
 | LiteLLM API（`llm_litellm`） | 1.0.10 | `chat`（简单对话） |
