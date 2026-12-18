@@ -83,7 +83,13 @@
   异常判 `error`；收到结论立即 Finish + GOAWAY 断开，不建立真实隧道流量，Tunnel Secret
   只进注册报文、日志与提示统一脱敏；出网走框架代理设置。声明 `batch_verify: false`
   （仅支持手动单条验证），并提供「注册探测」（`probe`）操作。
-  涉及版本：`dev_gitee` 1.2.0、`api_cursor` 1.1.0、`cloud_cloudflare_tunnel` 1.2.0。
+  涉及版本：`dev_gitee` 1.2.0、`api_cursor` 1.1.0、`cloud_cloudflare_tunnel` 1.2.1。
+- **Cloudflare Tunnel 注册握手补齐 ClientInfo.clientId**：原生注册握手的 `registerConnection`
+  请求此前把 `ClientInfo.clientId` 固定发成空 Data（cloudflared 传 16 字节原始 UUID），
+  真实 Tunnel Secret 会被边缘判 `invalid` 并报 `invalid client ID , cannot convert into UUID`。
+  改为默认每次生成随机 16 字节 UUID（`uuid.uuid4().bytes`），保留显式覆盖与长度校验；
+  同步更新编码器黄金字节与单测（默认随机 UUID / 固定覆盖 / 非法长度拒绝）。
+  涉及版本：`cloud_cloudflare_tunnel` 1.2.1。
 
 ### 变更
 
