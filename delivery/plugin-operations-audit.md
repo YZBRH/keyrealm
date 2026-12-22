@@ -120,7 +120,7 @@
 | 月之暗面 Moonshot（`llm_moonshot`） | 1.0.10 | `chat`（简单对话） |
 | New API（`llm_newapi`） | 1.1.9 | `chat`（简单对话） |
 | NVIDIA NIM（`llm_nvidia`） | 1.1.9 | `chat`（简单对话） |
-| OpenAI（`llm_openai`） | 1.0.13 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
+| OpenAI（`llm_openai`） | 1.0.14 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
 | OpenCode Console（`llm_opencode`） | 1.0.0 | `chat`（简单对话） |
 | 兼容接口（`llm_openai_compatible`） | 1.2.10 | `chat`（简单对话） |
 | OpenRouter（`llm_openrouter`） | 1.0.13 | `chat`（简单对话） |

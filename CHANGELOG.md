@@ -12,13 +12,17 @@
 
 ### 修复
 
-- **OpenAI Codex 模型清单过旧（看不到 GPT-6.3）**：`llm_openai` 1.0.13 的 ChatGPT 登录态模式
-  目录端点 `?client_version=` 改为动态获取官方 Codex CLI 最新版本——优先读 npm registry
-  `@openai/codex/latest`（只读、无凭据、走框架代理；成功缓存 12h、失败缓存 10min，
-  「刷新模型列表」可穿透），并与本机 `~/.codex` 版本、已知下界 `0.166.0` 取最大；
-  外部版本源不可用时回退到 max(本机版本, 下界)。修复旧版 codex（如 0.162.1）或旧下界 0.159.1
-  被服务端按客户端版本过滤、只能看到 6.1 及更早模型的问题，实测 `0.166.0` 起返回
-  `gpt-6.3-astra` / `gpt-6.2-astra` / `gpt-6.2-sol`。API Key 模式（`/v1/models`）不受影响。
+- **OpenAI Codex 模型清单过旧（看不到 GPT-6.3）**：`llm_openai` 1.0.14 的 ChatGPT 登录态模式
+  目录端点 `?client_version=` 改用**高版本哨兵** `99.0.0`（实测服务端只按
+  `minimal_client_version` 过滤，`0.166.0` / `0.179.0` / `1.0.0` / `99.0.0` / `999.0.0` /
+  `1000.0.0` / `2147483647.0.0` 均 200 且返回相同的完整 13 条目录），普通校验与模型列表
+  请求**不再访问 npm/外部版本源**，无额外延迟；哨兵被服务端 400 拒绝时自动回退到
+  max(本机 `~/.codex` 版本, 已知下界 `0.166.0`) 重试一次。新增可选字段
+  `codex_client_version`（`x.y.z`）手动覆盖版本；仅用户点「刷新模型列表」（`force=True`）
+  时才可选查询一次 npm `@openai/codex/latest`（3s 超时、失败忽略、不缓存）。修复旧版
+  codex（如 0.162.1）或旧下界 0.159.1 被服务端按客户端版本过滤、只能看到 6.1 及更早模型
+  的问题，默认仍返回 `gpt-6.3-astra` / `gpt-6.2-*` 等完整目录。API Key 模式（`/v1/models`）
+  不受影响。
 - **Gemini 受限状态原因细分**：`llm_gemini` 1.1.11 的受限消息括号内不再笼统显示
   `ACCESS_DENIED` / `PERMISSION_DENIED`，而是按上游 `error.details[].reason`
   （ErrorInfo，兼容顶层/嵌套与大小写）展示具体原因：`CONSUMER_SUSPENDED`、
