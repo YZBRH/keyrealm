@@ -811,8 +811,8 @@ def get_display_summary(data):
 自动路径（探测挑候选）读缓存，**只有用户手动刷新才重新联网**。
 
 > **规则：不要把模型名写死在代码里。** 模型名与可用性随**账号 / 套餐 / 地域 / 客户端版本**快速变化
-> （实例：codex 目录端点按 `?client_version=` 发清单，`gpt-6.1-sol` 要到 **0.159.0** 才出现——
-> 旧版 codex 二进制里没有这个串）。默认模型一律**运行时取**：
+> （实例：codex 目录端点按 `?client_version=` 发清单，`gpt-6.1-sol` 要到 **0.159.0**、
+> `gpt-6.3-astra` 要到 **0.166.0** 才出现——旧版 codex 二进制里没有这些串；插件动态取官方最新版本号，见下文）。默认模型一律**运行时取**：
 > 用户指定 → 运行时清单首项 → 拿不到就**报错让用户手选**，绝不退回内置名
 > （`llm_protocols.resolve_chat_model` 就是这条约定）。同理，`actions()` 里 chat 操作的
 > `model` 字段**留空 `""`**（前端打开时会自动填运行时清单首项）。
@@ -1278,12 +1278,16 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
   > codex 模式的「简单对话」走 chatgpt.com 的**非公开实验端点** `POST /backend-api/codex/responses`
   > （SSE 流式；`input` 必须是数组、`instructions` 非空、`stream` 恒 true）。该端点与 `/me` 同源，
   > 403 多为人机挑战，**不判凭据失效**。
-  > 模型清单**不写死**：现取 `GET /backend-api/codex/models?client_version=<本机 codex 版本>`
+  > 模型清单**不写死**：现取 `GET /backend-api/codex/models?client_version=<版本>`
   > （取 `visibility=="list"` 的条目），退到 Codex CLI 的 `~/.codex/models_cache.json`，都没有就留空让用户手输。
-  > ⚠️ 该目录**按客户端版本**发：`client_version` 低于 **0.159.0** 时服务端**不返回 `gpt-6.1-sol`**
-  > （0.157.1 → 9 条、0.159.0 → 10 条），且该参数**必填**（不带→400）；所以本机装旧版 codex 也会
-  > 看不见新模型，插件用下界 `_CODEX_MIN_CLIENT_VERSION` 兜底。另：目录**不是准入白名单**——
-  > `gpt-5.5` 标 `hide` 也能对话、`gpt-6.1-sol` 目录里没有但 `/codex/responses` 接受。
+  > ⚠️ 该目录**按客户端版本**发：`client_version` 低于 **0.159.0** 不返回 `gpt-6.1-sol`，
+  > 低于 **0.166.0** 不返回 `gpt-6.2-*` / `gpt-6.3-astra`（实测 `0.157.1` → 8 条、
+  > `0.159.0`/`0.165.0` → 10 条、`0.166.0` → 13 条且含 `gpt-6.3-astra`），且该参数**必填**（不带→400）。
+  > 插件不依赖本机旧版本、也不靠手工改下界：`_codex_client_version()` 优先从官方 npm
+  > `@openai/codex/latest` 动态取最新版本号（只读、无凭据、走框架代理；成功缓存 12h、失败缓存 10min，
+  > 「刷新模型列表」可穿透），再与 `~/.codex` 本机版本、下界 `_CODEX_MIN_CLIENT_VERSION`（0.166.0）
+  > 取最大；外部版本源不可用时回退到 max(本机版本, 下界)。另：目录**不是准入白名单**——
+  > 标 `hide` 的条目仍可能可对话。
   >
   > `codebuddy`（纯登录态类）同样是分字段填写：**必需** `access_token`、`uid`（探针请求头
   > `X-User-Id`）；**可选** `refresh_token`（只存不用）、`enterprise_id`、`domain`
