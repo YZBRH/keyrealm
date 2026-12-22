@@ -98,13 +98,15 @@ _USAGE_TIMEOUT = 6.0
 # 其次 Codex CLI 的本地缓存（`~/.codex/models_cache.json`，`_codex_models_from_cli_cache`）；
 # 两者都取不到就返回空，由界面上的「模型」下拉（允许手输）兜底。
 #
-# ⚠️ **目录端点按客户端版本返回**：`?client_version=` 低于 `0.159.0` 时服务端不返回
-# `gpt-6.1-sol`（`0.157.1` → 9 条；`0.159.0` → 10 条且含 `gpt-6.1-sol`），而该参数**必填**
-# （不带 → 400）。版本写死会让客户端永久停留在旧目录 → 见 `_codex_client_version`。
+# ⚠️ **目录端点按客户端版本返回**：`?client_version=` 必填（不带 → 400），且低于新模型的
+# `minimal_client_version` 时服务端会把它们隐去（实测：`0.157.1` → 8 条；`0.159.0` 起有
+# `gpt-6.1-sol`；`0.165.0` 仍只有 10 条，`0.166.0` 起 13 条并出现 `gpt-6.2-*` /
+# `gpt-6.3-astra`，后者 `minimal_client_version == 0.166.0`）。因此版本号不能写死：
+# 优先动态发现官方 Codex CLI 最新版本（npm registry，带 TTL 缓存），失败时退回本机版本与
+# 已知下界的较大者。见 `_codex_client_version`。
 #
-# 另注：目录清单**不等于**端点的准入白名单——`gpt-5.5` 标 `hide` 仍可对话，
-# `gpt-6.1-sol` 不在目录里但 `/codex/responses` 接受。因此「列表里没有」只影响下拉显示，
-# 不影响能否调用。
+# 另注：目录清单**不等于**端点的准入白名单——标 `hide` 的条目（如 `gpt-5.6-sol`）
+# 仍可能可对话；因此「列表里没有」只影响下拉显示，不影响能否调用。
 
 
 def _version_ge(value: str, floor: str) -> bool:
@@ -118,14 +120,74 @@ def _version_ge(value: str, floor: str) -> bool:
     return bool(a) and bool(b) and a >= b
 
 
-def _codex_client_version() -> str:
-    """取目录端点 `?client_version=` 要用的版本号。
+def _version_key(value: str):
+    """合法 ``x.y.z`` 版本号的比较键；非法格式返回 ``None``。"""
+    parts = str(value or "").strip().split(".")
+    if len(parts) != 3 or not all(p.isdigit() and p.isascii() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
 
-    优先用**本机 Codex 的真实版本**（`models_cache.json` 的 `client_version` →
-    `version.json` 的 `latest_version`）；但**不低于** `_CODEX_MIN_CLIENT_VERSION`——
-    低于它服务端会隐去较新的模型（如 `gpt-6.1-sol`）；本机 codex 版本较旧时会命中这一条。
-    该参数**必填**（不带 → 400），所以必须有兜底值。
-    """
+
+def _valid_client_version(value: str) -> bool:
+    return _version_key(value) is not None
+
+
+def _max_client_version(*values: str) -> str:
+    """在若干版本号里取最大的合法 ``x.y.z``；都不合法时返回空串。"""
+    best = ""
+    best_key = None
+    for value in values:
+        key = _version_key(value)
+        if key is None:
+            continue
+        if best_key is None or key > best_key:
+            best, best_key = str(value).strip(), key
+    return best
+
+
+# 官方 Codex CLI 最新版本来源：npm registry 的 ``latest`` 版本（只读、无凭据、体积小，
+# 与 GitHub latest release 的 ``rust-v<ver>`` 一致；GitHub API 有匿名限流且要剥前缀，
+# 所以这里只用 npm）。走框架 ``make_client``（凭据代理/全局代理生效）。
+_CODEX_LATEST_VERSION_URL = "https://registry.npmjs.org/@openai/codex/latest"
+_CODEX_LATEST_VERSION_TTL = 12 * 3600
+_CODEX_LATEST_VERSION_FAIL_TTL = 600
+_CODEX_LATEST_VERSION_TIMEOUT = 3.0
+# 进程内缓存：只存版本号与过期时间，不落盘、不进仓库/data。
+_codex_version_cache: dict = {"version": "", "expires_at": 0.0}
+
+
+def _fetch_codex_latest_version() -> str:
+    """查询官方 npm 包最新版本；任何失败都返回空串（best-effort、短超时）。"""
+    try:
+        with make_client(request_timeout=_CODEX_LATEST_VERSION_TIMEOUT) as client:
+            resp = client.get(
+                _CODEX_LATEST_VERSION_URL,
+                headers={"Accept": "application/json", "User-Agent": "Keyrealm"},
+            )
+        if resp.status_code != 200:
+            return ""
+        payload = safe_json(resp)
+    except Exception:  # noqa: BLE001 - 版本发现失败就走本地/下界回退
+        return ""
+    version = str((payload or {}).get("version") or "").strip() if isinstance(payload, dict) else ""
+    return version if _valid_client_version(version) else ""
+
+
+def _codex_latest_version(force: bool = False) -> str:
+    """带 TTL 缓存的最新版本：成功缓存 12h，失败缓存 10min 免得反复等超时。"""
+    now = time.time()
+    cache = _codex_version_cache
+    if not force and now < float(cache.get("expires_at") or 0.0):
+        return str(cache.get("version") or "")
+    version = _fetch_codex_latest_version()
+    ttl = _CODEX_LATEST_VERSION_TTL if version else _CODEX_LATEST_VERSION_FAIL_TTL
+    cache["version"] = version
+    cache["expires_at"] = now + ttl
+    return version
+
+
+def _detect_local_codex_version() -> str:
+    """本机 Codex CLI 版本（`models_cache.json` 的 client_version → `version.json`）。"""
     detected = ""
     for path, key in ((_CODEX_CLI_CACHE, "client_version"),
                       (os.path.expanduser("~/.codex/version.json"), "latest_version")):
@@ -136,19 +198,33 @@ def _codex_client_version() -> str:
             continue
         if detected:
             break
-    return detected if _version_ge(detected, _CODEX_MIN_CLIENT_VERSION) else _CODEX_MIN_CLIENT_VERSION
+    return detected
+
+
+def _codex_client_version(force: bool = False) -> str:
+    """取目录端点 `?client_version=` 要用的版本号。
+
+    优先用**动态发现**的官方 Codex CLI 最新版本（npm registry，12h TTL，`force` 可穿透）；
+    再与本机版本、已知下界取**最大**——本机装旧版时不会被旧版本拖回旧目录。
+    外部版本源不可用/超时则回退到 max(本机版本, `_CODEX_MIN_CLIENT_VERSION`)。
+    该参数**必填**（不带 → 400），所以最终必须有兜底值。
+    """
+    latest = _codex_latest_version(force=force)
+    local = _detect_local_codex_version()
+    return _max_client_version(latest, local, _CODEX_MIN_CLIENT_VERSION) or _CODEX_MIN_CLIENT_VERSION
 
 # 官方**目录端点**（Codex CLI 自己走的就是这条）。它不属于公开 API，但与既有的
 # `/backend-api/me` 同源、**只读**。路径与查询参数取自官方仓库 `openai/codex` 的
 # `codex-rs/codex-api/src/endpoint/models.rs`（`path() == "models"`，并追加
 # `?client_version=<ver>`）。响应形如 `{"models":[{"slug":…,"visibility":…}, …]}`。
-# 响应为 HTTP 200，形如 9 条（6 条 `visibility=="list"`、3 条 `"hide"`）；
+# 响应为 HTTP 200，形如 13 条（9 条 `visibility=="list"`、4 条 `"hide"`）；
 # **不带** `chatgpt-account-id` 头同样 200（认证层与 `/me` 完全相同，无此头也认）。
 CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models"
-# `?client_version=` 的**下界**：低于它服务端会隐去较新模型（`0.159.0` 起才返回 `gpt-6.1-sol`）。
-# 真实版本由 `_codex_client_version()` 现取；只有本机 codex 版本更低/读不到时才退回这个下界。
-# 它是**版本号不是模型名**，且该参数必填（不带 → 400），所以必须有兜底。
-_CODEX_MIN_CLIENT_VERSION = "0.159.1"
+# `?client_version=` 的**下界**：低于它服务端会隐去较新模型（实测 `0.165.0` 仍只有 10 条、
+# 无 `gpt-6.2-*` / `gpt-6.3-*`；`0.166.0` 起返回 13 条且含 `gpt-6.3-astra` / `gpt-6.2-*`）。
+# 真实版本优先由 `_codex_client_version()` 动态获取；只有外部版本源失败且本机版本更低/读不到时
+# 才退回这个下界。它是**版本号不是模型名**，且该参数必填（不带 → 400），所以必须有兜底。
+_CODEX_MIN_CLIENT_VERSION = "0.166.0"
 # /codex/responses 的 instructions 必填且不能为空（缺了会被 400）
 CODEX_INSTRUCTIONS = "You are Codex, a coding assistant. Answer concisely."
 
@@ -161,8 +237,8 @@ def _codex_models_from_cli_cache() -> list:
 
     Codex CLI 会把「这个账号能用哪些模型」写进 `~/.codex/models_cache.json`
     （结构 `{"fetched_at":…,"client_version":…,"identity":…,"models":[…]}`，由它的
-    `models-manager` 从远端拉取）。那是**该账号真实**的清单，比内置的名字准，所以优先用它；
-    缓存不在、读不动、格式不认识、或列表为空，都退回内置那份。
+    `models-manager` 从远端拉取）。那是**该账号真实**的清单，但可能过期，所以只在目录端点
+    失败/为空时作为回退；缓存不在、读不动、格式不认识、或列表为空，都返回空。
 
     元素形状各版本可能不同（字符串 / 含 `slug`|`id`|`name` 的对象都见过），两种都认。
     """
@@ -188,15 +264,15 @@ def _codex_models_from_cli_cache() -> list:
     return out
 
 
-def _codex_models_from_api(access_token: str, account_id: str = "") -> list:
+def _codex_models_from_api(access_token: str, account_id: str = "", force: bool = False) -> list:
     """向**官方目录端点**要该账号可用的模型（Codex CLI 自己走的就是这条）。
 
     端点与查询参数见 `CODEX_MODELS_URL` 的注释（取自官方仓库）。响应形如
     ``{"models": [{"slug": …, "visibility": "list", "supported_in_api": true, …}]}``。
 
     这是**该账号真实**的清单，比任何内置名单都准，所以放在最前面。
-    尽力而为：任何失败都返回 ``[]``，由调用方回落到 CLI 缓存、再回落到内置清单。
-    ``visibility`` 只有**存在且不是 "list"** 时才排除——那是官方 CLI 的字段，不是公开契约，
+    尽力而为：任何失败都返回 ``[]``，由调用方回落到 CLI 缓存；``visibility`` 只有
+    **存在且不是 "list"** 时才排除——那是官方 CLI 的字段，不是公开契约，
     拿不准时宁可多列（多列无害，少列会让用户以为模型没了）。
     """
     if not access_token:
@@ -205,7 +281,7 @@ def _codex_models_from_api(access_token: str, account_id: str = "") -> list:
         with make_client() as client:
             resp = client.get(
                 CODEX_MODELS_URL,
-                params={"client_version": _codex_client_version()},
+                params={"client_version": _codex_client_version(force=force)},
                 headers=_chatgpt_headers(access_token, account_id),
             )
         if resp.status_code != 200:
@@ -757,14 +833,15 @@ def list_models(data: dict, force: bool = False) -> list:
     （见 `_codex_client_version`），再退到 Codex CLI 的本地缓存。**不再有内置兜底名单**——
     两者都拿不到就返回空，由界面允许手输的「模型」下拉兜底。
 
-    ``force=True`` 是用户点「刷新模型列表」——穿透 24h 模型清单缓存（api_key 模式）。
+    ``force=True`` 是用户点「刷新模型列表」——穿透缓存（api_key 模式的 24h 清单缓存，
+    以及 chatgpt 模式动态版本源的 12h TTL 缓存）。
     """
     data = data or {}
     if _is_chatgpt(data):
         # 两级：官方目录端点（该账号真实清单）→ Codex CLI 的本地缓存；都空就空
         auth = _read_auth(data)
         return (
-            _codex_models_from_api(auth.get("access_token", ""), _chatgpt_account_id(data))
+            _codex_models_from_api(auth.get("access_token", ""), _chatgpt_account_id(data), force=force)
             or _codex_models_from_cli_cache()
         )
     base_url = (data.get("base_url") or "").strip() or DEFAULT_BASE_URL
