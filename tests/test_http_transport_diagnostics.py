@@ -184,12 +184,12 @@ def test_transport_attaches_redacted_diagnostic_to_connection_error():
     value, failure, calls, logs = _run(transport, lambda n: error)
     assert value is None and failure is error and len(calls) == 1
     diagnostic = get_connect_diagnostic(failure)
-    assert diagnostic == {
-        "stage": "proxy_connect",
-        "tls": "auto",
-        "verify": "off",
-        "proxy": "socks5h",
-    }
+    assert diagnostic["stage"] == "proxy_connect"
+    assert diagnostic["tls"] == "auto"
+    assert diagnostic["verify"] == "off"
+    assert diagnostic["proxy"] == "socks5h"
+    assert "ConnectError" in diagnostic["chain"]
+    assert "openssl=" in diagnostic["runtime"] and "httpx=" in diagnostic["runtime"]
     assert "pa55word" not in repr(diagnostic)
 
 
@@ -206,17 +206,34 @@ def test_guarded_verify_result_exposes_diagnostic_for_status_detail():
     detail = result.to_dict()
     assert result.status == "error"
     assert detail["message"] == "网络请求失败（ConnectError）"
-    assert detail["diagnostics"] == {
+    diag = detail["diagnostics"]
+    assert {k: diag[k] for k in ("stage", "tls", "verify", "proxy")} == {
         "stage": "proxy_connect",
         "tls": "auto",
         "verify": "off",
         "proxy": "socks5h",
     }
+    assert "ConnectError" in diag["chain"]
 
 
 def test_verify_result_omits_diagnostics_without_connection_failure():
     result = VerifyResult(status="valid", message="凭证有效")
     assert "diagnostics" not in result.to_dict()
+
+
+def test_failed_fallback_keeps_initial_stage_and_chain_for_root_cause():
+    first = _connect_error("tls eof", ssl.SSLError(8, "EOF occurred in violation of protocol"))
+    final = _connect_error("reset", ConnectionResetError(104, "Connection reset by peer"))
+    transport = _transport(proxy=PROXY)
+    value, failure, calls, logs = _run(transport, lambda n: first if n == 1 else final)
+    assert value is None and failure is final and len(calls) == 2
+    diag = get_connect_diagnostic(failure)
+    assert diag["stage"] == "connection_reset"
+    assert diag["tls"] == "1.2-fallback"
+    assert diag["initial_stage"] == "tls_handshake"
+    assert diag["initial_tls"] == "auto"
+    assert "ConnectionResetError" in diag["chain"]
+    assert "proxypass" not in repr(diag)
 
 
 def test_close_releases_fallback_transport():

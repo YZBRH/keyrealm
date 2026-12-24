@@ -51,7 +51,10 @@ from typing import Any, Optional
 # 挂到异常对象上，guarded / call_verify 再带入 VerifyResult.diagnostics，最终落到
 # status_detail，避免只有服务端日志能看见失败阶段。
 CONNECT_DIAGNOSTIC_ATTR = "_vault_connect_diagnostic"
-_CONNECT_DIAGNOSTIC_KEYS = ("stage", "tls", "verify", "proxy")
+_CONNECT_DIAGNOSTIC_KEYS = (
+    "stage", "tls", "verify", "proxy", "chain", "runtime",
+    "initial_stage", "initial_tls",
+)
 
 
 @dataclass

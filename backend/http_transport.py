@@ -12,8 +12,10 @@ TLS 1.2 重发一次而不丢 body —— 插件调用处看不到「握手失�
 """
 from __future__ import annotations
 
+import importlib
 import socket
 import ssl
+import sys
 import threading
 from typing import Optional
 from urllib.parse import urlsplit
@@ -68,24 +70,50 @@ def _failure_stage(exc: BaseException, has_proxy: bool) -> str:
     return "target_connect"
 
 
+def _chain_classes(exc: BaseException) -> str:
+    """异常链的类名摘要（不含消息/目标/凭据），用于区分失败层级。"""
+    return " <- ".join(type(item).__name__ for item in _exception_chain(exc, 6))
+
+
+def _runtime_tag() -> str:
+    """运行库版本摘要（不含环境变量/凭据），便于对照不同安装状态的 TLS/HTTP 栈。"""
+    parts = [
+        f"python={sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+        f"openssl={ssl.OPENSSL_VERSION}",
+    ]
+    for name in ("httpx", "httpcore", "socksio"):
+        try:
+            module = importlib.import_module(name)
+            parts.append(f"{name}={getattr(module, '__version__', '?')}")
+        except Exception:  # noqa: BLE001 - 可选依赖缺失不影响诊断
+            pass
+    return " ".join(parts)
+
+
 def _log_connect_failure(exc: BaseException, *, mode: str, verify: bool,
-                         has_proxy: bool, proxy_scheme: str) -> str:
+                         has_proxy: bool, proxy_scheme: str,
+                         initial: Optional[dict] = None) -> dict:
     stage = _failure_stage(exc, has_proxy)
     diagnostic = {
         "stage": stage,
         "tls": str(mode),
         "verify": "on" if verify else "off",
         "proxy": proxy_scheme or "none",
+        "chain": _chain_classes(exc),
+        "runtime": _runtime_tag(),
     }
+    if initial:
+        diagnostic["initial_stage"] = str(initial.get("stage") or "")
+        diagnostic["initial_tls"] = str(initial.get("tls") or "")
     try:
         setattr(exc, CONNECT_DIAGNOSTIC_ATTR, diagnostic)
     except Exception:  # noqa: BLE001 - 诊断属性附加失败不能影响原异常与状态
         pass
     log(
         f"连接失败诊断：阶段={stage} | tls={mode} verify={'on' if verify else 'off'} "
-        f"| proxy={proxy_scheme or 'none'} | {_chain_text(exc)}"
+        f"| proxy={proxy_scheme or 'none'} | chain={diagnostic['chain']} | {_chain_text(exc)}"
     )
-    return stage
+    return diagnostic
 
 
 class TlsPolicyTransport(httpx.HTTPTransport):
@@ -121,7 +149,7 @@ class TlsPolicyTransport(httpx.HTTPTransport):
         try:
             return super().handle_request(request)
         except (httpx.ConnectError, httpx.ProxyError, httpx.ConnectTimeout) as exc:
-            _log_connect_failure(
+            initial = _log_connect_failure(
                 exc,
                 mode=self._mode,
                 verify=bool(self._verify),
@@ -144,6 +172,7 @@ class TlsPolicyTransport(httpx.HTTPTransport):
                     verify=bool(self._verify),
                     has_proxy=self._has_proxy,
                     proxy_scheme=self._proxy_scheme,
+                    initial=initial,
                 )
                 if not needs_legacy and _is_legacy_renegotiation_failure(retry_exc):
                     legacy_fallback = self._get_fallback(legacy=True)
@@ -156,6 +185,7 @@ class TlsPolicyTransport(httpx.HTTPTransport):
                             verify=bool(self._verify),
                             has_proxy=self._has_proxy,
                             proxy_scheme=self._proxy_scheme,
+                            initial=initial,
                         )
                         raise
                 raise
