@@ -65,7 +65,8 @@ def init_db():
             description TEXT DEFAULT '',
             color       TEXT DEFAULT '#409EFF',
             sort_order  INTEGER DEFAULT 0,
-            created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
 
         CREATE TABLE IF NOT EXISTS credentials (
@@ -375,11 +376,12 @@ def list_groups() -> list[dict]:
 
 
 def create_group(name: str, description: str = "", color: str = "#409EFF") -> dict:
+    now = _now()
     with _lock:
         conn = get_conn()
         cur = conn.execute(
-            "INSERT INTO groups (name, description, color, created_at) VALUES (?,?,?,?)",
-            (name, description, color, _now()),
+            "INSERT INTO groups (name, description, color, created_at, updated_at) VALUES (?,?,?,?,?)",
+            (name, description, color, now, now),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM groups WHERE id=?", (cur.lastrowid,)).fetchone()
@@ -391,6 +393,8 @@ def update_group(group_id: int, **kwargs) -> Optional[dict]:
     fields = {k: v for k, v in kwargs.items() if k in allowed and v is not None}
     if not fields:
         return None
+    # 分组自身记录被编辑即视为更新（含仅调整 sort_order）；凭据增删不改分组更新时间。
+    fields["updated_at"] = _now()
     sets = ", ".join(f"{k}=?" for k in fields)
     vals = list(fields.values()) + [group_id]
     with _lock:

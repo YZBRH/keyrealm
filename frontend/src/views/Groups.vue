@@ -1,7 +1,7 @@
 <script setup>
-import { computed, onActivated, onMounted, reactive, ref } from 'vue'
+import { computed, onActivated, onMounted, reactive, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Delete, Edit, Plus, Refresh } from '@element-plus/icons-vue'
+import { Delete, Edit, Plus, Refresh, Sort, SortDown, SortUp } from '@element-plus/icons-vue'
 
 import { useVaultStore } from '@/stores/vault'
 import { api } from '@/api'
@@ -30,6 +30,79 @@ const ungroupedTotal = ref(0)
 const ungroupedCount = computed(() => ungroupedTotal.value)
 
 const isEdit = computed(() => editingId.value !== null)
+
+// ── 排序：只影响展示顺序，持久化 localStorage ──────────────
+
+const SORT_FIELD_KEY = 'vault.groups.sortField'
+const SORT_DIR_KEY = 'vault.groups.sortDir'
+
+// 每种排序各有更符合直觉的默认方向：时间最新在前、名称 A→Z、凭据数多在前
+const SORT_FIELDS = [
+  { value: 'created_at', label: '按创建时间', defaultDir: 'desc' },
+  { value: 'updated_at', label: '按更新时间', defaultDir: 'desc' },
+  { value: 'name', label: '按分组名称', defaultDir: 'asc' },
+  { value: 'credential_count', label: '按凭据数', defaultDir: 'desc' },
+]
+const SORT_FIELD_VALUES = SORT_FIELDS.map((item) => item.value)
+const DEFAULT_SORT_DIRS = Object.fromEntries(
+  SORT_FIELDS.map((item) => [item.value, item.defaultDir]),
+)
+
+function normalizeSortField(value) {
+  return SORT_FIELD_VALUES.includes(value) ? value : 'created_at'
+}
+
+const initialSortField = normalizeSortField(localStorage.getItem(SORT_FIELD_KEY))
+const storedSortDir = localStorage.getItem(SORT_DIR_KEY)
+const sortField = ref(initialSortField)
+const sortDir = ref(
+  (storedSortDir === 'asc' || storedSortDir === 'desc')
+    ? storedSortDir
+    : DEFAULT_SORT_DIRS[initialSortField],
+)
+
+watch(sortField, (value) => {
+  localStorage.setItem(SORT_FIELD_KEY, value)
+  // 切换排序依据时回到该依据的默认方向（如换成名称 → 升序、换成凭据数 → 降序）
+  sortDir.value = DEFAULT_SORT_DIRS[value] || 'desc'
+})
+watch(sortDir, (value) => localStorage.setItem(SORT_DIR_KEY, value))
+
+function toggleSortDir() {
+  sortDir.value = sortDir.value === 'asc' ? 'desc' : 'asc'
+}
+
+/** 时间字符串 → 可比较的毫秒数（空值/非法值一律当 0，即最早） */
+function timeValue(value) {
+  const parsed = Date.parse(value || '')
+  return Number.isNaN(parsed) ? 0 : parsed
+}
+
+const groupNameCollator = new Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' })
+
+/** 各排序依据的比较函数：一律写成「升序」方向，方向由外层统一翻转 */
+const SORT_COMPARATORS = {
+  created_at: (a, b) => timeValue(a.created_at) - timeValue(b.created_at),
+  // 旧数据 / 旧后端可能没有 updated_at：回退到 created_at，保持语义可解释
+  updated_at: (a, b) =>
+    timeValue(a.updated_at || a.created_at) - timeValue(b.updated_at || b.created_at),
+  name: (a, b) => groupNameCollator.compare(a.name || '', b.name || ''),
+  credential_count: (a, b) =>
+    (Number(a.credential_count) || 0) - (Number(b.credential_count) || 0),
+}
+
+const sortedGroups = computed(() => {
+  const rows = [...(vaultStore.groups || [])]
+  const compare = SORT_COMPARATORS[sortField.value] || SORT_COMPARATORS.created_at
+  const sign = sortDir.value === 'asc' ? 1 : -1
+  return rows.sort((a, b) => {
+    const diff = compare(a, b)
+    if (diff) return sign * diff
+    // 同值时按名称、id 兜底，保证顺序稳定可复现
+    return groupNameCollator.compare(a.name || '', b.name || '') ||
+      (Number(a.id) || 0) - (Number(b.id) || 0)
+  })
+})
 
 function openCreate() {
   editingId.value = null
@@ -129,12 +202,26 @@ onActivated(() => {
       <h2 class="section-title">分组管理</h2>
       <el-tag v-if="ungroupedCount" type="info" effect="plain" size="small">未分组 {{ ungroupedCount }} 条</el-tag>
       <div class="spacer" />
+      <el-select
+        v-model="sortField"
+        class="group-sort-field"
+        :prefix-icon="Sort"
+        :persistent="false"
+      >
+        <el-option v-for="opt in SORT_FIELDS" :key="opt.value" :label="opt.label" :value="opt.value" />
+      </el-select>
+      <el-button
+        class="group-sort-dir"
+        :icon="sortDir === 'asc' ? SortUp : SortDown"
+        :title="sortDir === 'asc' ? '当前升序，点击切换为降序' : '当前降序，点击切换为升序'"
+        @click="toggleSortDir"
+      >{{ sortDir === 'asc' ? '升序' : '降序' }}</el-button>
       <el-button :icon="Refresh" @click="reload">刷新</el-button>
       <el-button type="primary" :icon="Plus" @click="openCreate">新建分组</el-button>
     </div>
 
     <el-card shadow="never">
-      <el-table :data="vaultStore.groups" empty-text="暂无分组" style="width: 100%">
+      <el-table :data="sortedGroups" empty-text="暂无分组" style="width: 100%">
         <el-table-column label="分组" min-width="220">
           <template #default="{ row }">
             <div class="group-cell">
@@ -159,6 +246,12 @@ onActivated(() => {
         <el-table-column label="创建时间" width="170">
           <template #default="{ row }">
             <span class="text-muted">{{ formatDateTime(row.created_at) }}</span>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="更新时间" width="170">
+          <template #default="{ row }">
+            <span class="text-muted">{{ formatDateTime(row.updated_at || row.created_at) }}</span>
           </template>
         </el-table-column>
 
@@ -205,6 +298,10 @@ onActivated(() => {
   margin: 0;
   font-size: 18px;
   font-weight: 600;
+}
+
+.group-sort-field {
+  width: 150px;
 }
 
 .group-cell {

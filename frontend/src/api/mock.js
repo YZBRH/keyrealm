@@ -57,9 +57,9 @@ function maskSecret(value) {
 // 两份拆开是为了不把图标 data URL 在产物里重复存一遍。
 function createState() {
   const groups = [
-    { id: 1, name: '工作项目', description: '2026 年 Q4 核心项目', color: '#409EFF', sort_order: 0, created_at: daysAgo(30), credential_count: 3 },
-    { id: 2, name: '个人', description: '个人测试用途', color: '#67C23A', sort_order: 1, created_at: daysAgo(20), credential_count: 2 },
-    { id: 3, name: '基础设施', description: '云资源访问密钥', color: '#E6A23C', sort_order: 2, created_at: daysAgo(12), credential_count: 1 },
+    { id: 1, name: '工作项目', description: '2026 年 Q4 核心项目', color: '#409EFF', sort_order: 0, created_at: daysAgo(30), updated_at: daysAgo(5), credential_count: 3 },
+    { id: 2, name: '个人', description: '个人测试用途', color: '#67C23A', sort_order: 1, created_at: daysAgo(20), updated_at: daysAgo(2), credential_count: 2 },
+    { id: 3, name: '基础设施', description: '云资源访问密钥', color: '#E6A23C', sort_order: 2, created_at: daysAgo(12), updated_at: daysAgo(1), credential_count: 1 },
   ]
 
   // 与后端 `list_plugins()` 同形：图标 data URL 从 PLUGIN_ICON_IMAGES 现拼
@@ -810,7 +810,8 @@ export function createMockApi() {
 
     async create_group(name, description = '', color = '#409EFF') {
       await delay(140)
-      const created = { id: nextId(), name, description, color, sort_order: state.groups.length, created_at: iso(), credential_count: 0 }
+      const now = iso()
+      const created = { id: nextId(), name, description, color, sort_order: state.groups.length, created_at: now, updated_at: now, credential_count: 0 }
       state.groups.push(created)
       return clone(created)
     },
@@ -822,6 +823,7 @@ export function createMockApi() {
       if (name != null) target.name = name
       if (description != null) target.description = description
       if (color != null) target.color = color
+      target.updated_at = iso()
       recomputeCounts()
       return clone(target)
     },
