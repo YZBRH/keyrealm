@@ -134,7 +134,7 @@
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
 | 短信服务商（`sms_gateway`） | 1.1.5 | `account_info`（查看账户 / 余额，仅对支持只读余额接口的厂商） |
-| 通用 SMTP 邮箱（`mail_smtp`） | 1.2.0 | `inbox`（查看收件箱）；`read_mail`（看正文）；`send_mail`（发送邮件，写操作） |
+| 通用 SMTP 邮箱（`mail_smtp`） | 1.2.1 | `inbox`（查看收件箱）；`read_mail`（看正文）；`send_mail`（发送邮件，写操作） |
 
 ### 3.9 地图（3 个插件 / 21 条操作）
 

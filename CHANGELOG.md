@@ -17,6 +17,10 @@
   localStorage，表格新增「更新时间」列，仅影响展示顺序。数据库结构：`groups` 新增 `updated_at`
   （新建时同 `created_at`，`update_group` 任意更新时刷新，存量行迁移时回填 `created_at`），
   `SCHEMA_VERSION` 1.2.6 → 1.2.7，迁移脚本 `scripts/migrations/m_1.2.6__to_1.2.7.py`。
+- **邮箱收件箱支持搜索与分页加载**：`mail_smtp` 1.2.1「查看收件箱」新增搜索关键词（匹配主题或
+  正文，非 ASCII 关键词优先 `CHARSET UTF-8`，不被支持时回退 GBK / GB2312 / GB18030），移除
+  「拉取封数」字段并固定每页 20 封；列表操作新增通用 `next_params` 分页返回字段，前端列表弹窗
+  据此显示「加载更多」并追加行、显示已加载数 / 总数，下钻返回保留已加载页与分页状态。
 
 ### 修复
 

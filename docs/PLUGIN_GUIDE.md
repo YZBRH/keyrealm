@@ -840,8 +840,14 @@ def get_display_summary(data):
 
 - 普通：`{"ok": True, "output": "多行文本"}` 或 `{"ok": False, "error": "人话原因"}`
   —— **失败时 `error` 会原样展示给用户**，不要写「执行失败」这种没信息量的。
-- **列表**：`{"ok": True, "rows": [{"<列key>": 值, ...}], "columns"?, "row_actions"?, "empty_text"?, "total"?, "has_more"?}`
-  —— `rows` 里每项的键就是 `columns` 的 `key`；后四个可以在返回里**覆盖声明**（做动态列）。
+- **列表**：`{"ok": True, "rows": [{"<列key>": 值, ...}], "columns"?, "row_actions"?, "empty_text"?, "total"?, "has_more"?, "next_params"?}`
+  —— `rows` 里每项的键就是 `columns` 的 `key`；其余可选字段可以在返回里**覆盖声明**（做动态列）。
+  - **分页**：`has_more` 为真且返回非空 `next_params` 字典时，前端显示「加载更多」按钮；点击后用
+    `{...当前表单参数, ...next_params}` 再调同一 action，把新 `rows` **追加**到当前表格（不替换），
+    并更新 `total` / `has_more` / `next_params`。「刷新/拉取」始终清掉下一页参数从第一页重拉；
+    下钻后返回会保留已加载的行与分页状态。`next_params` 的键（如 `offset`）不需要出现在
+    `fields` 里——它由插件读隐藏参数自行解释；未返回 `next_params` 的老插件保持现状（只显示当前
+    `rows`，`has_more` 时提示「仅显示部分」）。
 
 #### 3.1.1 `kind: "list"` 长什么样
 
@@ -1392,8 +1398,14 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
   dify（应用信息 · 应用参数 · 对话（`chat`，流式）· 运行工作流（`write`）——key 是**应用级**的，
   能看到什么由该应用的 `mode` 决定：`capabilities()` 按 `/info` 的 mode 显隐，
   workflow 应用不出现「对话」、普通对话应用不出现「运行工作流」）
-- **mail**：smtp —— 收件箱（`list`，可填拉取封数/文件夹/IMAP 主机与端口）→ 行内「看正文」下钻，
+- **mail**：smtp —— 收件箱（`list`，可填搜索关键词/文件夹/IMAP 主机与端口；每页固定 20 封，
+  返回 `next_params.offset` 供前端「加载更多」续页）→ 行内「看正文」下钻，
   以及发送邮件（`send_mail`，`write`，提交前二次确认）；gateway —— 查看账户 / 余额
+  > 收件箱搜索匹配**主题或正文**：无关键词用 `ALL`；ASCII 关键词用
+  > `OR SUBJECT "..." BODY "..."`（反斜杠 / 引号按 quoted string 转义）；非 ASCII 先带
+  > `CHARSET UTF-8`，若服务器不认则依次回退 GBK / GB2312 / GB18030（兼容 163 / 126 等老邮箱）。
+  > 分页的 `offset` 是隐藏参数（不在 `fields` 中暴露），按本页 ID 切片长度推进，单封 fetch 失败
+  > 被跳过也不会重复或死循环；`has_more` 与 `next_params` 仅在还有下一页时给出。
   > **网易 163 / 126 要求客户端在登录后、`EXAMINE`/`SELECT` 之前先按 RFC 2971 发 `ID` 声明身份**，
   > 否则 `select` 会回 `Unsafe Login. Please contact kefu@188.com`。实现见 `_send_imap_id()`：
   > 用 `conn.xatom("ID", ...)`（CPython 的 `imaplib.Commands` 里**没有** `ID`，直接
