@@ -868,6 +868,14 @@ store 随后重拉分组 / 插件。**不走「前端 for 循环调单条删除�
 
 ### 4. 分组管理（Groups）
 
+> **排序**：工具栏提供「排序依据」下拉（按创建时间 / 按更新时间 / 按分组名称 / 按凭据数）与
+> 「升序 / 降序」切换按钮，默认分别按创建时间降序、更新时间降序、分组名称升序（中文
+> `Intl.Collator('zh-Hans-CN', { numeric: true, sensitivity: 'base' })`）、凭据数降序；切换排序依据时回到该依据的
+> 默认方向。选择存 `localStorage['vault.groups.sortField']` / `['vault.groups.sortDir']`，
+> 只影响展示顺序（`sortedGroups` computed），不改 `vaultStore.groups` 原始顺序；同值按名称、
+> id 兜底保持稳定。表格同时展示「创建时间」与「更新时间」列，旧数据缺 `updated_at` 时回退
+> 到 `created_at` 参与排序与展示。
+
 ```
 ┌─────────────────────────────────────────────────────┐
 │  分组管理                        [ + 新建分组 ]     │

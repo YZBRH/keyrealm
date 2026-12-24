@@ -10,6 +10,14 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **分组管理支持排序**：工具栏新增排序依据（按创建时间 / 按更新时间 / 按分组名称 / 按凭据数）
+  与升序 / 降序切换，默认按创建时间降序、更新时间降序、分组名称升序、凭据数降序；选择持久化到
+  localStorage，表格新增「更新时间」列，仅影响展示顺序。数据库结构：`groups` 新增 `updated_at`
+  （新建时同 `created_at`，`update_group` 任意更新时刷新，存量行迁移时回填 `created_at`），
+  `SCHEMA_VERSION` 1.2.6 → 1.2.7，迁移脚本 `scripts/migrations/m_1.2.6__to_1.2.7.py`。
+
 ### 修复
 
 - **OpenAI Codex 模型清单过旧（看不到 GPT-6.3）**：`llm_openai` 1.0.14 的 ChatGPT 登录态模式

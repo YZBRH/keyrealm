@@ -76,9 +76,15 @@ CREATE TABLE groups (
     description TEXT DEFAULT '',
     color       TEXT DEFAULT '#409EFF',   -- 前端标签颜色
     sort_order  INTEGER DEFAULT 0,
-    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    created_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+    updated_at  TIMESTAMP DEFAULT CURRENT_TIMESTAMP   -- 分组自身记录最后编辑时间（新建时 = created_at）
 );
 ```
+
+> `updated_at` 只在**分组自身被编辑**时刷新（`create_group` 写入当前时间，`update_group`
+> 的任意字段更新都会刷新，含仅调整 `sort_order`）；凭据增删 / 改所属分组不改分组的
+> `updated_at`。排序由前端「分组管理」页按展示偏好完成，后端 `list_groups()` 仍按
+> `sort_order, name` 返回。
 
 ---
 
@@ -404,13 +410,14 @@ schedules (target_id → groups.id 或 NULL；credential_ids → 勾选的凭据
 
 ## 迁移策略
 
-`settings.schema_version` 记录当前版本（当前为 **1.2.6**）。1.0 之前该值是整数（0–6），1.0 起
+`settings.schema_version` 记录当前版本（当前为 **1.2.7**）。1.0 之前该值是整数（0–6），1.0 起
 改为语义化版本字符串（读到非整数即说明是 1.0+）。
 
-> 1.0 起的结构/数据变化由 `scripts/migrations/` 逐级处理（应用不再自动迁移）。最近两跳：
+> 1.0 起的结构/数据变化由 `scripts/migrations/` 逐级处理（应用不再自动迁移）。最近三跳：
 > `1.2.4 → 1.2.5` 是百度人脸插件类型改名：同步更新 `credentials.credential_type`、
 > 定时计划、插件级默认设置与 `.state.json`；`1.2.5 → 1.2.6` 把插件目录从
-> `api/baidu_face` 迁到 `api/baidu_ai`，确认新目录就位后删除旧目录并更新 `plugin_path`。
+> `api/baidu_face` 迁到 `api/baidu_ai`，确认新目录就位后删除旧目录并更新 `plugin_path`；
+> `1.2.6 → 1.2.7` 给 `groups` 新增 `updated_at`，存量行用 `created_at` 回填。
 > 旧备份导入由 `backend/data_upgrades.py` 的类型别名归一。
 
 下列几段只服务 1.0 之前的旧库，已冻结，
