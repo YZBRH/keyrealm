@@ -329,8 +329,20 @@ export function createMockApi() {
     }
     if (cred.credential_type === 'mail_smtp') {
       return [{
-        id: 'inbox', name: '查看收件箱', kind: 'form', submit: '拉取',
-        fields: [{ key: 'count', label: '条数', type: 'text', default: '10' }],
+        id: 'inbox', name: '查看收件箱', kind: 'list', submit: '拉取',
+        columns: [
+          { key: 'date', label: '时间', width: 160 },
+          { key: 'from', label: '发件人' },
+          { key: 'subject', label: '主题' },
+          { key: 'attach', label: '附件', width: 60, type: 'tag' },
+        ],
+        empty_text: '收件箱是空的',
+        fields: [
+          { key: 'search', label: '搜索关键词', type: 'text', default: '', placeholder: '匹配主题或正文' },
+          { key: 'folder', label: '文件夹', type: 'text', default: 'INBOX' },
+          { key: 'imap_host', label: 'IMAP 主机', type: 'text', default: '', placeholder: '留空则按 smtp.* → imap.* 推导' },
+          { key: 'imap_port', label: 'IMAP 端口', type: 'text', default: '993' },
+        ],
       }]
     }
     const plugin = pluginOf(cred.credential_type)
@@ -1772,9 +1784,33 @@ export function createMockApi() {
       await delay(400)
       requireUnlocked()
       if (actionId === 'inbox') {
+        const keyword = String((params && params.search) || '').trim().toLowerCase()
+        const all = Array.from({ length: 45 }, (_, index) => {
+          const no = 45 - index
+          return {
+            uid: String(no),
+            folder: (params && params.folder) || 'INBOX',
+            date: `2026-10-05 ${String(9 + (index % 8)).padStart(2, '0')}:${String(index % 60).padStart(2, '0')}`,
+            from: index % 2 === 0 ? 'notice@example.com' : 'team@example.com',
+            subject: no % 3 === 0 ? `系统告警 #${no}` : `项目周报 #${no}`,
+            body: no % 5 === 0 ? '本周进度同步与风险说明' : '请查收附件并确认',
+            attach: no % 4 === 0 ? '有' : '—',
+          }
+        })
+        const matched = keyword
+          ? all.filter((mail) => mail.subject.toLowerCase().includes(keyword)
+            || mail.body.toLowerCase().includes(keyword))
+          : all
+        const offset = Math.max(0, parseInt((params && params.offset) || 0, 10) || 0)
+        const page = matched.slice(offset, offset + 20)
+        const hasMore = offset + page.length < matched.length
         return {
           ok: true,
-          output: '共 3 封，显示最近 3 封（INBOX）：\n\n1. [2026-10-05 09:12] alert@x.com\n   主题：登录提醒',
+          rows: page.map(({ body, ...row }) => row),
+          total: matched.length,
+          has_more: hasMore,
+          ...(hasMore ? { next_params: { offset: offset + page.length } } : {}),
+          empty_text: keyword ? '没有匹配的邮件' : '收件箱是空的',
         }
       }
       const messages = (params && params.messages) || []

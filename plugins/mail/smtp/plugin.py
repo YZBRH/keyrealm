@@ -24,7 +24,7 @@
   连接/超时/其它异常  → error
 
 可选操作（凭据含 host/username/password 时可见，错误信息绝不回显授权码）：
-  - ``inbox``     (list) 经 IMAP 列出最近若干封（时间 / 发件人 / 主题 / 是否带附件）
+  - ``inbox``     (list) 经 IMAP 按页列出收件箱（可搜索主题 / 正文，时间 / 发件人 / 主题 / 是否带附件）
   - ``read_mail`` (list) 「查看收件箱」的行内下钻，读取单封正文与基本头部
   - ``send_mail`` (form) 通过 SMTP 真实发送一封邮件（**写操作**，提交前二次确认）
 IMAP 主机默认由 ``smtp.*`` 推导为 ``imap.*``，端口默认 993；非 993 端口先试
@@ -292,6 +292,11 @@ IMAP_DEFAULT_PORT = 993
 # IMAP 一次操作要 select + search + 逐封 fetch，往返次数远多于 SMTP 的一次 login，
 # 沿用 SMTP 默认的 15 秒容易在邮箱稍大或链路稍慢时误判超时，故单独兜底到 20 秒起。
 IMAP_MIN_TIMEOUT = 20.0
+# 收件箱每页固定封数：不再让用户填「拉取封数」，前端「加载更多」按 offset 续页。
+INBOX_PAGE_SIZE = 20
+# 非 ASCII 搜索先走 RFC 3501 的 UTF-8；部分国内邮箱（163 / 126 等）只认 GBK/GB2312，
+# 按兼容性回退到常见中文字符集，GB18030 编码面最广放最后兜底。
+_INBOX_SEARCH_CHARSETS = ("UTF-8", "GBK", "GB2312", "GB18030")
 
 
 def _imap_wait() -> float:
@@ -633,8 +638,8 @@ def actions(data: dict) -> list[dict]:
             ],
             "empty_text": "收件箱是空的",
             "fields": [
-                {"key": "count", "label": "拉取封数", "type": "text",
-                 "default": "20", "placeholder": "1-50"},
+                {"key": "search", "label": "搜索关键词", "type": "text", "default": "",
+                 "placeholder": "匹配主题或正文"},
                 {"key": "folder", "label": "文件夹", "type": "text", "default": "INBOX"},
                 {"key": "imap_host", "label": "IMAP 主机", "type": "text",
                  "default": "", "placeholder": "留空则按 smtp.* → imap.* 推导"},
@@ -678,8 +683,58 @@ def actions(data: dict) -> list[dict]:
     ]
 
 
+def _inbox_offset(params: dict) -> int:
+    """隐藏分页参数 ``offset``：非法值、负数一律当 0（不从 manifest fields 暴露）。"""
+    try:
+        return max(0, int(_as_text(params.get("offset")) or "0"))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _imap_quote_search(text: str) -> str:
+    """把关键词包成 IMAP quoted string：转义反斜杠与双引号，并压掉控制字符。"""
+    clean = str(text or "").replace("\r", " ").replace("\n", " ").replace("\x00", "")
+    return '"' + clean.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _search_inbox(conn, keyword: str):
+    """执行收件箱搜索，返回 imaplib 风格的 ``(typ, data)``。
+
+    无关键词沿用 ``ALL``；有关键词按「主题或正文」搜
+    ``OR SUBJECT "..." BODY "..."``。纯 ASCII 不传 CHARSET，兼容性最好；非 ASCII
+    按 ``_INBOX_SEARCH_CHARSETS`` 依次尝试（UTF-8 → 常见中文字符集），并先把已完成
+    引号转义的字符串编码成 bytes 再交给 imaplib：它的 ``_command`` 会按 ASCII 编码
+    字符串参数，直接传中文 str 会在本地抛 UnicodeEncodeError，bytes 则原样发出。
+    """
+    if not keyword:
+        return conn.search(None, "ALL")
+    quoted = _imap_quote_search(keyword)
+    if keyword.isascii():
+        return conn.search(None, "OR", "SUBJECT", quoted, "BODY", quoted)
+
+    last_error: Any = None
+    for charset in _INBOX_SEARCH_CHARSETS:
+        try:
+            encoded = quoted.encode(charset)
+        except (LookupError, UnicodeEncodeError):
+            continue
+        try:
+            typ, found = conn.search(charset, "OR", "SUBJECT", encoded, "BODY", encoded)
+        except imaplib.IMAP4.error as exc:
+            last_error = exc
+            continue
+        if typ == "OK":
+            return typ, found
+        last_error = (typ, found)
+    if isinstance(last_error, Exception):
+        raise last_error
+    if last_error is not None:
+        return last_error
+    raise imaplib.IMAP4.error("无法按邮箱支持的字符集编码搜索关键词")
+
+
 def _run_inbox(params: dict, data: dict) -> dict:
-    """列出最近若干封邮件（EXAMINE + BODY.PEEK，全程只读）。"""
+    """分页列出收件箱邮件（EXAMINE + BODY.PEEK，全程只读），支持按主题 / 正文搜索。"""
     from email import policy
     from email.parser import BytesParser
 
@@ -688,11 +743,9 @@ def _run_inbox(params: dict, data: dict) -> dict:
         return error
     username = _as_text(data.get("username"))
     password = _as_text(data.get("password"))
-    try:
-        count = max(1, min(int(_as_text(params.get("count")) or "20"), 50))
-    except ValueError:
-        count = 20
     folder = _as_text(params.get("folder")) or "INBOX"
+    keyword = _as_text(params.get("search"))
+    offset = _inbox_offset(params)
 
     conn, errors = _connect_imap(host, port, password, _imap_wait())
     if conn is None:
@@ -708,17 +761,19 @@ def _run_inbox(params: dict, data: dict) -> dict:
             return {"ok": False, "error": why}
 
         try:
-            typ, found = conn.search(None, "ALL")
+            typ, found = _search_inbox(conn, keyword)
         except imaplib.IMAP4.error as exc:
             return {"ok": False, "error": f"搜索邮件失败：{_redact(_err_text(exc), password)}"}
         if typ != "OK":
             return {"ok": False, "error": f"搜索邮件失败：{_redact(_err_text(found), password)}"}
 
         ids = found[0].split() if found and found[0] else []
-        recent = ids[-count:][::-1]
+        total = len(ids)
+        # 搜索结果是按序号升序返回的，倒序后再切页 → 最新邮件在第一页最前
+        page = ids[::-1][offset:offset + INBOX_PAGE_SIZE]
 
         rows: list[dict] = []
-        for seq in recent:
+        for seq in page:
             try:
                 typ, fetched = conn.fetch(seq, "(BODY.PEEK[HEADER] BODYSTRUCTURE)")
             except imaplib.IMAP4.error:  # 单封失败跳过，不影响其它邮件
@@ -743,7 +798,14 @@ def _run_inbox(params: dict, data: dict) -> dict:
                 "subject": _truncate(_decode_header(msg.get("Subject"))) or "(无主题)",
                 "attach": _detect_attachment(fetched, msg),
             })
-        return {"ok": True, "rows": rows, "total": len(ids), "has_more": len(ids) > len(rows)}
+        # offset 按本页切片长度推进（不是成功解析的 rows 数）：fetch 失败的邮件不能
+        # 导致下一页重复拉取或停在原地死循环。
+        next_offset = offset + len(page)
+        has_more = next_offset < total
+        result = {"ok": True, "rows": rows, "total": total, "has_more": has_more}
+        if has_more:
+            result["next_params"] = {"offset": next_offset}
+        return result
     except Exception as exc:  # noqa: BLE001 - 操作边界兜底
         return {
             "ok": False,

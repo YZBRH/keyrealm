@@ -449,6 +449,8 @@ function blankActionDialog() {
     listError: '',
     listTotal: null,
     listHasMore: false,
+    listNextParams: {}, // 插件返回的下一页隐藏参数（如 offset）；空 = 不支持分页的老插件
+    listPaged: false,   // 本次列表是否已按 next_params 分页加载（用于显示「已加载 x / 共 y」）
     listParams: {},    // 本次列表请求用的参数（「刷新」重跑要用）
     listStack: [],     // 下钻栈：返回时直接还原上一帧，不必重新请求
     // ── 公共 ──
@@ -460,6 +462,8 @@ function blankActionDialog() {
 }
 
 const actionDialog = ref(blankActionDialog())
+// 列表请求序号：下钻/返回或新一次刷新会递增，晚到的旧响应不再写回当前弹窗
+let listRequestSeq = 0
 
 // 按操作类型给弹窗定宽：列表类（对象存储桶 / 对象浏览）列多，需要明显更宽
 const actionDialogWidth = computed(() => {
@@ -467,6 +471,13 @@ const actionDialogWidth = computed(() => {
   if (actionDialog.value.kind === 'files') return 'min(1080px, 96vw)'
   if (actionDialog.value.kind === 'list') return 'min(1180px, 96vw)'
   return '640px'
+})
+
+const listCanLoadMore = computed(() => {
+  const dialog = actionDialog.value
+  return dialog.kind === 'list'
+    && dialog.listHasMore
+    && Object.keys(dialog.listNextParams || {}).length > 0
 })
 
 // 操作表单（form 的表单与 list 的参数行共用一个 ref：两者不同时挂载）
@@ -801,6 +812,8 @@ function listFrame(dialog) {
     emptyText: dialog.listEmptyText,
     total: dialog.listTotal,
     hasMore: dialog.listHasMore,
+    nextParams: { ...(dialog.listNextParams || {}) },
+    paged: !!dialog.listPaged,
     params: dialog.listParams,
     // 表头上方的查询表单（如「目录」）也要随帧还原，否则返回上一级后输入框还停在下钻的目录
     values: { ...dialog.values },
@@ -816,6 +829,8 @@ function applyFrame(dialog, frame) {
   dialog.listEmptyText = frame.emptyText
   dialog.listTotal = frame.total
   dialog.listHasMore = frame.hasMore
+  dialog.listNextParams = { ...(frame.nextParams || {}) }
+  dialog.listPaged = !!frame.paged
   dialog.listParams = frame.params
   if (frame.values) dialog.values = { ...frame.values }
   dialog.listError = ''
@@ -850,12 +865,14 @@ function openList(cred, action, params = {}, actionsOverride = [], crumbLabel = 
     listRows: [],
     listRowActions: action.row_actions || [],
     listEmptyText: action.empty_text || '暂无数据',
+    listNextParams: {},
+    listPaged: false,
     listParams: params || {},
     listError: '',
     listLoading: true,
     error: '',
     busy: false,
-    // 列表操作也能带 fields（例如「收件箱」要选拉取封数/文件夹）：渲染成表头上方一行表单，
+    // 列表操作也能带 fields（例如「收件箱」要选搜索关键词/文件夹）：渲染成表头上方一行表单，
     // 点「拉取/刷新」时把表单值并进 params。从某一行下钻时，行参数先填进去当默认值。
     fields: action.fields || [],
     values: buildInitialValues(action, params),
@@ -884,13 +901,16 @@ function deriveColumns(rows) {
   return Object.keys(rows[0]).map((key) => ({ key, label: key }))
 }
 
-async function fetchList(actionId, params) {
+async function fetchList(actionId, params, { append = false } = {}) {
   const dialog = actionDialog.value
+  const seq = ++listRequestSeq
   dialog.listLoading = true
-  dialog.listError = ''
+  if (!append) dialog.listError = ''
   try {
     const res = await api.runCredentialAction(dialog.credentialId, actionId, params || {})
-    dialog.listRows = Array.isArray(res.rows) ? res.rows : []
+    if (seq !== listRequestSeq || actionDialog.value !== dialog) return
+    const incoming = Array.isArray(res.rows) ? res.rows : []
+    dialog.listRows = append ? [...dialog.listRows, ...incoming] : incoming
     dialog.listColumns = (Array.isArray(res.columns) && res.columns.length)
       ? res.columns
       : (dialog.listColumns.length ? dialog.listColumns : deriveColumns(dialog.listRows))
@@ -898,10 +918,27 @@ async function fetchList(actionId, params) {
     if (res.empty_text) dialog.listEmptyText = res.empty_text
     dialog.listTotal = res.total ?? null
     dialog.listHasMore = !!res.has_more
+    const next = res.next_params
+    const hasNext = !!(
+      res.has_more
+      && next
+      && typeof next === 'object'
+      && !Array.isArray(next)
+      && Object.keys(next).length
+    )
+    dialog.listNextParams = hasNext ? { ...next } : {}
+    dialog.listPaged = append ? (dialog.listPaged || hasNext) : hasNext
   } catch (err) {
-    dialog.listError = err.message || '加载失败'
+    if (seq !== listRequestSeq || actionDialog.value !== dialog) return
+    const message = err.message || '加载失败'
+    if (append && dialog.listRows.length) {
+      // 「加载更多」失败时保住已加载的行，只在 toast 里报错；首屏/刷新失败仍走弹窗内错误态
+      ElMessage.error(`加载更多失败：${message}`)
+    } else {
+      dialog.listError = message
+    }
   } finally {
-    dialog.listLoading = false
+    if (seq === listRequestSeq) dialog.listLoading = false
   }
 }
 
@@ -909,6 +946,14 @@ async function fetchList(actionId, params) {
 function listRequestParams() {
   const dialog = actionDialog.value
   return { ...dialog.listParams, ...dialog.values }
+}
+
+/** 「加载更多」：沿用同一页表单参数，并入插件返回的 next_params（如 offset），追加行 */
+async function loadMoreList() {
+  const dialog = actionDialog.value
+  if (dialog.kind !== 'list' || dialog.listLoading || !listCanLoadMore.value) return
+  const params = { ...listRequestParams(), ...dialog.listNextParams }
+  await fetchList(dialog.actionId, params, { append: true })
 }
 
 async function refreshList() {
@@ -922,6 +967,9 @@ async function refreshList() {
       return
     }
   }
+  // 刷新从第一页重拉：清掉上一次的下一页参数，避免误带 offset
+  dialog.listNextParams = {}
+  dialog.listPaged = false
   fetchList(dialog.actionId, listRequestParams())
 }
 
@@ -931,6 +979,9 @@ function popList() {
   const stack = [...dialog.listStack]
   const frame = stack.pop()
   if (!frame) return
+  // 取消仍在途的当前页请求，避免晚到的响应盖掉还原后的上一帧
+  listRequestSeq += 1
+  dialog.listLoading = false
   dialog.listStack = stack
   dialog.listCrumb = dialog.listCrumb.slice(0, -1)
   applyFrame(dialog, frame)
@@ -3437,7 +3488,12 @@ onMounted(async () => {
             <strong>{{ actionDialog.listTitle }}</strong>
           </span>
           <span v-if="actionDialog.listTotal !== null" class="text-muted">
-            共 {{ actionDialog.listTotal }} 条{{ actionDialog.listHasMore ? '（仅显示部分）' : '' }}
+            <template v-if="actionDialog.listPaged">
+              已加载 {{ actionDialog.listRows.length }} / 共 {{ actionDialog.listTotal }} 条
+            </template>
+            <template v-else>
+              共 {{ actionDialog.listTotal }} 条{{ actionDialog.listHasMore ? '（仅显示部分）' : '' }}
+            </template>
           </span>
           <span class="text-muted list-hint">双击打开；右键查看可用操作</span>
           <el-button
@@ -3448,7 +3504,7 @@ onMounted(async () => {
           >刷新</el-button>
         </div>
 
-        <!-- 列表参数：例如「收件箱」要选拉取封数/文件夹 -->
+        <!-- 列表参数：例如「收件箱」要填搜索关键词/文件夹 -->
         <el-form
           v-if="actionFormFields.length"
           ref="actionFormRef"
@@ -3536,6 +3592,14 @@ onMounted(async () => {
             <el-empty :description="actionDialog.listEmptyText || '暂无数据'" :image-size="50" />
           </template>
         </el-table>
+
+        <div v-if="!actionDialog.listError && listCanLoadMore" class="list-more">
+          <el-button
+            size="small"
+            :loading="actionDialog.listLoading"
+            @click="loadMoreList"
+          >加载更多</el-button>
+        </div>
       </template>
 
       <el-empty v-else description="该操作暂无可视化界面" :image-size="60" />
@@ -4161,6 +4225,12 @@ onMounted(async () => {
 
 .list-fields {
   margin-bottom: 4px;
+}
+
+.list-more {
+  display: flex;
+  justify-content: center;
+  margin-top: 10px;
 }
 
 .action-back {
