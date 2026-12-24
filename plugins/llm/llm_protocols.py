@@ -1046,6 +1046,9 @@ def probe_openai_responses(base_url: str, api_key: str, model: str,
                 status="restricted",
                 message=f"Key 有效，但账号需完成实名认证后才能使用 (HTTP {status})",
             )
+        denial = _structured_denial(status, raw_payload)
+        if denial is not None:
+            return denial
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")
         if snippet:
@@ -1269,6 +1272,31 @@ def _credential_invalid_evidence(payload, snippet: str) -> bool:
     ))
 
 
+def _structured_denial(status: int, payload):
+    """仅在同一错误对象内匹配类型与文案，不从裸状态码或网关文本推断。"""
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error", payload)
+    if not isinstance(error, dict):
+        return None
+    kind = str(error.get("type") or "").lower()
+    code = str(error.get("code") or "").lower()
+    message = str(error.get("message") or "").strip().lower()
+    if status == 401 and (
+        "authentication_failed" in (kind, code)
+        or (kind == "authorized_error" and message.startswith("login fail")
+            and (code == "1004" or "1004" in message))
+        or (kind == "invalid_request_error" and message.startswith("invalid authentication credentials"))
+    ):
+        return VerifyResult(status="invalid", message="凭证无效 (HTTP 401)")
+    if status == 403 and (
+        (kind == "permission_error" and message.startswith("workspace access denied"))
+        or (kind == "new_api_error" and "无权限" in message)
+    ):
+        return VerifyResult(status="restricted", message="当前凭证无权访问该资源 (HTTP 403)")
+    return None
+
+
 def _models_success_shape(payload) -> bool:
     """GET /models 类探针的预期成功结构：含 ``data`` 或 ``models`` 列表。"""
     if not isinstance(payload, dict):
@@ -1391,6 +1419,9 @@ def _interpret_simple(resp: httpx.Response) -> VerifyResult:
                 status="restricted",
                 message=f"Key 有效，但账号需完成实名认证后才能使用 (HTTP {status})",
             )
+        denial = _structured_denial(status, raw_payload)
+        if denial is not None:
+            return denial
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")
         if snippet:
@@ -1494,6 +1525,9 @@ def _interpret_chat(resp: httpx.Response) -> VerifyResult:
                 status="restricted",
                 message=f"Key 有效，但账号需完成实名认证后才能使用 (HTTP {status})",
             )
+        denial = _structured_denial(status, raw_payload)
+        if denial is not None:
+            return denial
         message = (f"无法确认凭证状态 (HTTP {status})：响应未明确指向凭据无效，"
                    f"可能来自 WAF/代理或上游异常")
         if snippet:
