@@ -247,8 +247,13 @@ def tls_verify() -> bool:
     return raw.strip().lower() == "on"
 
 
-def _ssl_context(pinned: Optional[str], verify) -> ssl.SSLContext:
-    """按策略建 SSL 上下文：``pinned`` 为空 = auto；``verify=False`` 关证书校验。"""
+def _ssl_context(pinned: Optional[str], verify, *, legacy: bool = True) -> ssl.SSLContext:
+    """按策略建 SSL 上下文：``pinned`` 为空 = auto；``verify=False`` 关证书校验。
+
+    ``legacy`` 只在需要兼容会改写 ServerHello 的中间设备时才开启：自动模式主路径
+    保持与普通 httpx 默认上下文一致，避免兼容选项反被部分代理/网关重置连接；显式
+    固定版本及标准库插件仍默认开启以保留既有兼容行为。
+    """
     context = ssl.create_default_context()
     if verify is False:
         context.check_hostname = False
@@ -260,13 +265,18 @@ def _ssl_context(pinned: Optional[str], verify) -> ssl.SSLContext:
                 context.set_ciphers("DEFAULT@SECLEVEL=0")
             except ssl.SSLError:
                 pass   # 个别 OpenSSL 不认 @SECLEVEL 语法：保持默认密码表即可
-    else:
-        # auto：**显式**把下限钉在 TLS 1.2。`create_default_context()` 自己不定下限
-        # （minimum_version 停在 SSLv3 这个符号值），实际下限全看构建里的 OpenSSL——
-        # 「auto = 标准协商、失败回退 1.2」这句文档得靠它才成立，也免得某个构建悄悄放行更旧的协议。
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-    context.options |= _OP_LEGACY_SERVER_CONNECT
+    if legacy:
+        context.options |= _OP_LEGACY_SERVER_CONNECT
     return context
+
+
+def _is_legacy_renegotiation_failure(exc: BaseException) -> bool:
+    """异常链是否明确为”对端不支持 RFC 5746 安全重协商”。"""
+    return any(
+        isinstance(item, ssl.SSLError)
+        and "UNSAFE_LEGACY_RENEGOTIATION_DISABLED" in str(item)
+        for item in _exception_chain(exc)
+    )
 
 
 def _is_tls_failure(exc: BaseException) -> bool:

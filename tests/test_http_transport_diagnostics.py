@@ -62,6 +62,46 @@ def _connect_error(message="connect failed", cause=None):
     return error
 
 
+def test_auto_primary_context_matches_plain_httpx_default():
+    transport = _transport(proxy=PROXY)
+    try:
+        context = transport._pool._ssl_context
+        assert not (context.options & ssl.OP_LEGACY_SERVER_CONNECT)
+        assert context.minimum_version == ssl.create_default_context().minimum_version
+        assert context.verify_mode == ssl.CERT_NONE
+    finally:
+        transport.close()
+
+
+def test_reset_fallback_uses_plain_context_and_legacy_is_opt_in():
+    response = httpx.Response(200, request=_request())
+    reset = _connect_error("reset", ConnectionResetError(104, "Connection reset by peer"))
+    transport = _transport(proxy=PROXY)
+    value, failure, calls, logs = _run(transport, lambda n: reset if n == 1 else response)
+    assert failure is None and value is response and len(calls) == 2
+    fallback = transport._fallback
+    assert fallback is not None
+    assert not (fallback._pool._ssl_context.options & ssl.OP_LEGACY_SERVER_CONNECT)
+    assert transport._legacy_fallback is None
+    transport.close()
+
+
+def test_legacy_renegotiation_failure_uses_legacy_fallback():
+    response = httpx.Response(200, request=_request())
+    legacy = _connect_error(
+        "legacy error",
+        ssl.SSLError(1, "UNSAFE_LEGACY_RENEGOTIATION_DISABLED"),
+    )
+    transport = _transport(proxy=PROXY)
+    value, failure, calls, logs = _run(transport, lambda n: legacy if n == 1 else response)
+    assert failure is None and value is response and len(calls) == 2
+    fallback = transport._legacy_fallback
+    assert fallback is not None
+    assert fallback._pool._ssl_context.options & ssl.OP_LEGACY_SERVER_CONNECT
+    assert transport._fallback is None
+    transport.close()
+
+
 def test_tls_handshake_logs_stage_and_falls_back_to_tls12():
     response = httpx.Response(200, request=_request())
     transport = _transport(proxy=PROXY)
@@ -188,9 +228,11 @@ def test_close_releases_fallback_transport():
             fallback_closed.append(True)
 
     transport._fallback = _Fallback()
+    transport._legacy_fallback = _Fallback()
     with patch.object(httpx.HTTPTransport, "close", lambda self: None):
         transport.close()
-    assert transport._fallback is None and fallback_closed == [True]
+    assert transport._fallback is None and transport._legacy_fallback is None
+    assert fallback_closed == [True, True]
 
 
 def main_run():

@@ -26,6 +26,7 @@ from .plugin_sdk import (
     _chain_text,
     _exception_chain,
     _is_tls_failure,
+    _is_legacy_renegotiation_failure,
     _ssl_context,
     log,
 )
@@ -97,17 +98,23 @@ class TlsPolicyTransport(httpx.HTTPTransport):
         self._has_proxy = bool(kwargs.get("proxy"))
         self._proxy_scheme = _proxy_scheme(kwargs.get("proxy"))
         self._fallback: Optional[httpx.HTTPTransport] = None
+        self._legacy_fallback: Optional[httpx.HTTPTransport] = None
         self._fallback_lock = threading.Lock()
         pinned = tls_mode if tls_mode in _PINNED_VERSIONS else None
-        # 一律自建 context（不传 verify=True）：`_ssl_context` 除了版本与校验，还挂着
-        # 兼容中间设备的开关，交给 httpx 默认上下文会漏掉它。
-        super().__init__(verify=_ssl_context(pinned, verify), **kwargs)
+        # auto 主路径不挂 OP_LEGACY_SERVER_CONNECT，与普通 httpx 默认上下文保持
+        # 一致（部分代理/网关会重置带兼容选项的握手）；显式固定版本保留既有行为。
+        super().__init__(verify=_ssl_context(pinned, verify, legacy=bool(pinned)), **kwargs)
 
-    def _get_fallback(self) -> httpx.HTTPTransport:
+    def _get_fallback(self, *, legacy: bool = False) -> httpx.HTTPTransport:
         with self._fallback_lock:
+            if legacy:
+                if self._legacy_fallback is None:
+                    self._legacy_fallback = httpx.HTTPTransport(
+                        verify=_ssl_context("1.2", self._verify, legacy=True), **self._kwargs)
+                return self._legacy_fallback
             if self._fallback is None:
                 self._fallback = httpx.HTTPTransport(
-                    verify=_ssl_context("1.2", self._verify), **self._kwargs)
+                    verify=_ssl_context("1.2", self._verify, legacy=False), **self._kwargs)
             return self._fallback
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
@@ -125,28 +132,45 @@ class TlsPolicyTransport(httpx.HTTPTransport):
                 raise
             if self._mode != "auto" or not _is_tls_failure(exc):
                 raise
-            log("TLS 握手在连接阶段失败（疑似目标只接受特定 TLS 版本）→ 回退 TLS 1.2 重试一次")
-            fallback = self._get_fallback()
+            needs_legacy = _is_legacy_renegotiation_failure(exc)
+            log("TLS 握手在连接阶段失败 → 使用兼容连接上下文重试一次")
+            fallback = self._get_fallback(legacy=needs_legacy)
             try:
                 return fallback.handle_request(request)
             except (httpx.ConnectError, httpx.ProxyError, httpx.ConnectTimeout) as retry_exc:
                 _log_connect_failure(
                     retry_exc,
-                    mode="1.2-fallback",
+                    mode="1.2-legacy-fallback" if needs_legacy else "1.2-fallback",
                     verify=bool(self._verify),
                     has_proxy=self._has_proxy,
                     proxy_scheme=self._proxy_scheme,
                 )
+                if not needs_legacy and _is_legacy_renegotiation_failure(retry_exc):
+                    legacy_fallback = self._get_fallback(legacy=True)
+                    try:
+                        return legacy_fallback.handle_request(request)
+                    except (httpx.ConnectError, httpx.ProxyError, httpx.ConnectTimeout) as legacy_exc:
+                        _log_connect_failure(
+                            legacy_exc,
+                            mode="1.2-legacy-fallback",
+                            verify=bool(self._verify),
+                            has_proxy=self._has_proxy,
+                            proxy_scheme=self._proxy_scheme,
+                        )
+                        raise
                 raise
 
     def close(self) -> None:
         with self._fallback_lock:
             fallback, self._fallback = self._fallback, None
+            legacy_fallback, self._legacy_fallback = self._legacy_fallback, None
         try:
             super().close()
         finally:
-            if fallback is not None:
+            for transport in (fallback, legacy_fallback):
+                if transport is None:
+                    continue
                 try:
-                    fallback.close()
+                    transport.close()
                 except Exception:  # noqa: BLE001 - 收尾路径，绝不能抛出
                     pass
