@@ -38,6 +38,7 @@ from __future__ import annotations
 import atexit
 import logging
 import os
+import re
 import ssl
 import sys
 import threading
@@ -262,15 +263,37 @@ def _is_tls_failure(exc: BaseException) -> bool:
     return any(isinstance(item, (ssl.SSLError, ConnectionResetError)) for item in chain)
 
 
-def _chain_text(exc: BaseException, limit: int = 4) -> str:
-    """异常链压成一行，供日志定位（区分 RST / 证书 / 超时）。"""
+def _exception_chain(exc: BaseException, limit: int = 8) -> list[BaseException]:
+    """按 cause/context 展开异常链（有环保护、长度上限）。"""
     seen: set[int] = set()
-    parts: list[str] = []
+    chain: list[BaseException] = []
     node: Optional[BaseException] = exc
-    while node is not None and id(node) not in seen and len(parts) < limit:
+    while node is not None and id(node) not in seen and len(chain) < limit:
         seen.add(id(node))
-        parts.append(f"{type(node).__name__}: {' '.join(str(node).split())[:120]}")
+        chain.append(node)
         node = node.__cause__ or node.__context__
+    return chain
+
+
+def _redact_log_text(text: str) -> str:
+    """脱敏异常文本中的 URL 凭据、常见鉴权头与查询参数密钥。"""
+    text = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]+@", r"\1***@", text)
+    text = re.sub(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]+", r"\1 ***", text)
+    text = re.sub(
+        r"(?i)\b(authorization|proxy-authorization|x-api-key|api-key)\s*[:=]\s*[^\s,;]+",
+        r"\1: ***", text)
+    text = re.sub(
+        r"(?i)([?&](?:api[_-]?key|key|token|access_token|secret|password)=)[^&#\s]+",
+        r"\1***", text)
+    return text
+
+
+def _chain_text(exc: BaseException, limit: int = 4) -> str:
+    """异常链压成一行，供日志定位（区分 RST / 证书 / 超时；敏感片段已脱敏）。"""
+    parts = []
+    for node in _exception_chain(exc, limit):
+        message = " ".join(_redact_log_text(str(node)).split())[:120]
+        parts.append(f"{type(node).__name__}: {message}")
     return " <- ".join(parts)
 
 
