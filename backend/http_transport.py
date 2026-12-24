@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from .plugin_sdk import (
+    CONNECT_DIAGNOSTIC_ATTR,
     _PINNED_VERSIONS,
     _chain_text,
     _exception_chain,
@@ -69,6 +70,16 @@ def _failure_stage(exc: BaseException, has_proxy: bool) -> str:
 def _log_connect_failure(exc: BaseException, *, mode: str, verify: bool,
                          has_proxy: bool, proxy_scheme: str) -> str:
     stage = _failure_stage(exc, has_proxy)
+    diagnostic = {
+        "stage": stage,
+        "tls": str(mode),
+        "verify": "on" if verify else "off",
+        "proxy": proxy_scheme or "none",
+    }
+    try:
+        setattr(exc, CONNECT_DIAGNOSTIC_ATTR, diagnostic)
+    except Exception:  # noqa: BLE001 - 诊断属性附加失败不能影响原异常与状态
+        pass
     log(
         f"连接失败诊断：阶段={stage} | tls={mode} verify={'on' if verify else 'off'} "
         f"| proxy={proxy_scheme or 'none'} | {_chain_text(exc)}"

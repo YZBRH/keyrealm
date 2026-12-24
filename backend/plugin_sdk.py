@@ -47,6 +47,13 @@ from dataclasses import dataclass
 from typing import Any, Optional
 
 
+# 连接阶段脱敏诊断存放点：由 http_transport.TlsPolicyTransport 在捕获连接异常时
+# 挂到异常对象上，guarded / call_verify 再带入 VerifyResult.diagnostics，最终落到
+# status_detail，避免只有服务端日志能看见失败阶段。
+CONNECT_DIAGNOSTIC_ATTR = "_vault_connect_diagnostic"
+_CONNECT_DIAGNOSTIC_KEYS = ("stage", "tls", "verify", "proxy")
+
+
 @dataclass
 class VerifyResult:
     """插件验证结果（框架与插件共用的权威定义）"""
@@ -54,13 +61,26 @@ class VerifyResult:
     status: str  # valid / restricted（有效但受限）/ invalid / error
     message: str = ""
     account_info: Optional[dict] = None
+    diagnostics: Optional[dict] = None
 
     def to_dict(self) -> dict:
-        return {
+        data = {
             "status": self.status,
             "message": self.message,
             "account_info": self.account_info,
         }
+        if self.diagnostics:
+            data["diagnostics"] = dict(self.diagnostics)
+        return data
+
+
+def get_connect_diagnostic(exc: BaseException) -> Optional[dict]:
+    """取连接异常上的脱敏诊断摘要（白名单字段，防止偶然带出请求或凭据）。"""
+    raw = getattr(exc, CONNECT_DIAGNOSTIC_ATTR, None)
+    if not isinstance(raw, dict):
+        return None
+    out = {key: str(raw[key]) for key in _CONNECT_DIAGNOSTIC_KEYS if key in raw}
+    return out or None
 
 
 # 请求超时（秒）—— 模块默认值；实际生效值走 timeout()
@@ -591,14 +611,17 @@ def guarded(fn):
 
         try:
             return fn(*args, **kwargs)
-        except httpx.TimeoutException:
-            return VerifyResult(status="error", message=f"请求超时（{int(timeout())} 秒）")
+        except httpx.TimeoutException as exc:
+            return VerifyResult(status="error", message=f"请求超时（{int(timeout())} 秒）",
+                                diagnostics=get_connect_diagnostic(exc))
         except httpx.HTTPError as exc:
             log(f"verify 网络异常: {type(exc).__name__}")
-            return VerifyResult(status="error", message=f"网络请求失败（{type(exc).__name__}）")
+            return VerifyResult(status="error", message=f"网络请求失败（{type(exc).__name__}）",
+                                diagnostics=get_connect_diagnostic(exc))
         except Exception as exc:  # noqa: BLE001 - 插件边界，必须兜底
             log(f"verify 未预期异常: {type(exc).__name__}")
-            return VerifyResult(status="error", message=f"插件执行异常（{type(exc).__name__}）")
+            return VerifyResult(status="error", message=f"插件执行异常（{type(exc).__name__}）",
+                                diagnostics=get_connect_diagnostic(exc))
 
     wrapper.__name__ = getattr(fn, "__name__", "wrapper")
     wrapper.__doc__ = getattr(fn, "__doc__", None)

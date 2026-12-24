@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from .plugin_sdk import VerifyResult
+from .plugin_sdk import VerifyResult, get_connect_diagnostic
 from .proxy import SOCKS_HINT
 
 _log = logging.getLogger("plugin")
@@ -267,6 +267,7 @@ def call_verify(module: Any, data: dict) -> VerifyResult:
                 status=getattr(result, "status", "error"),
                 message=getattr(result, "message", ""),
                 account_info=getattr(result, "account_info", None),
+                diagnostics=getattr(result, "diagnostics", None),
             )
         # 兼容直接返回 dict 的插件
         if isinstance(result, dict):
@@ -277,7 +278,8 @@ def call_verify(module: Any, data: dict) -> VerifyResult:
         # 插件内部异常必须留痕：否则只会以 status=error 的形式回到界面，
         # 日志里查不到任何线索（排查线上证书/网络问题时的常见盲区）。
         _log.exception("插件 %s 的 verify 执行异常: %s", name, e)
-        return VerifyResult(status="error", message=f"插件执行异常: {_friendly_error(e)}")
+        return VerifyResult(status="error", message=f"插件执行异常: {_friendly_error(e)}",
+                            diagnostics=get_connect_diagnostic(e))
 
 
 def call_validate(module: Any, data: dict) -> list[str]:

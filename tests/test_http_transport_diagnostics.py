@@ -13,7 +13,9 @@ sys.path.insert(0, str(ROOT))
 
 from backend import http_transport  # noqa: E402
 from backend.http_transport import TlsPolicyTransport  # noqa: E402
-from backend.plugin_sdk import _chain_text  # noqa: E402
+from backend.plugin_sdk import (  # noqa: E402
+    VerifyResult, _chain_text, get_connect_diagnostic, guarded,
+)
 
 PROXY = "socks5h://proxyuser:proxypass@127.0.0.1:1080"
 
@@ -131,6 +133,50 @@ def test_diagnostic_log_redacts_urls_headers_and_query_secrets():
     for secret in ("alice", "pa55word", "urlpass", "QUERYSECRET", "HEADERSECRET"):
         assert secret not in text
     assert "socks5h://***@" in text and "api_key=***" in text
+
+
+def test_transport_attaches_redacted_diagnostic_to_connection_error():
+    transport = _transport(proxy=PROXY)
+    error = _connect_error(
+        "proxy socks5h://alice:pa55word@127.0.0.1 failed",
+        OSError(111, "Connection refused"),
+    )
+    value, failure, calls, logs = _run(transport, lambda n: error)
+    assert value is None and failure is error and len(calls) == 1
+    diagnostic = get_connect_diagnostic(failure)
+    assert diagnostic == {
+        "stage": "proxy_connect",
+        "tls": "auto",
+        "verify": "off",
+        "proxy": "socks5h",
+    }
+    assert "pa55word" not in repr(diagnostic)
+
+
+def test_guarded_verify_result_exposes_diagnostic_for_status_detail():
+    transport = _transport(proxy=PROXY)
+    error = _connect_error("connect failed", OSError(111, "Connection refused"))
+    _run(transport, lambda n: error)
+
+    @guarded
+    def _broken(_data):
+        raise error
+
+    result = _broken({})
+    detail = result.to_dict()
+    assert result.status == "error"
+    assert detail["message"] == "网络请求失败（ConnectError）"
+    assert detail["diagnostics"] == {
+        "stage": "proxy_connect",
+        "tls": "auto",
+        "verify": "off",
+        "proxy": "socks5h",
+    }
+
+
+def test_verify_result_omits_diagnostics_without_connection_failure():
+    result = VerifyResult(status="valid", message="凭证有效")
+    assert "diagnostics" not in result.to_dict()
 
 
 def test_close_releases_fallback_transport():

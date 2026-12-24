@@ -779,6 +779,8 @@ def _redact_result(credential_type: str, data: dict, result: VerifyResult) -> Ve
         return result
     result.message = redact.redact_text(result.message, secrets)
     result.account_info = redact.redact_deep(result.account_info, secrets)
+    if result.diagnostics is not None:
+        result.diagnostics = redact.redact_deep(result.diagnostics, secrets)
     return result
 
 
