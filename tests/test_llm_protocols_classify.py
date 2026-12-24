@@ -355,6 +355,8 @@ def test_structured_denials_require_specific_evidence():
         (401, '{"error":{"type":"invalid_request_error","message":"Invalid authentication credentials"}}', "invalid"),
         (401, '{"error":{"code":"authentication_failed"}}', "invalid"),
         (403, '{"error":{"type":"permission_error","message":"Workspace access denied"}}', "restricted"),
+        (403, '{"error":{"code":"","message":"No permission to access group deepseek-v4-flash (request id: abc)","type":"new_api_error"}}', "restricted"),
+        (403, '{"error":{"type":"permission_error","message":"No Permission To Access workspace"}}', "restricted"),
         (403, '{"error":{"type":"new_api_error","message":"该令牌无权限访问模型"}}', "restricted"),
         (401, '{"error":{"type":"invalid_request_error","message":"Unauthorized"}}', "error"),
         (401, '{"error":{"type":"authorized_error","http_code":401}}', "error"),

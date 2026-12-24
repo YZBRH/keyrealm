@@ -1323,7 +1323,10 @@ def _structured_denial(status: int, payload):
     ):
         return VerifyResult(status="invalid", message="凭证无效 (HTTP 401)")
     if status == 403 and (
-        (kind == "permission_error" and message.startswith("workspace access denied"))
+        (kind in ("permission_error", "new_api_error") and (
+            message.startswith("workspace access denied")
+            or message.startswith("no permission to access")
+        ))
         or (kind == "new_api_error" and "无权限" in message)
     ):
         return VerifyResult(status="restricted", message="当前凭证无权访问该资源 (HTTP 403)")
