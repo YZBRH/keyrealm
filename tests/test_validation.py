@@ -204,8 +204,7 @@ def test_disabled_plugin_still_allows_editing_existing_credential():
     assert api.get_credential(cred["id"])["data"].get("notes") == "still editable"
 
 
-def test_mcp_update_uses_same_validation():
-    cred = _create_ssh("mcp-edit")
+def _mcp_update(credential_id, data):
     db.set_mcp_permission("vault_update_credential", True)
     app = mcp_server._build_mcp_app()
 
@@ -213,13 +212,29 @@ def test_mcp_update_uses_same_validation():
         token = mcp_server._authenticated_var.set("test")
         try:
             return await app.call_tool("vault_update_credential", {
-                "credential_id": cred["id"],
-                "data": _ssh(auth_type="private_key"),
+                "credential_id": credential_id,
+                "data": data,
             })
         finally:
             mcp_server._authenticated_var.reset(token)
 
-    result = asyncio.run(call())
+    return asyncio.run(call())
+
+
+def test_mcp_update_preserves_omitted_fields():
+    original = _ssh(notes="keep", _proxy_mode="direct")
+    cid = api.create_credential("mcp-patch", "remote_ssh", original, auto_verify=False)["id"]
+    _mcp_update(cid, {"port": "2222"})
+    assert api.get_credential(cid)["data"] == {**original, "port": "2222"}
+    _mcp_update(cid, {"notes": "", "password": ""})
+    assert api.get_credential(cid)["data"] == {**original, "port": "2222", "notes": ""}
+    plain = db.get_credential(cid)["data_plain"]
+    assert plain["port"] == "2222" and "password" not in plain
+
+
+def test_mcp_update_uses_same_validation():
+    cred = _create_ssh("mcp-edit")
+    result = _mcp_update(cred["id"], {"auth_type": "private_key"})
     text = "".join(getattr(block, "text", "") for block in result.content)
     assert "validation_failed" in text
     assert "取值不合法" in text

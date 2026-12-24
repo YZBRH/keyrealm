@@ -903,6 +903,7 @@ def update_credential(
     group_id: Optional[int] = _UNSET,
     data: Optional[dict] = None,
     auto_verify: bool = False,
+    *, partial_data: bool = False,
 ) -> dict:
     from . import plugin_manager, scheduler
     key = _get_key()
@@ -932,7 +933,8 @@ def update_credential(
 
         # 防御：敏感字段缺失或为空时保留已存明文，避免编辑表单未预填
         # 导致提交空值而覆盖密钥（凭据的敏感字段为空是无意义状态）。
-        merged = dict(data)
+        # MCP 只提交变更字段；界面仍按完整表单替换。
+        merged = {**cred["data_plain"], **data} if partial_data else dict(data)
         if sensitive_keys:
             try:
                 existing_data = decrypt_dict(key, cred["data_encrypted"])

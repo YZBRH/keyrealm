@@ -229,7 +229,7 @@ def _build_mcp_app() -> MCPServer:
         group_id: Optional[int] = None,
         data: Optional[dict] = None,
     ) -> dict:
-        """修改凭据（与界面共用同一份实现，同样会做字段校验）"""
+        """修改凭据（data 仅覆盖提交的字段，合并后按界面规则校验）"""
         denied = _perm_denied("vault_update_credential")
         if denied:
             return denied
@@ -245,7 +245,7 @@ def _build_mcp_app() -> MCPServer:
             kwargs["data"] = data
         if not kwargs:
             return {"ok": False, "error": "没有要修改的内容"}
-        result = _api.update_credential(credential_id, **kwargs)
+        result = _api.update_credential(credential_id, partial_data=True, **kwargs)
         if isinstance(result, dict) and result.get("error"):
             return result
         return {"ok": True, "credential": result}
