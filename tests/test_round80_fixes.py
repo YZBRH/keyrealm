@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import ssl
 import sys
 from contextlib import contextmanager
 from pathlib import Path
@@ -262,6 +263,61 @@ def test_llm_chat_completion_stream_5xx_not_insufficient():
         assert result["ok"] is False, (status, result)
         assert "服务端故障" in result["error"], (status, result)
         assert "欠费" not in result["error"]
+
+
+class _RetryClient:
+    def __init__(self, actions):
+        self.actions = list(actions)
+        self.calls = 0
+
+    def request(self, *args, **kwargs):
+        action = self.actions.pop(0)
+        self.calls += 1
+        if isinstance(action, BaseException):
+            raise action
+        return action
+
+
+def _run_retry(actions):
+    client = _RetryClient(actions)
+    sleeps = []
+    with patch.object(llm_protocols.time, "sleep", sleeps.append):
+        try:
+            value = llm_protocols._request_with_retry(
+                client, "GET", "http://relay.example/v1/models")
+            failure = None
+        except Exception as exc:  # noqa: BLE001
+            value = failure = exc
+    return value, failure, client.calls, sleeps
+
+
+def test_llm_request_with_retry_recovers_transient_connection_error():
+    ok = _httpx_resp(200, '{"data":[]}')
+    for first in (
+        httpx.ConnectError("connect failed"),
+        httpx.ProxyError("proxy failed"),
+        ConnectionResetError("reset"),
+    ):
+        value, failure, calls, sleeps = _run_retry([first, ok])
+        assert failure is None, (type(first).__name__, failure)
+        assert value is ok and calls == 2 and sleeps == [0.4], (
+            type(first).__name__, calls, sleeps)
+
+
+def test_llm_request_with_retry_exhausts_transient_connection_budget():
+    errors = [httpx.ConnectError("connect failed") for _ in range(3)]
+    error, failure, calls, sleeps = _run_retry(errors + [errors[0]])
+    assert failure is error
+    assert calls == 3 and sleeps == [0.4, 0.8], (calls, sleeps)
+
+
+def test_llm_request_with_retry_does_not_retry_tls_certificate_error():
+    cert = ssl.SSLCertVerificationError(1, "certificate verify failed")
+    failure_exc = httpx.ConnectError("connect failed")
+    failure_exc.__cause__ = cert
+    ok = _httpx_resp(200, '{"data":[]}')
+    error, failure, calls, sleeps = _run_retry([failure_exc, ok])
+    assert failure is failure_exc and calls == 1 and sleeps == []
 
 
 def test_llm_business_auth_error_is_per_field():

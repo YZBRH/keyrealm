@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import ssl
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -960,17 +961,49 @@ def quota_chat_probe(base_url: str, api_key: str, protocol: str = "openai",
 # 只重试 5xx：429（限流）与 4xx 重试没有意义，反而加重对端负担。
 _TRANSIENT_STATUS = (500, 502, 503, 504)
 _PROBE_ATTEMPTS = 3
+_RETRYABLE_CONNECTION_ERRORS = (
+    httpx.ConnectError,
+    httpx.ProxyError,
+    httpx.ConnectTimeout,
+    ConnectionResetError,
+)
+
+
+def _is_retryable_connection_error(exc: BaseException) -> bool:
+    """连接阶段失败是否值得有限重试；TLS 证书校验失败重试无意义。"""
+    seen: set[int] = set()
+    retryable = False
+    node: Optional[BaseException] = exc
+    while node is not None and id(node) not in seen:
+        seen.add(id(node))
+        if isinstance(node, ssl.SSLCertVerificationError):
+            return False
+        if isinstance(node, ssl.SSLError) and "CERTIFICATE_VERIFY_FAILED" in str(node):
+            return False
+        if isinstance(node, _RETRYABLE_CONNECTION_ERRORS):
+            retryable = True
+        node = node.__cause__ or node.__context__
+    return retryable
 
 
 def _request_with_retry(client: httpx.Client, method: str, url: str, **kwargs) -> httpx.Response:
-    """发一次请求；上游返回 5xx 时退避重试，最多 ``_PROBE_ATTEMPTS`` 次。"""
-    resp = client.request(method, url, **kwargs)
-    for attempt in range(1, _PROBE_ATTEMPTS):
-        if resp.status_code not in _TRANSIENT_STATUS:
+    """发一次请求；连接阶段瞬时异常或上游 5xx 时退避重试，最多 ``_PROBE_ATTEMPTS`` 次。
+
+    仅用于已缓冲的探针请求；流式请求不经过本函数，避免已收到数据后重放。
+    """
+    for attempt in range(_PROBE_ATTEMPTS):
+        try:
+            resp = client.request(method, url, **kwargs)
+        except Exception as exc:
+            if (attempt == _PROBE_ATTEMPTS - 1
+                    or not _is_retryable_connection_error(exc)):
+                raise
+            time.sleep(0.4 * (attempt + 1))
+            continue
+        if resp.status_code not in _TRANSIENT_STATUS or attempt == _PROBE_ATTEMPTS - 1:
             return resp
-        time.sleep(0.4 * attempt)
-        resp = client.request(method, url, **kwargs)
-    return resp
+        time.sleep(0.4 * (attempt + 1))
+    raise AssertionError("unreachable")
 
 
 def probe_models_response(base_url: str, api_key: str,
