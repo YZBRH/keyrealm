@@ -15,8 +15,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
 import re
 import ssl
+import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -630,21 +634,22 @@ def _model_items(protocol: str, base_url: str, api_key: str, force: bool = False
     key = _cache_key(protocol, base_url, api_key)
     now = time.time()
     if not force:
-        entry = _cache_read().get(key)
-        if isinstance(entry, dict) and now - float(entry.get("ts") or 0) < _MODEL_CACHE_TTL:
+        with _MODEL_CACHE_LOCK:
+            entry = _cache_read().get(key)
+        if entry and now - entry["ts"] < _MODEL_CACHE_TTL:
             items = entry.get("items")
             if isinstance(items, list):
                 return [i for i in items if isinstance(i, dict)]
     items = _fetch_model_items(protocol, base_url, api_key, extra_headers)
     if items:
-        cache = _cache_read()
-        # 顺手清掉 7 天没碰过的条目：缓存键含密钥指纹，换 Key / 换站点后旧条目永远不会再命中，
-        # 不清就会随凭据数量无限累积。
-        stale_cutoff = now - 7 * 86400
-        cache = {k: v for k, v in cache.items()
-                 if isinstance(v, dict) and float(v.get("ts") or 0) >= stale_cutoff}
-        cache[key] = {"ts": now, "items": items}
-        _cache_write(cache)
+        # 网络请求在锁外；写前重读，保留其他线程刚刷新的模型。
+        with _MODEL_CACHE_LOCK:
+            cache = _cache_read()
+            now = time.time()
+            stale_cutoff = now - 7 * 86400
+            cache = {k: v for k, v in cache.items() if v["ts"] >= stale_cutoff}
+            cache[key] = {"ts": now, "items": items}
+            _cache_write(cache)
     return items
 
 
@@ -750,6 +755,7 @@ _STREAM_ONLY_HINT = "only support stream"
 # `.state.json*` 一样排除，不进发布产物。**这份缓存只存模型名/条目，绝不存密钥明文**——
 # 键里用的是密钥的 sha256 前 10 位（不可逆）。
 _MODEL_CACHE_FILE = Path(__file__).resolve().parents[1] / ".model_cache.json"
+_MODEL_CACHE_LOCK = threading.Lock()
 _MODEL_CACHE_TTL = 24 * 3600
 
 
@@ -767,11 +773,27 @@ def _cache_key(protocol: str, base_url: str, api_key: str) -> str:
     return f"{protocol}|{base_url.rstrip('/')}|{fp}|v{_MODEL_CACHE_VERSION}"
 
 
+def _valid_cache_entries(data) -> dict:
+    valid = {}
+    if not isinstance(data, dict):
+        return valid
+    for key, entry in data.items():
+        if not isinstance(entry, dict) or isinstance(entry.get("ts"), bool):
+            continue
+        try:
+            ts = float(entry.get("ts"))
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(ts):
+            valid[key] = {**entry, "ts": ts}
+    return valid
+
+
 def _cache_read() -> dict:
     try:
         with open(_MODEL_CACHE_FILE, encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else {}
+        return _valid_cache_entries(data)
     except Exception:  # noqa: BLE001 - 读不动就当没有缓存
         return {}
 
@@ -780,10 +802,14 @@ def _cache_write(payload: dict) -> None:
     """原子写：先写同目录临时文件再 replace，避免并发下读到半截 JSON（同 `.state.json`）。"""
     try:
         _MODEL_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
-        tmp = Path(str(_MODEL_CACHE_FILE) + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False)
-        tmp.replace(_MODEL_CACHE_FILE)
+        fd, tmp = tempfile.mkstemp(dir=_MODEL_CACHE_FILE.parent,
+                                   prefix=_MODEL_CACHE_FILE.name + ".", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(_valid_cache_entries(payload), f, ensure_ascii=False)
+            os.replace(tmp, _MODEL_CACHE_FILE)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
     except Exception:  # noqa: BLE001 - 缓存写失败不影响主流程
         pass
 

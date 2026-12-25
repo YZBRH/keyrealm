@@ -21,7 +21,7 @@ import time
 from urllib.parse import urlparse
 
 from backend.plugin_sdk import VerifyResult, guarded, make_client, safe_json
-from llm_common import make_quota_probe, plausible_amount
+from llm_common import make_quota_probe, plausible_amount, trim_cache
 from llm_protocols import (
     probe_openai_models,
     chat_completion,
@@ -149,11 +149,9 @@ def _fetch_assets(data: dict):
                 info, available = _parse_balance(payload)
     except Exception:  # noqa: BLE001 - 账务查询失败绝不能影响验证结论
         info, available = None, None
+    now = time.monotonic()
     _asset_cache[cache_key] = (now, info, available)
-    if len(_asset_cache) > 256:
-        for key in [k for k, (ts, _i, _a) in _asset_cache.items()
-                    if now - ts >= ASSET_CACHE_TTL]:
-            _asset_cache.pop(key, None)
+    trim_cache(_asset_cache, now, ASSET_CACHE_TTL)
     return info, available
 
 

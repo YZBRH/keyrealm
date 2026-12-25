@@ -88,11 +88,14 @@ _INSUFFICIENT_BALANCE_HINTS = (
 
 
 def _as_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
     try:
         result = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    return result
+    return result if abs(result) < float("inf") else None
+
 
 
 def _looks_like_html(text: str) -> bool:
@@ -269,6 +272,9 @@ def _account_info(payload: Any) -> dict | None:
     if balance is not None:
         info["balance"] = balance
         info["currency"] = "USD"
+    free_credit = _as_float(user.get("free_credit"))
+    if free_credit is not None:
+        info["免费额度"] = f"{free_credit:.2f} USD"
     email = user.get("email")
     if isinstance(email, str) and email.strip():
         info["email"] = email.strip()
@@ -480,22 +486,32 @@ def _format_user_info(payload: Any) -> str:
         created = key_data.get("created_at")
         if created:
             lines.append(f"创建时间：{created}")
-        expires = key_data.get("expires_at")
-        lines.append(f"过期时间：{expires or '永不过期'}")
+        if "expires_at" in key_data:
+            expires = key_data["expires_at"]
+            if expires is None:
+                lines.append("过期时间：永不过期")
+            elif isinstance(expires, str) and expires.strip():
+                lines.append(f"过期时间：{expires}")
     if user:
         email = user.get("email")
         if email:
-            verified = "已验证" if user.get("email_verified") else "未验证"
-            lines.append(f"邮箱：{email}（{verified}）")
+            verified = user.get("email_verified")
+            suffix = ""
+            if isinstance(verified, bool):
+                suffix = "（已验证）" if verified else "（未验证）"
+            lines.append(f"邮箱：{email}{suffix}")
         balance = _as_float(user.get("balance"))
         if balance is not None:
             lines.append(f"余额：{balance:.2f} USD")
         free_credit = _as_float(user.get("free_credit"))
         if free_credit is not None:
             lines.append(f"免费额度：{free_credit:.2f} USD")
-        disabled = user.get("account_disabled") is True
-        active = user.get("is_active") is not False
-        lines.append(f"账户状态：{'已停用' if disabled or not active else '正常'}")
+        disabled = user.get("account_disabled")
+        active = user.get("is_active")
+        if disabled is True or active is False:
+            lines.append("账户状态：已停用")
+        elif disabled is False or active is True:
+            lines.append("账户状态：正常")
     if not lines:
         return "查询成功，但响应中没有可展示的账户字段"
     return "\n".join(lines)

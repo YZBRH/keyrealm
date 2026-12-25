@@ -59,7 +59,7 @@ def use_client(client):
 def test_manifest_identity_and_quota_hint():
     manifest = json.loads((PLUGIN_PATH.parent / "manifest.json").read_text())
     assert manifest["credential_type"] == "api_firecrawl"
-    assert manifest["version"] == "1.2.0"
+    assert manifest["version"] == "1.2.1"
     api_key = next(f for f in manifest["fields"] if f["key"] == "api_key")
     assert "额度" in api_key["hint"]
 
@@ -210,6 +210,27 @@ def test_verify_reports_v2_credit_usage():
     assert result.account_info["usage_rate"] == 0.58
     assert any(call["method"] == "GET" and call["url"].endswith("/v2/team/credit-usage")
                for call in client.calls)
+
+
+def test_credit_usage_invalid_remaining_falls_back_to_v1():
+    for value in (True, False, "NaN", float("inf"), "-Infinity", 10**400, -1):
+        use_client(FakeClient({
+            "/v2/team/credit-usage": FakeResponse({"data": {"remainingCredits": value}}),
+            "/v1/team/credit-usage": FakeResponse({"data": {
+                "remaining_credits": "0", "plan_credits": "100"}}),
+        }))
+        assert plugin._fetch_credit_usage("https://example.com", "k") == {
+            "balance": 0, "currency": "credits", "usage_rate": 1.0}
+
+
+def test_credit_usage_invalid_plan_preserves_remaining():
+    for value in (True, False, float("nan"), "Infinity", 10**400, 0, "0"):
+        use_client(FakeClient({
+            "/v2/team/credit-usage": FakeResponse({"data": {
+                "remainingCredits": "42.5", "planCredits": value}}),
+        }))
+        assert plugin._fetch_credit_usage("https://example.com", "k") == {
+            "balance": 42.5, "currency": "credits"}
 
 
 def test_unknown_action_and_missing_key():

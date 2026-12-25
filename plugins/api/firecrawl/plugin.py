@@ -59,6 +59,16 @@ def _quota_exhausted(status: int, snippet: str) -> bool:
     return any(marker in lowered for marker in _QUOTA_MARKERS)
 
 
+def _credits(value: object) -> float | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return result if 0 <= result < float("inf") else None
+
+
 def _fetch_credit_usage(base_url: str, api_key: str) -> dict | None:
     """查剩余额度（best-effort，失败返回 None）。
 
@@ -90,18 +100,12 @@ def _fetch_credit_usage(base_url: str, api_key: str) -> dict | None:
             continue
         remaining = data.get("remaining_credits", data.get("remainingCredits"))
         plan = data.get("plan_credits", data.get("planCredits"))
-        try:
-            remaining_f = float(remaining)
-        except (TypeError, ValueError):
-            continue
-        if remaining_f < 0:
+        remaining_f = _credits(remaining)
+        if remaining_f is None:
             continue
         info: dict = {"balance": remaining_f, "currency": "credits"}
-        try:
-            plan_f = float(plan)
-        except (TypeError, ValueError):
-            plan_f = 0.0
-        if plan_f > 0:
+        plan_f = _credits(plan)
+        if plan_f is not None and plan_f > 0:
             used = max(0.0, plan_f - remaining_f)
             info["usage_rate"] = round(min(1.0, used / plan_f), 6)
         return info

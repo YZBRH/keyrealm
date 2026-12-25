@@ -246,6 +246,16 @@ def test_quota_probe_normalizes_base():
     assert captured["base_url"] == "https://host/v1"
 
 
+def test_cache_put_expires_bad_entries_and_caps_fresh_entries():
+    cache = {i: (ts, None) for i, ts in enumerate((0, True, "bad", float("nan"), float("inf"), 10**400))}
+    with patch.object(newapi.time, "monotonic", return_value=100):
+        newapi._cache_put(cache, "first", {}, 60)
+        assert list(cache) == ["first"]
+        for i in range(256):
+            newapi._cache_put(cache, i, {}, 60)
+    assert len(cache) == 256 and "first" not in cache
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

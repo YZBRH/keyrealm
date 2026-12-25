@@ -362,8 +362,33 @@ def test_action_user_info_outputs_balance_without_secret():
         client, lambda: plugin.run_action("user_info", {}, {"api_key": "k-secret"}))
     assert result["ok"] is True, result
     assert "余额：12.50 USD" in result["output"]
+    assert "过期时间：永不过期" in result["output"]
+    assert "账户状态：正常" in result["output"] and "（已验证）" in result["output"]
     assert "作用域：/api/v1/tikhub/user/" in result["output"]
     assert "k-secret" not in result["output"]
+
+
+def test_user_info_only_reports_explicit_states():
+    for fields in ({}, {"is_active": 1, "account_disabled": 0, "email_verified": "false"}):
+        output = plugin._format_user_info({
+            "api_key_data": {"api_key_name": "dev"},
+            "user_data": {"email": "a@b.com", **fields},
+        })
+        assert "过期时间" not in output and "账户状态" not in output
+        assert "邮箱：a@b.com" in output and "验证" not in output
+    for fields in ({"is_active": False}, {"account_disabled": True, "is_active": True}):
+        output = plugin._format_user_info({"user_data": {
+            "email": "a@b.com", "email_verified": False, **fields}})
+        assert "账户状态：已停用" in output and "（未验证）" in output
+
+
+def test_verify_free_credit_separate_from_balance():
+    for value, expected in ((0, "0.00 USD"), ("3.50", "3.50 USD")):
+        result, _ = _verify({"code": 200, "user_data": {"balance": "12.5", "free_credit": value}})
+        assert result.account_info == {"balance": 12.5, "currency": "USD", "免费额度": expected}
+    for value in (None, True, False, "NaN", "Infinity", float("-inf"), 10**400, "bad"):
+        result, _ = _verify({"code": 200, "user_data": {"balance": 12.5, "free_credit": value}})
+        assert result.account_info == {"balance": 12.5, "currency": "USD"}
 
 
 def test_action_user_info_auth_error():

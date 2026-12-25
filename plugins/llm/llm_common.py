@@ -38,6 +38,31 @@ def plausible_amount(value) -> bool:
     return math.isfinite(num) and abs(num) < AMOUNT_LIMIT
 
 
+# ── 小型 TTL 缓存 ────────────────────────────────────────
+
+CACHE_MAX_ENTRIES = 256
+
+
+def trim_cache(cache: dict, now: float, ttl: float,
+               max_entries: int = CACHE_MAX_ENTRIES) -> None:
+    """清理过期条目并在超过硬容量时淘汰最旧条目。
+
+    约定缓存值是 ``(timestamp, ...)`` 元组（timestamp 为 time.monotonic()）。
+    只在写入后调用；时间戳损坏的条目按过期处理，避免坏值卡住淘汰。
+    """
+    fresh = {}
+    for key, entry in cache.copy().items():
+        ts = entry[0] if isinstance(entry, tuple) and entry else None
+        if type(ts) in (int, float) and now - ttl < ts <= now:
+            fresh[key] = ts
+        else:
+            cache.pop(key, None)
+    excess = len(fresh) - max_entries
+    if excess > 0:
+        for key in sorted(fresh, key=fresh.get)[:excess]:
+            cache.pop(key, None)
+
+
 # ── 欠费探测（余额拿不到时的可选项） ─────────────────────
 #
 # 契约：子插件可导出 ``quota_probe(data) -> Optional[dict]``，后端在「验证通过且没拿到

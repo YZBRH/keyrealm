@@ -163,6 +163,17 @@ def test_quota_probe_prefers_plan():
             "account_info": {"chat_probe": "可用"}}
 
 
+def test_invalid_remaining_skips_only_one_window():
+    for bad in (True, False, float("nan"), float("inf"), "-Inf", "bad", 10**400):
+        for interval, weekly, label in ((bad, "65", "周剩余"), ("65", bad, "五小时剩余")):
+            plan = mm._parse_plan(_plan_with({
+                "current_interval_status": 3,
+                "current_interval_remaining_percent": interval,
+                "current_weekly_remaining_percent": weekly,
+            }))
+            assert plan == {"套餐": "MiniMax M Plan Scale", label: "65%"}
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

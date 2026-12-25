@@ -174,6 +174,28 @@ def test_fetch_balance_rejects_bad_responses():
     assert glm._fetch_balance("https://relay.example.com/v1", "sk-test") is None
 
 
+def test_fetch_plan_partial_failure():
+    sub = httpx.Response(200, json={"data": [{"status": "VALID", "productName": "Lite"}]})
+    quota = httpx.Response(200, json={"data": {"limits": [
+        {"type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": "31"}]}})
+    for failure in (TimeoutError(), httpx.Response(503), httpx.Response(200, json=[1])):
+        for responses, expected in [([sub, failure], {"套餐": "Lite"}),
+                                    ([failure, quota], {"套餐": "GLM Coding Plan", "周剩余": "69%"})]:
+            with patch.object(glm, "_plan_cache", {}), patch.object(glm, "make_client") as factory:
+                get = factory.return_value.__enter__.return_value.get
+                get.side_effect = responses
+                assert glm._fetch_plan("https://open.bigmodel.cn", "dummy") == expected
+                assert get.call_count == 2
+
+
+def test_bad_used_percentage_skips_one_window():
+    for bad in (True, False, float("nan"), float("inf"), "-Inf", "bad", 10**400):
+        assert glm._plan_quota_fields({"data": {"limits": [
+            {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": bad},
+            {"type": "TOKENS_LIMIT", "unit": 6, "number": 1, "percentage": "25"},
+        ]}}) == {"周剩余": "75%"}
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

@@ -104,6 +104,14 @@ def test_quota_probe_prefers_assets():
             "account_info": {"chat_probe": "可用"}}
 
 
+def test_asset_cache_capacity():
+    cache = {i: (100 + i / 100, None, None) for i in range(256)}
+    with patch.object(mimo, "_asset_cache", cache), patch.object(mimo.time, "monotonic", return_value=110), \
+            patch.object(mimo, "make_client", return_value=_FakeClient(httpx.Response(503))):
+        mimo._fetch_assets({"api_key": "dummy"})
+    assert len(cache) == 256 and 0 not in cache
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

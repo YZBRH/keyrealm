@@ -35,13 +35,13 @@
 | 百度 AI 开放平台（`api_baidu_ai`） | 1.2.2 | `probe_permissions`（权限枚举）；`list_face_groups`（人脸库分组列表）；`list_face_users`（人脸库成员列表）；`refresh_access_token`（用 AK/SK 换取新 access_token）；`list_models`（模型列表，仅 `bce_v3` 模式） |
 | 字节扣子 Coze（`api_coze`） | 1.1.1 | `workspaces`（查看工作区）；`list_bots`（Bot 列表）；`bot_detail`（Bot 详情） |
 | Dify（`api_dify`） | 1.0.1 | `app_info`（应用信息）；`app_parameters`（应用参数）；`chat`（对话）；`run_workflow`（运行工作流） |
-| Firecrawl（`api_firecrawl`） | 1.2.0 | `scrape`（抓取网页）；`map`（站点地图）；`search`（搜索） |
+| Firecrawl（`api_firecrawl`） | 1.2.1 | `scrape`（抓取网页）；`map`（站点地图）；`search`（搜索） |
 | FOFA（`api_fofa`） | 1.1.0 | `account_info`（账号信息）；`search`（资产搜索） |
 | Google API（`google_api_credentials`） | 1.0.2 | 无操作（原因见「总结」） |
 | Langfuse（`api_langfuse`） | 1.0.1 | `list_projects`（项目列表）；`list_observations`（最近观测数据）；`list_scores`（scores 列表） |
 | 秘塔 AI 搜索（`api_metaso`） | 1.0.3 | `search`（搜索）；`read`（网页解析） |
 | Tavily（`api_tavily`） | 1.2.0 | `search`（执行搜索）；`extract`（网页抽取）；`map`（站点地图） |
-| TikHub（`api_tikhub`） | 1.0.2 | `user_info`（当前用户信息）；`video_detail`（作品详情） |
+| TikHub（`api_tikhub`） | 1.0.3 | `user_info`（当前用户信息）；`video_detail`（作品详情） |
 
 ### 3.2 云服务商（13 个插件 / 61 条操作）
 
@@ -112,13 +112,13 @@
 | 阿里云百炼 DashScope（`llm_dashscope`） | 1.1.9 | `chat`（简单对话） |
 | DeepSeek（`llm_deepseek`） | 1.0.10 | `chat`（简单对话） |
 | Google Gemini（`llm_gemini`） | 1.1.11 | `chat`（简单对话） |
-| 智谱 GLM（`llm_glm`） | 1.3.11 | `chat`（简单对话） |
+| 智谱 GLM（`llm_glm`） | 1.3.12 | `chat`（简单对话） |
 | 华为云 ModelArts MaaS（`llm_huawei_maas`） | 1.0.9 | `chat`（简单对话） |
 | LiteLLM API（`llm_litellm`） | 1.0.10 | `chat`（简单对话） |
-| 小米 MiMo（`llm_mimo`） | 1.1.9 | `chat`（简单对话） |
-| MiniMax（`llm_minimax`） | 1.1.10 | `chat`（简单对话） |
+| 小米 MiMo（`llm_mimo`） | 1.1.10 | `chat`（简单对话） |
+| MiniMax（`llm_minimax`） | 1.1.11 | `chat`（简单对话） |
 | 月之暗面 Moonshot（`llm_moonshot`） | 1.1.1 | `chat`（简单对话）；Kimi Coding：`account_info`（获取账号信息） |
-| New API（`llm_newapi`） | 1.1.9 | `chat`（简单对话） |
+| New API（`llm_newapi`） | 1.1.10 | `chat`（简单对话） |
 | NVIDIA NIM（`llm_nvidia`） | 1.1.9 | `chat`（简单对话） |
 | OpenAI（`llm_openai`） | 1.0.14 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
 | OpenCode Console（`llm_opencode`） | 1.0.0 | `chat`（简单对话） |
@@ -185,7 +185,7 @@
 - **操作**：`list_projects`（`/api/public/projects`）、`list_observations`（`/api/public/v2/observations`）、`list_scores`（`/api/public/v3/scores`），全部只读。
 - **测试情况**：离线单测 `tests/test_langfuse_plugin.py`（约 27 项）。live 实测：真实 pk/sk 判 valid（项目 `customer-service-test`），三个操作均返回 200；错误 Secret Key live 判 invalid（HTTP 401）。
 
-### 4.3 TikHub（`api_tikhub` 1.0.2）
+### 4.3 TikHub（`api_tikhub` 1.0.3）
 
 - **字段**：`base_url`（url，默认 `https://api.tikhub.io`）；`api_key`（password，必填，sensitive）；`notes`。
 - **验证端点**：`GET /api/v1/tikhub/user/get_user_info`，请求头 `Authorization: Bearer <api_key>`。

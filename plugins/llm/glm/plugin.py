@@ -23,11 +23,12 @@ GLM 有 `/models`（无鉴权访问返回 401，说明端点存在），但 **ch
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from urllib.parse import urlparse
 
 from backend.plugin_sdk import VerifyResult, guarded, make_client, safe_json
-from llm_common import make_quota_probe, plausible_amount
+from llm_common import make_quota_probe, plausible_amount, trim_cache
 from llm_protocols import (
     chat_completion,
     chat_completion_stream,
@@ -172,11 +173,13 @@ def _plan_quota_fields(quota_payload) -> dict:
         if not isinstance(item, dict) or item.get("type") != "TOKENS_LIMIT":
             continue
         pct = item.get("percentage")
-        if pct is None:
+        if pct is None or isinstance(pct, bool):
             continue
         try:
             used = float(pct)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if not math.isfinite(used):
             continue
         remaining = max(0, min(100, round(100 - used)))
         unit, number = item.get("unit"), item.get("number")
@@ -231,21 +234,26 @@ def _fetch_plan(base_url: str, api_key: str) -> dict | None:
     hit = _plan_cache.get(cache_key)
     if hit and now - hit[0] < PLAN_CACHE_TTL:
         return hit[1]
+
+    def _get(client, path):
+        try:
+            resp = client.get(origin + path, headers={"Authorization": f"Bearer {api_key}"})
+            payload = safe_json(resp) if resp.status_code == 200 else None
+            return payload if isinstance(payload, dict) else None
+        except Exception:  # noqa: BLE001 - 单个接口失败不影响另一个
+            return None
+
     plan = None
     try:
-        headers = {"Authorization": f"Bearer {api_key}"}
         with make_client() as client:
-            sub_resp = client.get(origin + PLAN_SUBSCRIPTION_PATH, headers=headers)
-            quota_resp = client.get(origin + PLAN_QUOTA_PATH, headers=headers)
-        sub_payload = safe_json(sub_resp) if sub_resp.status_code == 200 else None
-        quota_payload = safe_json(quota_resp) if quota_resp.status_code == 200 else None
+            sub_payload = _get(client, PLAN_SUBSCRIPTION_PATH)
+            quota_payload = _get(client, PLAN_QUOTA_PATH)
         plan = _parse_plan(sub_payload, quota_payload)
     except Exception:  # noqa: BLE001 - 套餐查询失败绝不能影响验证结论
         plan = None
+    now = time.monotonic()
     _plan_cache[cache_key] = (now, plan)
-    if len(_plan_cache) > 256:
-        for key in [k for k, (ts, _v) in _plan_cache.items() if now - ts >= PLAN_CACHE_TTL]:
-            _plan_cache.pop(key, None)
+    trim_cache(_plan_cache, now, PLAN_CACHE_TTL)
     return plan
 
 

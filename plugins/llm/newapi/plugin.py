@@ -37,7 +37,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 
 from backend.plugin_sdk import VerifyResult, guarded, make_client, safe_json
-from llm_common import make_quota_probe, plausible_amount
+from llm_common import make_quota_probe, plausible_amount, trim_cache
 from llm_protocols import (
     probe_openai_models,
     chat_completion,
@@ -137,9 +137,7 @@ def _cache_get(cache: dict, key, ttl: float):
 def _cache_put(cache: dict, key, value, ttl: float) -> None:
     now = time.monotonic()
     cache[key] = (now, value)
-    if len(cache) > 256:
-        for old_key in [k for k, (ts, _v) in cache.items() if now - ts >= ttl]:
-            cache.pop(old_key, None)
+    trim_cache(cache, now, ttl)
 
 
 # ── Key 信息（/api/usage/token/）──────────────────────────

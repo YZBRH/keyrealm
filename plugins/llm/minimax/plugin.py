@@ -8,11 +8,12 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import time
 from urllib.parse import urlparse
 
 from backend.plugin_sdk import VerifyResult, guarded, log, make_client, safe_json
-from llm_common import make_quota_probe
+from llm_common import make_quota_probe, trim_cache
 from llm_protocols import probe_openai_models, chat_completion, fetch_models, chat_completion_stream, resolve_chat_model
 
 NAME = "MiniMax"
@@ -90,12 +91,14 @@ def _parse_plan(payload) -> dict | None:
     for key, label in (("current_interval_remaining_percent", "五小时剩余"),
                        ("current_weekly_remaining_percent", "周剩余")):
         value = row.get(key)
-        if value is None:
+        if value is None or isinstance(value, bool):
             continue
         try:
-            info[label] = f"{max(0, min(100, round(float(value))))}%"
-        except (TypeError, ValueError):
+            remaining = float(value)
+        except (TypeError, ValueError, OverflowError):
             continue
+        if math.isfinite(remaining):
+            info[label] = f"{max(0, min(100, round(remaining)))}%"
     return info if len(info) > 1 else None
 
 
@@ -119,11 +122,9 @@ def _fetch_plan(data: dict) -> dict | None:
             plan = _parse_plan(safe_json(resp))
     except Exception:  # noqa: BLE001 - 套餐查询失败绝不能影响验证结论
         plan = None
+    now = time.monotonic()
     _plan_cache[cache_key] = (now, plan)
-    if len(_plan_cache) > 256:
-        for key in [k for k, (ts, _v) in _plan_cache.items()
-                    if now - ts >= PLAN_CACHE_TTL]:
-            _plan_cache.pop(key, None)
+    trim_cache(_plan_cache, now, PLAN_CACHE_TTL)
     return plan
 
 
