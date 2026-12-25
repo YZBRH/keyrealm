@@ -2889,7 +2889,12 @@ onMounted(async () => {
             </template>
 
             <template v-else-if="col.key === 'extra'" #default="{ row }">
-              <span class="text-muted cell-ellipsis" :title="extraLines(row).join('\n')">
+              <!-- 附加信息按字段逐行展示，至少容纳 4 行，避免 Kimi 等 4 字段被默认档位截断 -->
+              <span
+                class="text-muted cell-ellipsis"
+                :title="extraLines(row).join('\n')"
+                :style="{ '--cred-row-lines': Math.max(rowLines + 1, 4) }"
+              >
                 <span v-for="(line, index) in extraLines(row)" :key="index" class="extra-line">{{ line }}</span>
                 <template v-if="!extraLines(row).length">—</template>
               </span>

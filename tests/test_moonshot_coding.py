@@ -26,8 +26,17 @@ def verify(*responses, data=DATA, status='valid'):
 
 
 def test_coding_summary_order():
-    usage = {'limit_month_code': {'used_ratio': .0694}, 'limit_month_total': {'used_ratio': .0826},
-             'limit_5h': {'used_ratio': .0001, 'reset_time': '12:00'}}
+    # 真实 /coding/v1/usages 形态：额度在 usages 下，同时带 limits/usage；
+    # 5h 以 usages.limit_5h 的 used_ratio 为准，不被 limits 的整数计数覆盖。
+    usage = {
+        'usage': {'limit': '100', 'remaining': '100', 'resetTime': '2026-12-26T09:09:53Z'},
+        'limits': [{'detail': {'limit': '100', 'used': '0', 'remaining': '100'}}],
+        'usages': {
+            'limit_5h': {'used_ratio': 0.0001, 'reset_time': '2026-12-25T21:09:53Z'},
+            'limit_month_total': {'used_ratio': 0.0826},
+            'limit_month_code': {'used_ratio': 0.0694},
+        },
+    }
     me = {'user_level_name': 'Allegro', 'user_level': 27, 'nickname': 'private'}
     info, urls = verify(httpx.Response(200, json=usage), httpx.Response(200, json=me))
     assert urls == [URL + '/usages', URL + '/me']
@@ -35,12 +44,32 @@ def test_coding_summary_order():
                                   ('月度总剩余', '91.74%'), ('月度代码剩余', '93.06%')]
 
 
-def test_partial_and_empty():
+def test_flat_and_legacy_shapes():
+    # 早期顶层扁平结构继续兼容
+    flat = {'limit_5h': {'used_ratio': 0}, 'limit_month_total': {'used_ratio': 0.5},
+            'limit_month_code': {'used_ratio': 1}}
+    info, _ = verify(httpx.Response(200, json=flat), httpx.Response(200, json={}))
+    assert list(info.items()) == [('五小时剩余', '100%'), ('月度总剩余', '50%'),
+                                  ('月度代码剩余', '0%')]
+    # 旧套餐只有 limits[].detail 时兜底；无效条目被跳过
+    legacy = {'limits': [{'detail': {'limit': '0', 'remaining': '0'}},
+                         {'detail': {'limit': '200', 'remaining': '150'}}]}
+    info, _ = verify(httpx.Response(200, json=legacy), httpx.Response(200, json={}))
+    assert info == {'五小时剩余': '75%'}
+
+
+def test_partial_empty_and_invalid_ratios():
     assert not verify(httpx.Response(200, json={}), httpx.Response(200, json={}))[0]
     assert verify(TimeoutError(), httpx.Response(200, json={'user_level': 0}))[0] == {'套餐/等级': 'Lv.0'}
-    usage = {'limit_month_code': {'used_ratio': 1}, 'limit_5h': {'used_ratio': 0},
-             'limit_month_total': {'used_ratio': 'NaN'}}
-    assert verify(httpx.Response(200, json=usage), httpx.Response(403))[0] == {
+    bad = {'usages': {
+        'limit_5h': {'used_ratio': True},
+        'limit_month_total': {'used_ratio': 'NaN'},
+        'limit_month_code': {'used_ratio': 65},
+    }}
+    assert not verify(httpx.Response(200, json=bad), httpx.Response(403))[0]
+    valid = {'usages': {'limit_5h': {'used_ratio': 0}, 'limit_month_code': {'used_ratio': 1}},
+             'limits': [{'detail': {'limit': '100', 'remaining': '50'}}]}
+    assert verify(httpx.Response(200, json=valid), httpx.Response(200, json={}))[0] == {
         '五小时剩余': '100%', '月度代码剩余': '0%'}
     assert not verify(status='invalid')[1]
 

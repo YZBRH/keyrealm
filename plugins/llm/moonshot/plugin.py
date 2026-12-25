@@ -6,6 +6,7 @@ OpenAI 协议探针 + 官方余额接口；Kimi Coding 改查套餐与额度窗�
 """
 from __future__ import annotations
 
+import math
 from typing import Optional
 
 from backend.plugin_sdk import VerifyResult, guarded, make_client, safe_json
@@ -26,8 +27,7 @@ BALANCE_URL = "https://api.moonshot.cn/v1/users/me/balance"
 
 
 CODING_URL = "https://api.kimi.com/coding/v1"
-_WINDOWS = (
-    ("limit_5h", "五小时剩余"),
+_MONTH_WINDOWS = (
     ("limit_month_total", "月度总剩余"),
     ("limit_month_code", "月度代码剩余"),
 )
@@ -55,23 +55,73 @@ def _field(value, api_key: str) -> str:
     return "" if api_key in text else text
 
 
-def _coding_info(me: dict, usages: dict, api_key: str) -> dict:
+def _used_ratio(window) -> Optional[float]:
+    """取窗口的 used_ratio（0–1）；缺失、bool、非有限值或越界都视为无效。"""
+    if not isinstance(window, dict) or isinstance(window.get("used_ratio"), bool):
+        return None
+    try:
+        ratio = float(window.get("used_ratio"))
+    except (ValueError, TypeError, OverflowError):
+        return None
+    if not math.isfinite(ratio) or not 0 <= ratio <= 1:
+        return None
+    return ratio
+
+
+def _window_ratio(payload: dict, key: str) -> Optional[float]:
+    """Kimi 实际响应把窗口放在 usages 下；同时兼容早期的顶层扁平形态。"""
+    nested = payload.get("usages")
+    if isinstance(nested, dict):
+        ratio = _used_ratio(nested.get(key))
+        if ratio is not None:
+            return ratio
+    return _used_ratio(payload.get(key))
+
+
+def _legacy_ratio(payload: dict) -> Optional[float]:
+    """旧套餐的 limits[].detail.{limit,remaining} 兜底（仅用于五小时窗口）。"""
+    limits = payload.get("limits")
+    if not isinstance(limits, list):
+        return None
+    for item in limits:
+        detail = item.get("detail") if isinstance(item, dict) else None
+        if not isinstance(detail, dict):
+            continue
+        limit, remaining = detail.get("limit"), detail.get("remaining")
+        if isinstance(limit, bool) or isinstance(remaining, bool):
+            continue
+        try:
+            limit, remaining = float(limit), float(remaining)
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if (not math.isfinite(limit) or not math.isfinite(remaining)
+                or limit <= 0 or remaining < 0 or remaining > limit):
+            continue
+        return (limit - remaining) / limit
+    return None
+
+
+def _remaining_pct(ratio: float) -> str:
+    """used_ratio → 剩余百分比，最多两位小数并去掉无意义的尾零。"""
+    value = max(0.0, min(100.0, (1 - ratio) * 100))
+    return f"{value:.2f}".rstrip("0").rstrip(".") + "%"
+
+
+def _coding_info(me: dict, payload: dict, api_key: str) -> dict:
     info = {}
     name = _field(me.get("user_level_name"), api_key)
     level = _field(me.get("user_level"), api_key)
     if name or level:
         info["套餐/等级"] = f"{name}（Lv.{level}）" if name and level else name or f"Lv.{level}"
-    for key, label in _WINDOWS:
-        window = usages.get(key)
-        if not isinstance(window, dict) or isinstance(window.get("used_ratio"), bool):
-            continue
-        try:
-            ratio = float(window.get("used_ratio"))
-        except (ValueError, TypeError, OverflowError):
-            continue
-        if not 0 <= ratio <= 1:
-            continue
-        info[label] = f"{100 - ratio * 100:.2f}".rstrip("0").rstrip(".") + "%"
+    ratio_5h = _window_ratio(payload, "limit_5h")
+    if ratio_5h is None:
+        ratio_5h = _legacy_ratio(payload)
+    if ratio_5h is not None:
+        info["五小时剩余"] = _remaining_pct(ratio_5h)
+    for key, label in _MONTH_WINDOWS:
+        ratio = _window_ratio(payload, key)
+        if ratio is not None:
+            info[label] = _remaining_pct(ratio)
     return info
 
 
