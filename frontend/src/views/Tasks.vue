@@ -20,6 +20,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowLeft, ArrowRight, Delete, Edit, Plus, Refresh, Timer, VideoPlay } from '@element-plus/icons-vue'
 
 import { api, EVENTS } from '@/api'
+import { createTaskSync, upsertTask } from '@/utils/taskSync'
 import CredentialTreePicker from '@/components/CredentialTreePicker.vue'
 import { useVaultStore } from '@/stores/vault'
 import { formatDateTime, formatRelative } from '@/utils/format'
@@ -111,48 +112,13 @@ function resultLine(task) {
   return task.error || task.output || (task.status === 'interrupted' ? task.text : '') || ''
 }
 
-async function load() {
-  loading.value = true
-  try {
-    const list = await api.listTasks()
-    tasks.value = Array.isArray(list) ? list : []
-  } catch (err) {
-    ElMessage.error(err.message || '加载任务失败')
-  } finally {
-    loading.value = false
-  }
-}
-
-/**
- * 把一条任务快照落到列表里。
- *
- * 已存在就整行替换（后端推的是最新快照，字段齐全）；新任务（本页没见过的）按后端的
- * 排序规则插入，保证「进行中在前」这个不变量不被破坏。
- */
-function applySnapshot(snapshot) {
-  if (!snapshot || !snapshot.id) return false
-  const list = tasks.value
-  const index = list.findIndex((t) => t.id === snapshot.id)
-  if (index >= 0) {
-    list[index] = snapshot
-    return true
-  }
-  if (snapshot.status === 'running') {
-    list.unshift(snapshot)
-  } else {
-    // 已结束的新记录（本页错过了它的进行中阶段）：插到「最后一条进行中任务」之后。
-    const firstFinished = list.findIndex((t) => t.status !== 'running')
-    if (firstFinished < 0) list.push(snapshot)
-    else list.splice(firstFinished, 0, snapshot)
-  }
-  return true
-}
-
-function onTasksEvent(event) {
-  const snapshot = event && event.detail
-  // 拿不到快照（后端结构变了等）就整表兜底，宁可多拉一次也别让列表卡在旧状态。
-  if (!applySnapshot(snapshot)) load()
-}
+const { refresh: load, onEvent: onTasksEvent } = createTaskSync({
+  fetchList: () => api.listTasks(),
+  replace: list => { tasks.value = list },
+  apply: snapshot => upsertTask(tasks.value, snapshot),
+  setLoading: value => { loading.value = value },
+  onError: err => ElMessage.error(err.message || '加载任务失败'),
+})
 
 async function cancelTask(task) {
   try {

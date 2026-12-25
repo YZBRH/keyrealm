@@ -21,6 +21,7 @@ import {
 } from '@element-plus/icons-vue'
 
 import { api, EVENTS } from '@/api'
+import { createTaskSync, updateRunningIds } from '@/utils/taskSync'
 import { prefetchRoute } from '@/router/prefetch'
 import { useAppStore } from '@/stores/app'
 import { useVaultStore } from '@/stores/vault'
@@ -162,50 +163,19 @@ async function resetNavOrder() {
 
 const activePath = computed(() => route.path)
 
-/* ── 后台任务角标 ───────────────────────────────────────
- * 侧栏上要能一眼看到「还有几个任务在跑」，所以这里自己维护一个计数。
- * 关键是**别每次进度推送都拉全量**：进度事件一秒可能好几条，拉全量会白打后端。
- * 于是记一份「任务 id → 状态」，靠快照的前后对比算出增减：
- * 状态从非进行中变成进行中 → +1，反之 → -1，其余（同一状态内的进度刷新）不动。
- * 拿不准的场合（拿到还没见过的任务）只影响增量，不影响准确性——计数与 id 表始终一致。
- */
-const runningCount = ref(0)
-const taskStatusById = new Map()
-
-function applyTaskCountSnapshot(snapshot) {
-  if (!snapshot || !snapshot.id) return
-  const wasRunning = taskStatusById.get(snapshot.id) === 'running'
-  const isRunning = snapshot.status === 'running'
-  taskStatusById.set(snapshot.id, snapshot.status)
-  if (isRunning && !wasRunning) runningCount.value += 1
-  else if (!isRunning && wasRunning) runningCount.value = Math.max(0, runningCount.value - 1)
-}
-
-/** 整表重算（首次进入、以及事件给的快照用不上时的兜底）。 */
-async function refreshTaskCount() {
-  try {
-    const list = await api.listTasks()
-    taskStatusById.clear()
-    let count = 0
-    for (const task of Array.isArray(list) ? list : []) {
-      if (!task || !task.id) continue
-      taskStatusById.set(task.id, task.status)
-      if (task.status === 'running') count += 1
-    }
-    runningCount.value = count
-  } catch {
-    // 未解锁 / 后端未就绪时静默：角标只是提示，不该弹错误打扰用户。
-  }
-}
-
-function onTasksChanged(event) {
-  const snapshot = event && event.detail
-  if (!snapshot || !snapshot.id) {
-    refreshTaskCount()
-    return
-  }
-  applyTaskCountSnapshot(snapshot)
-}
+// 角标只保留进行中任务的 ID，重复推送不重复计数。
+const runningIds = ref(new Set())
+const runningCount = computed(() => runningIds.value.size)
+const { refresh: refreshTaskCount, onEvent: onTasksChanged } = createTaskSync({
+  fetchList: () => api.listTasks(),
+  replace(list) {
+    const ids = new Set()
+    for (const task of list) updateRunningIds(ids, task)
+    runningIds.value = ids
+  },
+  apply: snapshot => updateRunningIds(runningIds.value, snapshot),
+  // 未解锁 / 后端未就绪时静默，保留原角标。
+})
 
 // 侧栏品牌旁的版本号（取 get_version 的 version，形如 1.4.1）
 const appVersion = ref('')
