@@ -590,12 +590,10 @@ def _sync_plugins(*, load_modules: bool = True):
             _log.error("插件加载失败 %s (%s): %s", plugin_dir, ct, e)
 
     db.commit()          # 批量 upsert 一次提交；逐插件 commit 会让启动多花数百毫秒
-    for record in db.list_plugins():
-        ct = record["credential_type"]
-        if ct in found:
-            continue
+    removed = [r["credential_type"] for r in db.list_plugins() if r["credential_type"] not in found]
+    db.delete_plugin_records(removed)
+    for ct in removed:
         _unload_plugin(ct)
-        db.delete_plugin_record(ct)
         _log.info("插件已移除（目录不存在）: %s", ct)
 
     # 目录都没了，状态文件里对应的键也该清掉，否则会无限累积

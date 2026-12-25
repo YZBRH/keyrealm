@@ -107,7 +107,7 @@ async function runAutoRefresh() {
   autoInFlight = true
   try {
     const jobs = [loadLogs({ silent: true })]
-    if (mcpCardMounted.value) jobs.push(loadMcpLogs({ silent: true }))
+    if (mcpCardMounted.value && !mcpInFlight) jobs.push(loadMcpLogs({ silent: true }))
     await Promise.all(jobs)
   } finally {
     autoInFlight = false
@@ -262,9 +262,19 @@ const mcpLogsLoading = ref(false)
 const mcpLogSearch = ref('')
 const mcpLogLimit = ref(50)
 // 展开行按 id 懒取完整参数/结果；列表接口只返回 200 字符预览
+const MCP_DETAIL_LIMIT = 200
 const mcpDetails = new Map()
+let detailGeneration = 0
+
+function cacheMcpDetail(id, entry) {
+  mcpDetails.delete(id) // 重新获取的明细移到队尾
+  mcpDetails.set(id, entry)
+  if (mcpDetails.size > MCP_DETAIL_LIMIT) mcpDetails.delete(mcpDetails.keys().next().value)
+}
+
 // 上次成功拉取 MCP 审计的时间：这张表行数多、重渲染很贵，切页回来不必每次都重拉
-let lastMcpLoadedAt = 0
+let lastMcpLoadedAt = null
+let mcpInFlight = false
 // 切页后的延迟刷新句柄：先让路由完成一帧，再做数据/重渲染，避免切页瞬间卡住
 let activateRaf = 0
 // MCP 审计卡片在首屏下方：滚动到附近才挂载（el-table 首次挂载与 50 行渲染都很贵），
@@ -273,8 +283,15 @@ const mcpCardMounted = ref(false)
 const mcpSentinel = ref(null)
 let mcpObserver = null
 
+function loadMcpIfStale() {
+  if (!mcpCardMounted.value || mcpInFlight) return
+  if (lastMcpLoadedAt !== null && Date.now() - lastMcpLoadedAt < 30000) return
+  return loadMcpLogs()
+}
+
 async function loadMcpLogs({ silent = false } = {}) {
   const seq = ++mcpLoadSeq
+  mcpInFlight = true
   if (!silent) mcpLogsLoading.value = true
   try {
     const result = await api.getMcpOperationLogs(mcpLogLimit.value, mcpLogSearch.value.trim())
@@ -288,7 +305,10 @@ async function loadMcpLogs({ silent = false } = {}) {
   } catch (err) {
     if (!silent && seq === mcpLoadSeq) ElMessage.error(err.message || '加载 MCP 操作日志失败')
   } finally {
-    if (!silent && seq === mcpLoadSeq) mcpLogsLoading.value = false
+    if (seq === mcpLoadSeq) {
+      mcpInFlight = false
+      mcpLogsLoading.value = false
+    }
   }
 }
 
@@ -296,10 +316,12 @@ async function onMcpExpandChange(row, expandedRows) {
   if (!Array.isArray(expandedRows) || !expandedRows.includes(row)) return
   if (row.detail || row.detailLoading) return
   row.detailLoading = true
+  const generation = detailGeneration
   try {
     const result = await api.getMcpOperationLog(row.id)
+    if (generation !== detailGeneration) return
     if (result.ok === false) throw new Error(result.message || '加载日志明细失败')
-    mcpDetails.set(row.id, result.entry)
+    cacheMcpDetail(row.id, result.entry)
     row.detail = result.entry
     // 自动刷新可能已把列表换成新行对象，同步补上明细
     const current = mcpLogs.value.find((item) => item.id === row.id)
@@ -326,7 +348,10 @@ async function clearMcpLogs() {
   }
   try {
     await api.clearMcpOperationLogs()
+    detailGeneration++
     mcpDetails.clear()
+    mcpLogs.value = []
+    lastMcpLoadedAt = null
     ElMessage.success('MCP 操作日志已清空')
     await loadMcpLogs()
   } catch (err) {
@@ -382,13 +407,13 @@ onMounted(() => {
       mcpCardMounted.value = true
       mcpObserver?.disconnect()
       mcpObserver = null
-      if (!mcpLogs.value.length || Date.now() - lastMcpLoadedAt > 30000) loadMcpLogs()
+      loadMcpIfStale()
     }, { rootMargin: '240px 0px' })
     mcpObserver.observe(mcpSentinel.value)
   } else {
     // 不支持 IntersectionObserver 的环境：退回立即挂载
     mcpCardMounted.value = true
-    loadMcpLogs()
+    loadMcpIfStale()
   }
 })
 
@@ -403,9 +428,7 @@ onActivated(() => {
     if (!pageActive) return
     loadLogs()
     // MCP 审计表只在卡片已挂载且数据超过 30 秒时重拉；「刷新」按钮随时可用。
-    if (mcpCardMounted.value && (!mcpLogs.value.length || Date.now() - lastMcpLoadedAt > 30000)) {
-      loadMcpLogs()
-    }
+    loadMcpIfStale()
   })
 })
 

@@ -206,25 +206,40 @@ function taskPercent(task) {
 // keep-alive 下页面只是移出文档；非激活时不刷新、不跑时钟与粒子动画
 const pageActive = ref(false)
 
+let inFlight = false
+let pendingSilent = null // null 无待处理请求；手动刷新优先于静默刷新
+
 async function load(silent = false) {
-  if (silent && (!pageActive.value || document.hidden)) return
+  if (!pageActive.value || (silent && document.hidden)) return
+  clearTimeout(reloadTimer)
+  if (inFlight) {
+    pendingSilent = silent && pendingSilent !== false
+    return
+  }
+  inFlight = true
   if (silent) refreshing.value = true
   else loading.value = true
   try {
     const data = await api.getDashboardOverview()
+    if (!pageActive.value || pendingSilent !== null) return
     overview.value = data || null
     error.value = ''
   } catch (err) {
-    error.value = err.message || '加载仪表盘失败'
+    if (pageActive.value && pendingSilent === null) error.value = err.message || '加载仪表盘失败'
   } finally {
+    inFlight = false
     loading.value = false
     refreshing.value = false
+    const next = pendingSilent
+    pendingSilent = null
+    if (next !== null && pageActive.value) await load(next)
   }
 }
 
 function scheduleReload() {
   // 后台标签页里的事件不做去抖排队：等恢复可见时统一刷新一次即可。
   if (!pageActive.value || document.hidden) return
+  if (inFlight) return load(true)
   clearTimeout(reloadTimer)
   reloadTimer = setTimeout(() => load(true), 700)
 }
@@ -306,11 +321,6 @@ function stopClock() {
   }
 }
 
-function refreshNow() {
-  if (loading.value || refreshing.value) return
-  load(true)
-}
-
 /**
  * 窗口隐藏（最小化到托盘 / 切后台）时停表并清掉待执行的刷新；
  * 恢复可见时立刻取一次最新快照，再恢复时钟。这样后台不空转、回前台数据又是新的。
@@ -319,11 +329,12 @@ function onVisibilityChange() {
   clearTimeout(reloadTimer)
   reloadTimer = null
   if (document.hidden || !pageActive.value) {
+    pendingSilent = null
     stopClock()
     return
   }
   startClock()
-  refreshNow()
+  load(true)
 }
 
 onMounted(() => {
@@ -348,6 +359,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   pageActive.value = false
+  pendingSilent = null
   stopClock()
   clearTimeout(reloadTimer)
   reloadTimer = null
@@ -355,6 +367,7 @@ onDeactivated(() => {
 
 onBeforeUnmount(() => {
   pageActive.value = false
+  pendingSilent = null
   stopClock()
   document.removeEventListener('visibilitychange', onVisibilityChange)
   clearTimeout(reloadTimer)

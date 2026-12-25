@@ -808,9 +808,16 @@ def commit() -> None:
 
 
 def delete_plugin_record(credential_type: str):
+    delete_plugin_records([credential_type])
+
+
+def delete_plugin_records(credential_types: list[str]):
+    if not credential_types:
+        return
+    marks = ",".join("?" for _ in credential_types)
     with _lock:
         conn = get_conn()
-        conn.execute("DELETE FROM plugins WHERE credential_type=?", (credential_type,))
+        conn.execute(f"DELETE FROM plugins WHERE credential_type IN ({marks})", credential_types)
         conn.commit()
 
 
