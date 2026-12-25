@@ -1,5 +1,6 @@
 """MCP 操作审计：落库、参数脱敏、工具包装。"""
 import asyncio
+import json
 import shutil
 import sys
 import tempfile
@@ -241,6 +242,15 @@ def test_list_tools_skip_duplicated_structured_output():
     result = asyncio.run(call())
     assert result.structured_content is None
     assert len(result.content) > 0
+
+
+def test_large_params_fit_limit():
+    db.clear_mcp_operation_logs()
+    mcp_audit.record("vault_create_group", {"description": "a" * 6100}, duration_ms=1)
+    row = db.list_mcp_operation_logs()[0]
+    params = db.get_mcp_operation_log(row["id"])["params"]
+    assert len(params) <= 6000
+    assert json.loads(params)["preview"].endswith("…")
 
 
 def test_large_list_result_capped_before_redaction():

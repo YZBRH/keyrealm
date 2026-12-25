@@ -187,7 +187,14 @@ def record(tool: str, params: dict, result: Any = None,
             message = message[:_MESSAGE_LIMIT - 1] + "…"
         text = json.dumps(safe_params, ensure_ascii=False, default=str, sort_keys=True)
         if len(text) > _PARAMS_LIMIT:
-            text = text[:_PARAMS_LIMIT - 1] + "…}"
+            # 截断已脱敏文本，重新编码预览，避免切断 JSON 转义或嵌套结构。
+            preview = text[:_PARAMS_LIMIT]
+            while True:
+                text = json.dumps({"preview": preview + "…"}, ensure_ascii=False)
+                excess = len(text) - _PARAMS_LIMIT
+                if excess <= 0:
+                    break
+                preview = preview[:-excess]
         result_text = ""
         if safe_result is not None:
             result_text = json.dumps(safe_result, ensure_ascii=False, default=str,

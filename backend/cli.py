@@ -919,6 +919,13 @@ def cmd_import(args) -> int:
     }
     human = (f"导入完成：新增 {payload['imported']} 条，重复跳过 "
              f"{payload['skipped_duplicate']} 条，失败 {payload['failed_count']} 条")
+    if res.get("log_error"):
+        payload["log_error"] = res["log_error"]
+        human += f"；{res['log_error']}"
+    if res.get("skipped_schedules"):
+        payload["skipped_schedules"] = res["skipped_schedules"]
+        payload["schedule_warnings"] = res["schedule_warnings"]
+        human += f"；跳过 {res['skipped_schedules']} 个定时计划"
     _emit(args, payload, human)
     return 0 if res.get("ok") else 1
 

@@ -315,6 +315,7 @@ def build_backup(
         if selected is not None and cred_id not in selected:
             continue
         entry: dict[str, Any] = {
+            "source_id": cred_id,
             "name": name,
             "credential_type": credential_type,
             "group": groups.get(group_id),
@@ -349,7 +350,8 @@ def build_backup(
         }
     if scope == "all":
         doc["groups"] = [
-            {"name": g["name"], "description": g.get("description", ""), "color": g.get("color", "#409EFF")}
+            {"source_id": g["id"], "name": g["name"],
+             "description": g.get("description", ""), "color": g.get("color", "#409EFF")}
             for g in group_rows
         ]
         # **全部设置**（除结构版本与上面归入 vault 的两项）——新增设置项会自动跟着走
@@ -378,6 +380,7 @@ def build_backup(
 def _schedule_doc(s: dict) -> dict:
     """定时计划的可搬运表示（**不带** last_run_at / next_run_at——那两个是运行态派生值）。"""
     return {
+        "source_id": s.get("id"),
         "name": s.get("name"),
         "trigger_type": s.get("trigger_type"),
         "trigger_args": s.get("trigger_args") or {},
@@ -397,20 +400,26 @@ _INSERT_CREDENTIAL_SQL = """INSERT INTO credentials
 _FLUSH_CHUNK = 1000
 
 
-def _flush_credentials(pending: list[tuple]) -> None:
+def _flush_credentials(pending: list[tuple], refs: list[dict]) -> None:
     """把累积的待插入行（单个事务）写入，随后清空列表。"""
     if not pending:
         return
     with db._lock:
         conn = db.get_conn()
         try:
-            conn.executemany(_INSERT_CREDENTIAL_SQL, pending)
+            if refs:
+                # 同一事务中逐行取真实 ID，不假设自增值连续。块内重复项共享引用。
+                for row, ref in zip(pending, refs, strict=True):
+                    ref["id"] = conn.execute(_INSERT_CREDENTIAL_SQL, row).lastrowid
+            else:
+                conn.executemany(_INSERT_CREDENTIAL_SQL, pending)
             conn.commit()
         except Exception:
             conn.rollback()      # 别把半截未提交事务留给后续操作
             raise
         finally:
             pending.clear()
+            refs.clear()
 
 
 def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
@@ -438,6 +447,7 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
 
     # 1) 分组：按名称补建
     created_groups = 0
+    group_ids = {}
     name_to_id = {g["name"]: g["id"] for g in db.list_groups()}
     for g in doc.get("groups") or []:
         name = (g.get("name") or "").strip()
@@ -445,6 +455,8 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
             ng = db.create_group(name, g.get("description", ""), g.get("color", "#409EFF"))
             name_to_id[name] = ng["id"]
             created_groups += 1
+        if name and g.get("source_id") is not None:
+            group_ids[str(g["source_id"])] = name_to_id[name]
 
     # 1.5) 代理注册表与默认设置（仅整库备份带这两个 section）
     #      代理 id 是 **UUID**，跨库稳定 —— 导入时**原样沿用源库 id**，凭据/预设里的引用便自动继续有效。
@@ -483,12 +495,15 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
     plugin_cache: dict[str, tuple] = {}
     enabled_cache: dict[str, bool] = {}
 
-    existing: dict[str, set] = {}
+    existing: dict[str, dict] = {}
+    track_ids = doc.get("scope") == "all" and bool(doc.get("schedules"))
+    credential_refs = {}
+    pending_refs = []
     if dedupe:
-        # 只取判重需要的两列：不解析 data_plain / status_detail，也不 JOIN 分组。
+        # 只取判重和计划映射需要的列：不解析 data_plain / status_detail，也不 JOIN 分组。
         with db._lock:
             existing_rows = db.get_conn().execute(
-                "SELECT credential_type, data_encrypted FROM credentials"
+                "SELECT id, credential_type, data_encrypted FROM credentials ORDER BY id"
             ).fetchall()
         for cred in existing_rows:
             ct = cred["credential_type"]
@@ -497,7 +512,7 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
                 data = decrypt_dict(key, cred["data_encrypted"])
             except Exception:
                 continue
-            existing.setdefault(ct, set()).add(_dedupe_key(ct, data, schema))
+            existing.setdefault(ct, {}).setdefault(_dedupe_key(ct, data, schema), {"id": cred["id"]})
 
     imported = skipped_plugin = skipped_dup = failed = 0
     records: list[dict] = []
@@ -534,7 +549,7 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
                 data = decrypt_dict(src_key, blob)
             except Exception:
                 # 已判定成功、还没落库的行先落盘，保持「出错前的数据已经导入」的既有语义。
-                _flush_credentials(pending)
+                _flush_credentials(pending, pending_refs)
                 raise ValueError("备份是加密的，且与提供的密码不匹配，无法导入")
             decoded = data
             reuse_blob = True
@@ -583,7 +598,10 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
             continue
 
         values = _dedupe_key(ct, effective, schema)
-        if dedupe and values and values in existing.get(ct, set()):
+        ref = existing.get(ct, {}).get(values) if dedupe and values else None
+        if track_ids and row.get("source_id") is not None:
+            credential_refs[str(row["source_id"])] = ref if ref is not None else rec
+        if ref is not None:
             rec["status"] = "duplicate"
             skipped_dup += 1
             continue
@@ -604,22 +622,26 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
                        ensure_ascii=False),
             now, now,
         ))
+        if track_ids:
+            pending_refs.append(rec)
         if len(pending) >= _FLUSH_CHUNK:
-            _flush_credentials(pending)
+            _flush_credentials(pending, pending_refs)
         if dedupe and values:
-            existing.setdefault(ct, set()).add(values)
+            existing.setdefault(ct, {})[values] = rec
         rec["status"] = "imported"
         imported += 1
 
     # 剩余待落库的行一次写完（正常路径的收尾；异常路径已在抛出前落过盘）
-    _flush_credentials(pending)
+    _flush_credentials(pending, pending_refs)
 
     # 3) 设置 / 定时计划 / MCP / 插件启停（仅整库范围）
     restored = {"settings": 0, "schedules": 0, "mcp_permissions": 0,
                 "plugins_disabled": 0}
+    schedule_warnings = []
     if doc.get("scope") == "all":
         restored["settings"] = _import_settings(doc, src_key, key)
-        restored["schedules"] = _import_schedules(doc)
+        restored["schedules"] = _import_schedules(
+            doc, group_ids, {k: v["id"] for k, v in credential_refs.items()}, schedule_warnings)
         restored["mcp_permissions"] = _import_mcp_permissions(doc)
         restored["plugins_disabled"] = _import_plugins_disabled(doc)
 
@@ -657,6 +679,9 @@ def import_backup(key: bytes, doc: dict, dedupe: bool = True, source: str = "",
         "created_groups": created_groups,
         "created_proxies": created_proxies,
         "restored": restored,
+        "skipped_schedules": len(schedule_warnings),
+        "schedule_warnings": schedule_warnings[:_MAX_REPORTED_FAILURES],
+        "log_error": counts.get("log_error", ""),
         "log_file": log_file,
         "failed_log_file": failed_log_file,
     }
@@ -688,7 +713,7 @@ def _import_settings(doc: dict, src_key: bytes, key: bytes) -> int:
     return count
 
 
-def _import_schedules(doc: dict) -> int:
+def _import_schedules(doc: dict, group_ids=None, credential_ids=None, warnings=None) -> int:
     """恢复定时计划（同名视为已有，不重复建）。"""
     existing = {s.get("name") or "" for s in db.list_schedules()}
     count = 0
@@ -700,6 +725,18 @@ def _import_schedules(doc: dict) -> int:
             continue
         target_scope = str(s.get("target_scope") or "all")
         target_id = s.get("target_id")
+        # 旧备份没有源 ID，不能假定目标库的同号记录是同一对象。
+        ids = s.get("credential_ids") or []
+        try:
+            if target_scope == "group":
+                target_id = (group_ids or {})[str(target_id)]
+            if not isinstance(ids, list) or (target_scope == "credentials" and not ids):
+                raise ValueError("凭据列表为空或格式不正确")
+            ids = list(dict.fromkeys((credential_ids or {})[str(i)] for i in ids))
+        except (KeyError, ValueError) as exc:
+            if warnings is not None:
+                warnings.append(f"计划「{name}」跳过：分组或凭据无法映射（{exc}）")
+            continue
         if target_scope == "type" and target_id not in (None, ""):
             target_id = data_upgrades.canonical_type(str(target_id))
         try:
@@ -709,15 +746,16 @@ def _import_schedules(doc: dict) -> int:
                 trigger_args=s.get("trigger_args") or {},
                 target_scope=target_scope,
                 target_id=target_id,
-                credential_ids=s.get("credential_ids") or [],
+                credential_ids=ids,
             )
             if not s.get("enabled", True):
                 db.update_schedule(created["id"], enabled=0)
             existing.add(name)
             count += 1
         except Exception:  # noqa: BLE001
+            if warnings is not None:
+                warnings.append(f"计划「{name}」恢复失败")
             continue
-
 
     return count
 
