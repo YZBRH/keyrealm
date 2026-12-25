@@ -76,15 +76,32 @@ def test_partial_empty_and_invalid_ratios():
 
 def test_account_action():
     assert [a['name'] for a in moon.actions(DATA)] == ['简单对话', '获取账号信息']
-    me = {'nickname': 'test', 'status': 'normal', 'region': 'fake-key', 'token': 'secret',
-          'created_time': {'api_key': 'secret'}}
+    me = {
+        'user_id': 123, 'global_id': 'g-1', 'nickname': 'test',
+        'avatar': 'https://example.test/a.png',
+        'phone': {'country_code': '86', 'number': '13800000000'},
+        'status': 'USER_STATUS_NORMAL', 'region': 'CN', 'user_level': 27,
+        'user_level_name': 'Allegro', 'goods_version': 1,
+        'created_time': 1700000000, 'last_login_time': 1700000001,
+        'extra_field': 'visible', 'leaked': 'prefix fake-key suffix',
+    }
     with patch.object(moon, 'make_client') as make:
         get = make.return_value.__enter__.return_value.get
         get.side_effect = [httpx.Response(200, json=me), httpx.Response(401, text='fake-key')]
         result = moon.run_action('account_info', {}, DATA)
         get.assert_called_once_with(URL + '/me', headers={'Authorization': 'Bearer fake-key'})
-        assert result == {'ok': True, 'total': 2, 'rows': [{'field': '昵称', 'value': 'test'},
-                                                         {'field': '状态', 'value': 'normal'}]}
+        assert result['ok'] and result['total'] == len(result['rows'])
+        rows = {row['field']: row['value'] for row in result['rows']}
+        assert rows['昵称'] == 'test'
+        assert rows['套餐'] == 'Allegro' and rows['等级'] == '27'
+        assert rows['手机号'] == '{"country_code":"86","number":"13800000000"}'
+        assert rows['地区'] == 'CN' and rows['用户 ID'] == '123'
+        assert rows['全局 ID'] == 'g-1' and rows['套餐版本'] == '1'
+        assert rows['注册时间'] == '1700000000'
+        assert rows['头像'] == 'https://example.test/a.png'
+        assert rows['extra_field'] == 'visible'
+        assert 'leaked' not in rows
+        assert 'fake-key' not in str(result)
         failure = moon.run_action('account_info', {}, DATA)
         assert not failure['ok'] and 'fake-key' not in str(failure)
 

@@ -6,6 +6,7 @@ OpenAI 协议探针 + 官方余额接口；Kimi Coding 改查套餐与额度窗�
 """
 from __future__ import annotations
 
+import json
 import math
 from typing import Optional
 
@@ -105,6 +106,56 @@ def _remaining_pct(ratio: float) -> str:
     """used_ratio → 剩余百分比，最多两位小数并去掉无意义的尾零。"""
     value = max(0.0, min(100.0, (1 - ratio) * 100))
     return f"{value:.2f}".rstrip("0").rstrip(".") + "%"
+
+
+_ACCOUNT_FIELDS = (
+    ("nickname", "昵称"),
+    ("user_level_name", "套餐"),
+    ("user_level", "等级"),
+    ("goods_version", "套餐版本"),
+    ("status", "状态"),
+    ("region", "地区"),
+    ("phone", "手机号"),
+    ("created_time", "注册时间"),
+    ("last_login_time", "最近登录时间"),
+    ("user_id", "用户 ID"),
+    ("global_id", "全局 ID"),
+    ("avatar", "头像"),
+)
+
+
+def _display_value(value, api_key: str) -> str:
+    """账号资料原样展示；仅当值里包含本次提交的 API Key 时省略该字段。"""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        text = "true" if value else "false"
+    elif isinstance(value, (dict, list)):
+        try:
+            text = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            text = str(value)
+    else:
+        text = str(value)
+    return "" if api_key and api_key in text else text
+
+
+def _account_rows(me: dict, api_key: str) -> list[dict]:
+    rows, seen = [], set()
+    for key, label in _ACCOUNT_FIELDS:
+        if key not in me:
+            continue
+        seen.add(key)
+        value = _display_value(me[key], api_key)
+        if value:
+            rows.append({"field": label, "value": value})
+    for key, raw in me.items():
+        if key in seen:
+            continue
+        value = _display_value(raw, api_key)
+        if value:
+            rows.append({"field": str(key), "value": value})
+    return rows
 
 
 def _coding_info(me: dict, payload: dict, api_key: str) -> dict:
@@ -246,15 +297,9 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
         if not api_key:
             return {"ok": False, "error": "API Key 为空"}
         me = _coding_get("/me", api_key)
-        if me is None:
+        if not isinstance(me, dict) or not me:
             return {"ok": False, "error": "获取 Kimi Coding 账号信息失败"}
-        fields = (
-            ("nickname", "昵称"), ("user_level_name", "套餐"), ("user_level", "等级"),
-            ("status", "状态"), ("region", "地区"), ("created_time", "注册时间"),
-            ("last_login_time", "最近登录时间"), ("user_id", "用户 ID"),
-        )
-        rows = [{"field": label, "value": value} for key, label in fields
-                if (value := _field(me.get(key), api_key))]
+        rows = _account_rows(me, api_key)
         return {"ok": True, "rows": rows, "total": len(rows)}
     if action_id != "chat":
         return {"ok": False, "error": "未知操作"}
