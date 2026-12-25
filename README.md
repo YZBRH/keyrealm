@@ -123,7 +123,7 @@
 
 | 类别 | 数量 | 服务 |
 |---|---:|---|
-| LLM 模型 | 22 | OpenAI（含 Codex / ChatGPT 登录态）、Anthropic、Gemini、DeepSeek、Moonshot、智谱 GLM、阿里百炼、火山方舟、文心、MiniMax、NVIDIA、OpenRouter、硅基流动、华为云 MaaS、商汤日日新、小米 MiMo、LiteLLM API、CodeBuddy、兼容接口、New API、OpenCode Console（原 OpenCode Zen）、Cursor |
+| LLM 模型 | 22 | OpenAI（含 Codex / ChatGPT 登录态）、Anthropic、Gemini、DeepSeek、Moonshot（含 Kimi Coding）、智谱 GLM、阿里百炼、火山方舟、文心、MiniMax、NVIDIA、OpenRouter、硅基流动、华为云 MaaS、商汤日日新、小米 MiMo、LiteLLM API、CodeBuddy、兼容接口、New API、OpenCode Console（原 OpenCode Zen）、Cursor |
 | API 服务 | 10 | Firecrawl、Tavily、秘塔 AI 搜索、Coze（扣子）、Dify、FOFA、Langfuse、TikHub、Google API、百度 AI 开放平台（含千帆 v2 bce-v3） |
 | 即时通讯 | 10 | 飞书、钉钉、企业微信、Telegram（Bot / api_id+hash）、Discord、QQ 频道机器人、微信 iLink Bot、微信公众号、微信小程序 |
 | 云服务商 | 13 | 阿里云、腾讯云、AWS、GCP、华为云、Firebase、京东云、UCloud、百度智能云、火山引擎、天翼云、Cloudflare、Cloudflare Tunnel（原生边缘注册握手校验，仅手动验证） |

@@ -2,7 +2,7 @@
 
 参考文档：https://platform.moonshot.cn/docs/api/chat
 
-OpenAI 协议探针 + 官方余额接口 /v1/users/me/balance。
+OpenAI 协议探针 + 官方余额接口；Kimi Coding 改查套餐与额度窗口。
 """
 from __future__ import annotations
 
@@ -23,6 +23,56 @@ TOKEN_PARAM = "max_completion_tokens"
 quota_probe = make_quota_probe(DEFAULT_BASE_URL, "openai", TOKEN_PARAM)
 # 余额端点（best-effort，仅认证通过后查询）
 BALANCE_URL = "https://api.moonshot.cn/v1/users/me/balance"
+
+
+CODING_URL = "https://api.kimi.com/coding/v1"
+_WINDOWS = (
+    ("limit_5h", "五小时剩余"),
+    ("limit_month_total", "月度总剩余"),
+    ("limit_month_code", "月度代码剩余"),
+)
+
+
+def _is_coding(base_url: str) -> bool:
+    origin, _, path = base_url.strip().rstrip("/").rpartition("/coding/v1")
+    return not path and origin.lower() in ("https://api.kimi.com", "https://api.kimi.com:443")
+
+
+def _coding_get(path: str, api_key: str) -> Optional[dict]:
+    """两个只读查询独立失败，不回显响应正文或异常中的凭据。"""
+    try:
+        with make_client() as client:
+            resp = client.get(CODING_URL + path, headers={"Authorization": f"Bearer {api_key}"})
+        return safe_json(resp) if resp.status_code == 200 else None
+    except Exception:
+        return None
+
+
+def _field(value, api_key: str) -> str:
+    if type(value) not in (str, int):
+        return ""
+    text = str(value).strip()
+    return "" if api_key in text else text
+
+
+def _coding_info(me: dict, usages: dict, api_key: str) -> dict:
+    info = {}
+    name = _field(me.get("user_level_name"), api_key)
+    level = _field(me.get("user_level"), api_key)
+    if name or level:
+        info["套餐/等级"] = f"{name}（Lv.{level}）" if name and level else name or f"Lv.{level}"
+    for key, label in _WINDOWS:
+        window = usages.get(key)
+        if not isinstance(window, dict) or isinstance(window.get("used_ratio"), bool):
+            continue
+        try:
+            ratio = float(window.get("used_ratio"))
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if not 0 <= ratio <= 1:
+            continue
+        info[label] = f"{100 - ratio * 100:.2f}".rstrip("0").rstrip(".") + "%"
+    return info
 
 
 def validate(data: dict) -> list[str]:
@@ -79,6 +129,12 @@ def _verify(data: dict) -> VerifyResult:
 
     result = probe_openai_models(base_url, api_key)
 
+    if result.status == "valid" and _is_coding(base_url):
+        usages = _coding_get("/usages", api_key)
+        me = _coding_get("/me", api_key)
+        result.account_info = _coding_info(me or {}, usages or {}, api_key) or None
+        return result
+
     # 认证成功：查询余额，负余额标记欠费
     if result.status == "valid":
         balance = _fetch_balance(api_key)
@@ -120,13 +176,36 @@ def list_models(data: dict, force: bool = False) -> list:
 
 def actions(data: dict) -> list[dict]:
     """声明可用操作（凭据含 API Key 时才提供简单对话）。"""
-    if not (data or {}).get("api_key"):
+    if not ((data or {}).get("api_key") or "").strip():
         return []
-    return [{"id": "chat", "name": "简单对话", "kind": "chat", "model": ""}]
+    items = [{"id": "chat", "name": "简单对话", "kind": "chat", "model": ""}]
+    if _is_coding(data.get("base_url") or ""):
+        items.append({
+            "id": "account_info", "name": "获取账号信息", "kind": "list",
+            "submit": "刷新", "empty_text": "未获取到账号信息",
+            "columns": [{"key": "field", "label": "字段", "width": 140},
+                        {"key": "value", "label": "值"}],
+        })
+    return items
 
 
 def run_action(action_id: str, params: dict, data: dict) -> dict:
-    """执行操作：简单对话。"""
+    """执行操作：简单对话或只读账号查询。"""
+    if action_id == "account_info" and _is_coding((data or {}).get("base_url") or ""):
+        api_key = (data.get("api_key") or "").strip()
+        if not api_key:
+            return {"ok": False, "error": "API Key 为空"}
+        me = _coding_get("/me", api_key)
+        if me is None:
+            return {"ok": False, "error": "获取 Kimi Coding 账号信息失败"}
+        fields = (
+            ("nickname", "昵称"), ("user_level_name", "套餐"), ("user_level", "等级"),
+            ("status", "状态"), ("region", "地区"), ("created_time", "注册时间"),
+            ("last_login_time", "最近登录时间"), ("user_id", "用户 ID"),
+        )
+        rows = [{"field": label, "value": value} for key, label in fields
+                if (value := _field(me.get(key), api_key))]
+        return {"ok": True, "rows": rows, "total": len(rows)}
     if action_id != "chat":
         return {"ok": False, "error": "未知操作"}
     data = data or {}

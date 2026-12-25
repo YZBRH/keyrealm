@@ -1,9 +1,9 @@
 {
   "name": "月之暗面 Moonshot",
-  "version": "1.0.10",
+  "version": "1.1.0",
   "credential_type": "llm_moonshot",
   "author": "Keyrealm",
-  "description": "验证 月之暗面 Moonshot API Key 有效性，支持余额查询",
+  "description": "验证 Moonshot API Key，支持平台余额、Kimi Coding 套餐额度与账号信息查询",
   "icon": "logo.png",
   "fields": [
     {
@@ -21,6 +21,10 @@
         {
           "label": "Kimi 国际站",
           "value": "https://api.moonshot.ai/v1"
+        },
+        {
+          "label": "Kimi Coding",
+          "value": "https://api.kimi.com/coding/v1"
         }
       ]
     },
