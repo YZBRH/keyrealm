@@ -349,6 +349,7 @@ def _relay(a: socket.socket, b: socket.socket) -> None:
 class _SocksHandler(socketserver.BaseRequestHandler):
     def handle(self) -> None:
         client = self.request
+        upstream = None
         client.settimeout(CONNECT_TIMEOUT)
         try:
             greeting = _recv_exact(client, 2)
@@ -382,12 +383,21 @@ class _SocksHandler(socketserver.BaseRequestHandler):
                 _log.warning("代理链连接失败（%s:%s）：%s", host, port, exc)
                 client.sendall(b"\x05\x01\x00\x01" + b"\x00" * 6)
                 return
-            client.sendall(b"\x05\x00\x00\x01" + b"\x00" * 6)
-            client.settimeout(None)
-            _relay(client, upstream)
+            try:
+                client.sendall(b"\x05\x00\x00\x01" + b"\x00" * 6)
+                client.settimeout(None)
+            except (OSError, ChainError):
+                return  # 交给 finally 关闭已建立的上游连接
+            relay_upstream, upstream = upstream, None
+            _relay(client, relay_upstream)
         except (OSError, ChainError):
             return
         finally:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
             try:
                 client.close()
             except OSError:

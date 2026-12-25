@@ -61,7 +61,7 @@ def clear_if_build_changed(webview_dir: Optional[Path] = None,
     marker = _marker_path(root)
     try:
         previous = marker.read_text(encoding="utf-8").strip()
-    except OSError:
+    except (OSError, UnicodeError):
         previous = ""
     if previous == current:
         return False
@@ -77,6 +77,7 @@ def clear_if_build_changed(webview_dir: Optional[Path] = None,
         except OSError as exc:
             _log.warning("枚举 WebView 缓存失败：%s", exc)
             targets = []
+            failed += 1
         # 浅层优先：父缓存删掉后，子目录已不存在，不再重复处理。
         targets.sort(key=lambda p: len(p.parts))
         for path in targets:

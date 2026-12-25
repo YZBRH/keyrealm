@@ -9,6 +9,7 @@ import shutil
 import sys
 import tempfile
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -64,6 +65,32 @@ def test_same_stamp_is_noop_and_new_stamp_clears_again():
 
     assert webview_cache.clear_if_build_changed(root, "v2") is True
     assert not cache.exists()
+
+
+def test_enumeration_failure_keeps_marker_and_retries():
+    root = SANDBOX / "profile3"
+    cache = root / "Cache"
+    _make_file(cache / "payload")
+    marker = root / webview_cache.MARKER
+    marker.write_text("v1", encoding="utf-8")
+    with patch.object(Path, "rglob", side_effect=OSError("enum fail")):
+        assert webview_cache.clear_if_build_changed(root, "v2") is False
+    assert marker.read_text(encoding="utf-8").strip() == "v1"
+    assert cache.is_dir()
+    assert webview_cache.clear_if_build_changed(root, "v2") is True
+    assert not cache.exists()
+    assert marker.read_text(encoding="utf-8").strip() == "v2"
+
+
+def test_corrupt_marker_is_treated_as_missing():
+    root = SANDBOX / "profile4"
+    cache = root / "Cache"
+    _make_file(cache / "payload")
+    marker = root / webview_cache.MARKER
+    marker.write_bytes(b"\xff")
+    assert webview_cache.clear_if_build_changed(root, "v1") is True
+    assert not cache.exists()
+    assert marker.read_text(encoding="utf-8").strip() == "v1"
 
 
 def main():

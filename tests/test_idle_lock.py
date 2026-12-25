@@ -243,6 +243,57 @@ def test_touch_resets_idle_clock():
     assert idle_lock.should_lock(now=last + 61.0, last=last, minutes=1, running_count=0) is True
 
 
+def test_restart_after_stop_timeout_retires_old_loop():
+    """stop 超时后旧线程仍被阻塞时，重启不能让旧代恢复轮询。"""
+    import time
+
+    old_tick = idle_lock._tick
+    old_watch = idle_lock.WATCH_INTERVAL
+    old_timeout = idle_lock.STOP_TIMEOUT
+    entered = threading.Event()
+    release = threading.Event()
+    per_thread = {}
+    first_id = {}
+
+    def blocking_tick():
+        tid = threading.get_ident()
+        per_thread[tid] = per_thread.get(tid, 0) + 1
+        if not first_id:
+            first_id["id"] = tid
+            entered.set()
+            release.wait(2)
+        return False
+
+    try:
+        idle_lock.stop()
+        idle_lock.WATCH_INTERVAL = 0.01
+        idle_lock.STOP_TIMEOUT = 0.05
+        idle_lock._tick = blocking_tick
+        idle_lock.start()
+        assert entered.wait(1)
+        first = idle_lock._thread
+        assert first is not None and first.is_alive()
+        idle_lock.stop()  # join 超时，旧线程仍在阻塞的 tick 里
+        assert first.is_alive()
+        idle_lock.start()
+        second = idle_lock._thread
+        assert second is not None and second is not first and second.is_alive()
+        release.set()
+        deadline = time.monotonic() + 1.0
+        while first.is_alive() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not first.is_alive(), "旧代看门狗恢复后未退出"
+        old_count = per_thread.get(first_id["id"], 0)
+        time.sleep(0.05)
+        assert per_thread.get(first_id["id"], 0) == old_count, "旧代线程恢复后仍在轮询"
+    finally:
+        release.set()
+        idle_lock.stop()
+        idle_lock._tick = old_tick
+        idle_lock.WATCH_INTERVAL = old_watch
+        idle_lock.STOP_TIMEOUT = old_timeout
+
+
 if __name__ == "__main__":
     setup_module()
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]

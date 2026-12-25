@@ -53,9 +53,11 @@ OPTIONS = [
 WATCH_INTERVAL = 10.0
 
 _lock = threading.Lock()
+_lifecycle_lock = threading.Lock()
 _last_activity: float = time.monotonic()
 _stop = threading.Event()
 _thread: Optional[threading.Thread] = None
+STOP_TIMEOUT = 2.0
 
 # 由 api.init_callbacks() 注入
 _lock_cb: Optional[Callable[[], None]] = None
@@ -140,8 +142,10 @@ def _tick(now: Optional[float] = None) -> bool:
     return True
 
 
-def _loop() -> None:
-    while not _stop.wait(WATCH_INTERVAL):
+def _loop(stop_event: threading.Event) -> None:
+    # 每代线程用自己的 stop_event：stop() 超时后旧线程恢复时也会立刻退出，
+    # 不会被后续 start() 复用的共享事件重新“救活”。
+    while not stop_event.wait(WATCH_INTERVAL):
         try:
             _tick()
         except Exception as e:  # 看门狗绝不能因一次异常而退出
@@ -150,19 +154,26 @@ def _loop() -> None:
 
 def start() -> None:
     """启动看门狗守护线程（幂等）。"""
-    global _thread
-    if _thread is not None and _thread.is_alive():
-        return
-    _stop.clear()
-    touch()  # 启动即视为刚有活动，别一开机就锁
-    _thread = threading.Thread(target=_loop, name="idle-lock", daemon=True)
-    _thread.start()
+    global _thread, _stop
+    with _lifecycle_lock:
+        if _thread is not None and _thread.is_alive():
+            return
+        stop_event = threading.Event()
+        _stop = stop_event
+        touch()  # 启动即视为刚有活动，别一开机就锁
+        thread = threading.Thread(
+            target=_loop, args=(stop_event,), name="idle-lock", daemon=True)
+        _thread = thread
+        thread.start()
 
 
 def stop() -> None:
-    """停止看门狗线程。"""
+    """停止看门狗线程（串行化启停；旧线程超时未退也会在恢复后自行退出）。"""
     global _thread
-    _stop.set()
-    if _thread is not None:
-        _thread.join(timeout=2.0)
+    with _lifecycle_lock:
+        stop_event = _stop
+        thread = _thread
+        stop_event.set()
+        if thread is not None:
+            thread.join(timeout=STOP_TIMEOUT)
         _thread = None

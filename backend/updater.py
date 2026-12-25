@@ -1613,6 +1613,19 @@ def fetch_latest(*, root: Optional[Any] = None, branch: str = DEFAULT_BRANCH,
 
 # ── 构建 ──────────────────────────────────────────────────
 
+def _log_tail(path: Path, max_bytes: int = 4096, limit: int = 800) -> str:
+    """只读日志末尾一小段，避免构建失败时把整份日志读进内存。"""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            fh.seek(max(0, size - max_bytes))
+            data = fh.read(max_bytes)
+    except OSError:
+        return ""
+    return _short(data.decode("utf-8", errors="replace")[-limit:], limit=limit)
+
+
 def run_build(*, root: Optional[Any] = None, frontend: bool = True,
               extra_args: Optional[list] = None, python: Optional[str] = None,
               output: Optional[Any] = None) -> dict:
@@ -1650,7 +1663,10 @@ def run_build(*, root: Optional[Any] = None, frontend: bool = True,
         sink.close()   # 子进程持有自己的 fd，父侧随即关闭即可
     rc = proc.wait()
     if rc != 0:
-        tail = _short(log.read_text(encoding="utf-8", errors="replace")[-800:]) if log.is_file() else ""
+        try:
+            tail = _log_tail(log)
+        except OSError:
+            tail = ""
         return {"ok": False, "returncode": rc, "log": str(log),
                 "message": f"构建失败（退出码 {rc}）{('：' + tail) if tail else ''}"}
     return {"ok": True, "returncode": 0, "log": str(log), "message": "构建完成"}

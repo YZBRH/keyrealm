@@ -11,6 +11,8 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -358,6 +360,52 @@ def test_chain_validation():
         assert dup.get("ok") is False
     finally:
         stop1()
+
+
+def test_pre_relay_failure_closes_upstream_and_client():
+    """上游已连上但在进入 relay 前应答/设超时失败：两只 socket 都必须关闭。"""
+    class FakeClient:
+        def __init__(self, fail_at):
+            self.chunks = [b"\x05\x01", b"\x00", b"\x05\x01\x00\x01",
+                           b"\x7f\x00\x00\x01", b"\x00\x50"]
+            self.fail_at = fail_at
+            self.sent = []
+            self.closed = False
+            self.timeout_set = 0
+
+        def recv(self, n):
+            return self.chunks.pop(0)
+
+        def sendall(self, data):
+            self.sent.append(data)
+            if self.fail_at == "sendall" and len(self.sent) == 2:
+                raise BrokenPipeError("client gone")
+
+        def settimeout(self, value):
+            if self.fail_at == "settimeout" and value is None:
+                raise OSError("settimeout failed")
+            self.timeout_set += 1
+
+        def close(self):
+            self.closed = True
+
+    class FakeUpstream:
+        def __init__(self):
+            self.closed = False
+
+        def close(self):
+            self.closed = True
+
+    for fail_at in ("sendall", "settimeout"):
+        client = FakeClient(fail_at)
+        upstream = FakeUpstream()
+        handler = proxy_chain._SocksHandler.__new__(proxy_chain._SocksHandler)
+        handler.request = client
+        handler.server = SimpleNamespace(chain_urls=["socks5://127.0.0.1:1"])
+        with patch.object(proxy_chain, "_connect_through", return_value=upstream):
+            handler.handle()
+        assert upstream.closed is True, fail_at
+        assert client.closed is True, fail_at
 
 
 def main():
