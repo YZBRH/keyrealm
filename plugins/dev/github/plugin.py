@@ -97,6 +97,12 @@ def _verify_github(token: str) -> VerifyResult:
         scopes = resp.headers.get("X-OAuth-Scopes")
         if scopes:
             info["scopes"] = scopes
+        remaining = resp.headers.get("X-RateLimit-Remaining")
+        if isinstance(remaining, str) and remaining.isascii() and remaining.isdecimal():
+            try:
+                info["API 剩余请求次数"] = int(remaining)
+            except ValueError:
+                pass  # 超长数字不影响验证结果
         return VerifyResult(status="valid", message="凭证有效", account_info=info or None)
 
     if status == 401:

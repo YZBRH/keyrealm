@@ -66,7 +66,7 @@
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
 | Gitee（`dev_gitee`） | 1.2.0 | `account_info`（账号信息）；`list_repos`（我的仓库）；`repo_detail`（仓库详情）；`list_issues`（Issue 列表）；`download_repo`（打包下载） |
-| GitHub（`dev_github`） | 1.0.1 | `account_info`（账号信息）；`list_repos`（我的仓库）；`repo_detail`（仓库详情）；`download_repo`（打包下载） |
+| GitHub（`dev_github`） | 1.0.2 | `account_info`（账号信息）；`list_repos`（我的仓库）；`repo_detail`（仓库详情）；`download_repo`（打包下载） |
 | HuggingFace（`dev_huggingface`） | 1.1.0 | `account_info`（查看账号信息）；`my_models`（我的模型）；`my_datasets`（我的数据集）；`my_spaces`（我的 Spaces）；`search_models`（模型搜索） |
 | npm（`dev_npm`） | 1.1.0 | `whoami`（当前用户）；`list_tokens`（访问令牌列表）；`user_profile`（用户资料） |
 | Weights & Biases（`dev_wandb`） | 1.1.1 | `account_info`（查看账号信息）；`list_projects`（项目列表） |
@@ -123,7 +123,7 @@
 | OpenAI（`llm_openai`） | 1.0.14 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |
 | OpenCode Console（`llm_opencode`） | 1.0.0 | `chat`（简单对话） |
 | 兼容接口（`llm_openai_compatible`） | 1.2.10 | `chat`（简单对话） |
-| OpenRouter（`llm_openrouter`） | 1.0.13 | `chat`（简单对话） |
+| OpenRouter（`llm_openrouter`） | 1.0.14 | `chat`（简单对话） |
 | 商汤 SenseNova（`llm_sensenova`） | 1.0.9 | `chat`（简单对话） |
 | 硅基流动 SiliconFlow（`llm_siliconflow`） | 1.0.9 | `chat`（简单对话） |
 | 百度文心（`llm_wenxin`） | 1.1.10 | `chat`（简单对话） |

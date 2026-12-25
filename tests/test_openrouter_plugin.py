@@ -207,6 +207,36 @@ def test_verify_balance_uses_credential_base_url_not_official():
     assert all("openrouter.ai" not in url for url in client.urls), client.urls
 
 
+def test_missing_limit_is_not_unlimited():
+    result = _probe(200, '{"data":{"usage":1}}')
+    assert result.status == "valid" and not result.account_info
+
+
+def test_zero_limit_keeps_zero_remaining_without_rate():
+    result = _probe(200, '{"data":{"usage":0,"limit":0,"limit_remaining":0}}')
+    assert result.account_info == {"balance": 0, "currency": "USD"}
+
+
+def test_missing_usage_is_not_zero():
+    assert plugin._parse_balance({"data": {"total_credits": 10}}) is None
+    assert plugin._parse_balance({"data": {"total_credits": 10, "total_usage": 0}})["balance"] == 10
+    assert not _probe(200, '{"data":{"limit":10,"label":"test"}}').account_info
+
+
+def test_key_and_account_balances_are_distinct():
+    client = _RecordingClient([
+        ("/auth/key", FakeResponse(200, '{"data":{"usage":2,"limit":8,"limit_remaining":6}}')),
+        ("/credits", FakeResponse(200, '{"data":{"total_credits":10,"total_usage":1}}')),
+    ])
+    with patch.object(plugin, "make_client", lambda *a, **k: client):
+        result = plugin.verify({"api_key": "sk-test"})
+    assert result.status == "valid"
+    assert result.account_info == {
+        "balance": 9, "currency": "USD", "usage_rate": 0.1,
+        "单 Key 剩余额度（USD）": 6, "单 Key 使用率": "25.00%",
+    }
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

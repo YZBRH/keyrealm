@@ -139,7 +139,7 @@ def _probe_auth_key(base_url: str, api_key: str) -> VerifyResult:
             if isinstance(remaining, (int, float)):
                 info["balance"] = remaining
                 info["currency"] = "USD"
-            elif d.get("limit") is None:
+            elif "limit" in d and limit is None:
                 # `limit` 为 null 表示该 key 不限额；记录为「不限额度」，以便在附加信息中明确展示。
                 info["plan"] = "不限额度"
             if isinstance(limit, (int, float)) and isinstance(usage, (int, float)) and limit > 0:
@@ -167,7 +167,7 @@ def _parse_balance(payload: dict) -> Optional[dict]:
     if isinstance(data, dict):
         try:
             total = float(data.get("total_credits", 0))
-            used = float(data.get("total_usage", 0))
+            used = float(data.get("total_usage"))
         except (TypeError, ValueError):
             return None
         if total <= 0:
@@ -217,10 +217,12 @@ def _verify(data: dict) -> VerifyResult:
         balance = _fetch_balance(api_key, base_url)
         if balance:
             info = dict(result.account_info or {})
-            info["balance"] = balance["balance"]
-            info["currency"] = balance["currency"]
-            if balance.get("usage_rate") is not None:
-                info["usage_rate"] = balance["usage_rate"]
+            # 通用余额和使用率优先展示账户数据，单 Key 数据独立保留。
+            if "balance" in info:
+                info["单 Key 剩余额度（USD）"] = info["balance"]
+            if "usage_rate" in info:
+                info["单 Key 使用率"] = f"{info['usage_rate']:.2%}"
+            info.update(balance)
             result.account_info = info
             if balance["balance"] < 0:
                 # 欠费不算失效：凭据本身有效，仅账户余额不足

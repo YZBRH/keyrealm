@@ -388,6 +388,19 @@ def test_github_200_login_is_valid():
     assert result.account_info["login"] == "octocat"
 
 
+def test_github_remaining_requests():
+    for raw, expected in (("0", 0), ("123", 123), (None, None), ("bad", None),
+                          ("-1", None), ("1.5", None)):
+        headers = {} if raw is None else {"X-RateLimit-Remaining": raw}
+        resp = FakeResponse({"login": "octocat"}, headers=headers)
+        result = verify(GITHUB, FakeClient({"": resp}), GITHUB_DATA)
+        assert result.status == "valid"
+        info = {"login": "octocat"}
+        if expected is not None:
+            info["API 剩余请求次数"] = expected
+        assert result.account_info == info
+
+
 def test_github_status_layering():
     assert verify(GITHUB, FakeClient({"": FakeResponse(
         {"message": "Bad credentials"}, 401)}), GITHUB_DATA).status == "invalid"
