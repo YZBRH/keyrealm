@@ -198,19 +198,32 @@ def batch_verify(
         "credentials": [c["id"] for c in creds],
     })
 
+    def _fail(exc, valid=0, invalid=0):
+        tasks.finish(task_id, ok=False, error=f"批量验证执行异常: {exc}")
+        _push_event("vault:batch_verify_done", {
+            "total": total, "valid": valid, "invalid": invalid,
+            "error": total - valid - invalid, "skipped": skipped,
+        })
+
+    def _verify(cred_id):
+        if not should_cancel():
+            return verify_single_credential(cred_id, trigger_type)
+
     def _run():
-        valid = invalid = error = 0
-        done = 0
-        canceled = False
-        workers = min(verify_options.concurrency(concurrency), total)
-        # 每个凭据一个任务并发执行；结果在 as_completed 的消费线程里单线程汇总
-        pool = ThreadPoolExecutor(max_workers=workers)
+        valid = invalid = error = done = 0
+        canceled = should_cancel()
+        pool = None
         try:
-            fut_cred = {
-                pool.submit(verify_single_credential, c["id"], trigger_type): c
-                for c in creds
-            }
-            for fut in as_completed(fut_cred):
+            fut_cred = {}
+            if not canceled:
+                workers = min(verify_options.concurrency(concurrency), total)
+                pool = ThreadPoolExecutor(max_workers=workers)
+                for c in creds:
+                    if should_cancel():
+                        canceled = True
+                        break
+                    fut_cred[pool.submit(_verify, c["id"])] = c
+            for fut in as_completed(() if canceled else fut_cred):
                 if should_cancel():
                     canceled = True          # 用户点了「取消」：不再收新的结果
                     break
@@ -236,9 +249,14 @@ def batch_verify(
                     "credential_name": cred.get("name", ""),
                     "status": status,
                 })
+        except Exception as exc:
+            _fail(exc, valid, invalid)
+            return
         finally:
-            # 取消时不再等队列里那些（正在跑的几个让它自己跑完，不强杀线程）
-            pool.shutdown(wait=not canceled, cancel_futures=canceled)
+            if pool is not None:
+                # 取消或异常时丢弃队列，已开始的工作自行结束。
+                abort = canceled or done < total
+                pool.shutdown(wait=not abort, cancel_futures=abort)
 
         if canceled:
             message = f"已取消（已处理 {done}/{total}）"
@@ -259,7 +277,11 @@ def batch_verify(
         _log.info("批量验证完成（触发: %s）：共 %d 条，有效 %d，无效 %d，错误 %d，跳过 %d",
                   trigger_type, total, valid, invalid, error, skipped)
 
-    _executor.submit(_run)
+    try:
+        _executor.submit(_run)
+    except Exception as exc:
+        _fail(exc)
+        raise
     return total
 
 

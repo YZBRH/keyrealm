@@ -121,6 +121,20 @@ def _save_locked(force: bool = False) -> None:
         pass
 
 
+def _valid_history(item: Any) -> bool:
+    if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+        return False
+    if item.get("status") not in (RUNNING, DONE, FAILED, CANCELED, INTERRUPTED):
+        return False
+    try:
+        datetime.fromisoformat(item.get("created_at"))
+        if item["status"] != RUNNING or item.get("finished_at") is not None:
+            datetime.fromisoformat(item.get("finished_at"))
+    except (TypeError, ValueError, OverflowError):
+        return False
+    return True
+
+
 def load() -> int:
     """从文件恢复历史任务（应用启动时调用一次），返回恢复的条数。
 
@@ -144,9 +158,9 @@ def load() -> int:
     restored = 0
     with _lock:
         for item in payload:
-            if not isinstance(item, dict):
+            if not _valid_history(item):
                 continue
-            task_id = str(item.get("id") or "").strip()
+            task_id = item["id"].strip()
             if not task_id or task_id in _tasks:
                 continue
             item.pop("cancel_requested", None)
@@ -224,11 +238,11 @@ def progress(task_id: str, current: Any, total: Any, text: str = "") -> None:
     """更新进度（**尽力而为**：非法数值一律按 0 处理，缺失的任务直接忽略）。"""
     try:
         cur = max(0, int(current))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         cur = 0
     try:
         tot = max(0, int(total or 0))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         tot = 0
     with _lock:
         task = _tasks.get(str(task_id or ""))

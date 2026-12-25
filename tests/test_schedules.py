@@ -7,6 +7,8 @@
 import shutil
 import sys
 import tempfile
+from contextlib import contextmanager
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -326,6 +328,59 @@ def test_credential_ids_roundtrip():
 
     db.delete_schedule(sched["id"])
     db.delete_schedule(plain["id"])
+
+
+@contextmanager
+def _fake_batch():
+    events = []
+    creds = [{"id": 1, "credential_type": "fake"}]
+    with (patch.object(db, "list_credentials", return_value=creds),
+          patch.object(scheduler.plugin_manager, "batchable_types", return_value={"fake"}),
+          patch.object(scheduler, "_push_event", lambda name, data: events.append((name, data))),
+          patch.object(scheduler, "verify_single_credential") as verify,
+          patch.object(scheduler, "_executor") as outer,
+          patch.object(scheduler, "ThreadPoolExecutor") as pool):
+        yield events, verify, outer, pool
+        assert [name for name, _ in events] == ["vault:batch_verify_started", "vault:batch_verify_done"]
+        assert tasks.running_count() == 0
+        assert tasks.clear_finished() == 1
+        assert events[0][1]["task_id"] not in tasks._cancel_events
+
+
+def test_cancel_before_batch_starts():
+    with _fake_batch() as (events, verify, outer, pool):
+        assert scheduler.batch_verify(concurrency=1) == 1
+        tid = events[0][1]["task_id"]
+        assert tasks.cancel(tid)
+        outer.submit.call_args.args[0]()
+        verify.assert_not_called()
+        pool.assert_not_called()
+        assert tasks.get(tid)["status"] == tasks.CANCELED
+        assert events[-1][1]["canceled"] and events[-1][1]["done"] == 0
+
+
+def test_batch_executor_failures_finish_once():
+    for stage in ("outer", "init", "submit"):
+        with _fake_batch() as (events, verify, outer, pool):
+            target = {"outer": outer.submit, "init": pool, "submit": pool.return_value.submit}[stage]
+            target.side_effect = RuntimeError("executor unavailable")
+            if stage == "outer":
+                try:
+                    scheduler.batch_verify(concurrency=1)
+                except RuntimeError as exc:
+                    assert str(exc) == "executor unavailable"
+                else:
+                    raise AssertionError("外层提交异常应继续向调用方传播")
+            else:
+                assert scheduler.batch_verify(concurrency=1) == 1
+                outer.submit.call_args.args[0]()
+            task = tasks.get(events[0][1]["task_id"])
+            assert task["status"] == tasks.FAILED and task["finished_at"]
+            assert "executor unavailable" in task["error"]
+            assert events[-1][1]["error"] == 1
+            verify.assert_not_called()
+            if stage == "submit":
+                pool.return_value.shutdown.assert_called_once_with(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":
