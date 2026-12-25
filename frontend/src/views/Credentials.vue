@@ -1589,12 +1589,16 @@ function formatAccountValue(key, value) {
   return String(value)
 }
 
+const EXTRA_LINES_CACHE = new WeakMap()
+
 /** 附加信息列：把 account_info 摊成「每行一个字段」的文本数组。
  *  余额/使用率/组织有专门格式化且固定在前；其余键按优先级排序后**每个各占一行**
  *  （优先级只决定顺序，不再截断条数），null / 空串 / 对象或数组值仍然跳过。 */
 function extraLines(row) {
   const info = row.status_detail && row.status_detail.account_info
   if (!info || typeof info !== 'object') return []
+  const cached = EXTRA_LINES_CACHE.get(info)
+  if (cached) return cached
   const lines = []
   // 插件预格式化的一行（如 LiteLLM 的「已消耗 x / ∞」），优先展示且不再重复拆字段
   if (info.usage_label) lines.push(String(info.usage_label))
@@ -1618,6 +1622,7 @@ function extraLines(row) {
     if (value === null || value === undefined || value === '' || typeof value === 'object') continue
     lines.push(`${ACCOUNT_INFO_LABELS[key] || key} ${formatAccountValue(key, value)}`)
   }
+  EXTRA_LINES_CACHE.set(info, lines)
   return lines
 }
 

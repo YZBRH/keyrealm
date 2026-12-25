@@ -366,7 +366,7 @@ def proxy():
 | 使用率（plan/额度制） | `{"usage_rate": 0.52}` | 使用率 52%（已用 ÷ 总额度，按服务适配） |
 | 其它可读字段 | 如 `organization` / `domain_count` / `account_id` | `组织 Xxx` / `域名数 1` / `账号 ID …` |
 
-- **LLM 类**：附加信息只展示**余额**；无余额概念的 plan 账号展示**使用率**。余额由**各厂商自己的 `plugin.py`** 按各自的余额端点 best-effort 查询（金额合理性闸见下条）——目前 DeepSeek / Moonshot 有余额接口，智谱走控制台财务接口 `/api/biz/account/query-customer-account-report`（非公开 OpenAPI，Best-effort；国内站 CNY / Z.ai USD），并**先查 Coding Plan**（订阅列表 + 配额接口）：有有效套餐时按「余额 / 套餐名 / 五小时剩余 / 周剩余」分行展示（额度接口给的是已用百分比，展示时换算成剩余），无套餐只展示余额；官方站点已展示余额/套餐，**不再执行对话欠费探测**（附加信息里不会出现「实测 / chat_probe」行）；**统一规则：验证时已查到余额 / 用量 / 套餐的凭据一律跳过 `probe_chat` 对话探测**（见 §2.4），仅查不到账务信息时才使用该开关；套餐账号不会因按量付费余额为 0 被误判欠费；MiniMax M Plan 走 `GET {origin}/v1/token_plan/remains`
+- **LLM 类**：附加信息只展示**余额**；无余额概念的 plan 账号展示**使用率**。余额由**各厂商自己的 `plugin.py`** 按各自的余额端点 best-effort 查询（金额合理性闸见下条）——目前 DeepSeek / Moonshot 有余额接口（Moonshot 平台站查 `/v1/users/me/balance`；Kimi Coding 站 `api.kimi.com/coding/v1` 改查 `/coding/v1/usages`：套餐/等级、五小时剩余、月度总剩余、月度代码剩余，额度取 `usages.limit_*` 的 `used_ratio` 换算剩余，旧 `limits[].detail` 仅作五小时兜底），智谱走控制台财务接口 `/api/biz/account/query-customer-account-report`（非公开 OpenAPI，Best-effort；国内站 CNY / Z.ai USD），并**先查 Coding Plan**（订阅列表 + 配额接口）：有有效套餐时按「余额 / 套餐名 / 五小时剩余 / 周剩余」分行展示（额度接口给的是已用百分比，展示时换算成剩余），无套餐只展示余额；官方站点已展示余额/套餐，**不再执行对话欠费探测**（附加信息里不会出现「实测 / chat_probe」行）；**统一规则：验证时已查到余额 / 用量 / 套餐的凭据一律跳过 `probe_chat` 对话探测**（见 §2.4），仅查不到账务信息时才使用该开关；套餐账号不会因按量付费余额为 0 被误判欠费；MiniMax M Plan 走 `GET {origin}/v1/token_plan/remains`
 （五小时 / 周剩余；`current_interval_status == 3` 视为无 5 小时窗口的 Scale 档，套餐名显示 `MiniMax M Plan Scale`，其余显示 `MiniMax M Plan`），小米 MiMo 按 Key 前缀分别走 `/v1/platform/balance`（sk-）与
 `/v1/platform/token_plan`（tp-/ttp-）；OpenRouter 用 `/credits` 计算余额与使用率；New API 优先 `/api/usage/token/`（令牌维度，含 已用额度 / 到期 / 模型限制 / 可选账号额度），查不到再退回 `/dashboard/billing/*`；阿里云百炼 Token Plan（`sk-sp-…`）必须选 `https://token-plan.<region>.maas.aliyuncs.com/compatible-mode/v1`（北京 / 新加坡，Key 与地域绑定），验证通过后显示「套餐 百炼 Token Plan」，额度仍需阿里云 AK/SK 查控制台；OpenAI 的 ChatGPT 登录态模式经实验性端点 `GET /backend-api/wham/usage` 把 5 小时窗（18000 秒）与周窗（604800 秒）的 `used_percent` 换算成剩余百分比，按「套餐 / 五小时剩余 / 周剩余」固定顺序展示（付费套餐才查，缺失窗口不显示；邮箱只在「登录态详情」中展示）；Anthropic / Gemini / DashScope / 火山方舟 / SenseNova / NVIDIA / 华为 MaaS / OpenAI / 硅基流动 /
 百度文心等均无 API Key 可查的余额或套餐接口（仅控制台、AK/SK 控制面或登录态），附加信息为空。
@@ -375,7 +375,7 @@ def proxy():
   | 厂商 | 余额 / 额度 | 套餐 / 订阅 |
   |---|---|---|
   | DeepSeek | `GET /user/balance` | — |
-  | Moonshot | `GET /v1/users/me/balance` | — |
+  | Moonshot | `GET /v1/users/me/balance` | Kimi Coding：`GET /coding/v1/usages`（套餐 + 5h / 月度总 / 月度代码剩余） |
   | OpenRouter | `GET /credits` | — |
   | 智谱 GLM | `/api/biz/account/query-customer-account-report` | `/api/biz/subscription/list` + `/api/monitor/usage/quota/limit` |
   | MiniMax | 普通 Key 无（`/v1/account/balance` 仅 admin Key） | `GET {origin}/v1/token_plan/remains` |

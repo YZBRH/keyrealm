@@ -206,6 +206,17 @@ def test_row_has_actions_cache_reuses_and_invalidates_on_data_update():
     assert _row(token, cred["id"])["has_actions"] is True
 
 
+def test_decorate_credentials_empty_and_warm_cache_skip_plugin_scan():
+    with patch.object(api, "_get_key", side_effect=AssertionError("empty list should not unlock")), \
+            patch.object(db, "list_plugins", side_effect=AssertionError("empty list should not scan plugins")):
+        assert api._decorate_credentials([]) == []
+    token = "ha-lazy-schema-token"
+    cred = _amap(token, "web_service")
+    assert _row(token, cred["id"])["has_actions"] is True  # 预热掩码与 has_actions 缓存
+    with patch.object(db, "list_plugins", side_effect=AssertionError("warm cache should not scan plugins")):
+        assert _row(token, cred["id"])["has_actions"] is True
+
+
 def test_plugin_disabled_forces_false_and_recovers():
     token = "ha-disabled-token"
     cred = _amap(f"{token}-a", "web_service")

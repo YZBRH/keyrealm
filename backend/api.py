@@ -683,6 +683,18 @@ def count_credentials(
     )}
 
 
+class _LazySchemaMap:
+    """按需加载插件字段表：列表行全部命中掩码缓存时不做全表查询与 schema 解析。"""
+
+    def __init__(self):
+        self._records: Optional[dict] = None
+
+    def get(self, credential_type: str):
+        if self._records is None:
+            self._records = {p["credential_type"]: p for p in db.list_plugins()}
+        return self._records.get(credential_type)
+
+
 def _decorate_credentials(creds: list) -> list:
     """补敏感字段掩码与行级 has_actions，并去掉前端用不到的密文列（就地修改并返回）。
 
@@ -692,10 +704,12 @@ def _decorate_credentials(creds: list) -> list:
     删除后会递增代际，下一次列表自动重算）；本次调用内临时解密结果只用于计算
     masks / has_actions，不会进入响应。
     """
+    if not creds:
+        return creds
     key = _get_key()
     if key:
         from . import plugin_manager
-        schema_map = {p["credential_type"]: p for p in db.list_plugins()}
+        schema_map = _LazySchemaMap()
         key_fp = hashlib.sha1(key).hexdigest()[:12]
         # 预览开关一次读清：列表刷新 / 切页时逐条读 settings 会在 2000 条时
         # 产生大量小查询；这里传给每条凭据，缓存键仍包含该值。
@@ -711,9 +725,10 @@ def _decorate_credentials(creds: list) -> list:
                 enabled_by_type[ctype] = plugin_manager.is_plugin_enabled(ctype)
             cred["has_actions"] = _cached_has_actions(
                 key, key_fp, cred, enabled_by_type[ctype], digest, decrypted)
-        seen_ids = {c.get("id") for c in creds}
-        _prune_mask_cache(seen_ids)
-        _prune_actions_cache(seen_ids)
+        if len(_mask_cache) > _MASK_CACHE_LIMIT or len(_actions_cache) > _ACTIONS_CACHE_LIMIT:
+            seen_ids = {c.get("id") for c in creds}
+            _prune_mask_cache(seen_ids)
+            _prune_actions_cache(seen_ids)
     # 密文只用于上面的掩码 / 操作判定计算，前端列表用不到；去掉后 2000 条凭据的响应从
     # ~1.3MB 降到 ~0.9MB，也避免把整个保险库的密文每页刷新一次送进 JS 堆。
     for cred in creds:
@@ -756,7 +771,7 @@ def _decrypted_data(key: bytes, cred: dict, cache: Optional[dict] = None) -> dic
     return data
 
 
-def _cached_masked_fields(key: bytes, key_fp: str, cred: dict, schema_map: dict,
+def _cached_masked_fields(key: bytes, key_fp: str, cred: dict, schema_map,
                           preview: bool, digest: Optional[str] = None,
                           decrypted: Optional[dict] = None) -> dict:
     if digest is None:

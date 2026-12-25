@@ -58,6 +58,19 @@ def test_flat_and_legacy_shapes():
     assert info == {'五小时剩余': '75%'}
 
 
+def test_coding_verify_reuses_one_client():
+    probe = moon.VerifyResult(status='valid', message='mock')
+    usage = {'usages': {'limit_5h': {'used_ratio': 0}}}
+    with patch.object(moon, 'probe_openai_models', return_value=probe), patch.object(moon, 'make_client') as make:
+        client = make.return_value.__enter__.return_value
+        client.get.side_effect = [httpx.Response(200, json=usage), httpx.Response(200, json={})]
+        result = moon.verify(DATA)
+        assert result.status == 'valid'
+        assert make.call_count == 1
+        assert make.return_value.__exit__.call_count == 1
+        assert [c.args[0] for c in client.get.call_args_list] == [URL + '/usages', URL + '/me']
+
+
 def test_partial_empty_and_invalid_ratios():
     assert not verify(httpx.Response(200, json={}), httpx.Response(200, json={}))[0]
     assert verify(TimeoutError(), httpx.Response(200, json={'user_level': 0}))[0] == {'套餐/等级': 'Lv.0'}

@@ -289,6 +289,26 @@ def test_frontend_extra_lines_match_minimax_style():
     assert partial == ["套餐 Plus", "五小时剩余 100%"]
 
 
+def test_frontend_extra_lines_caches_per_account_info_object():
+    vue = (ROOT / "frontend" / "src" / "views" / "Credentials.vue").read_text(encoding="utf-8")
+    start = vue.index("// account_info 常见键的中文标签")
+    end = vue.index("function notesOf(row)", start)
+    code = vue[start:end]
+    script = (
+        f"const code = {json.dumps(code)};\n"
+        "const api = new Function(code + '; return { extraLines }')();\n"
+        "const row = { status_detail: { account_info: { plan: 'Plus', '五小时剩余': '99.99%' } } };\n"
+        "const a = api.extraLines(row);\n"
+        "const b = api.extraLines(row);\n"
+        "console.log(JSON.stringify({ same: a === b, lines: a }));\n"
+    )
+    proc = subprocess.run(["node", "-e", script], capture_output=True, text=True, timeout=30)
+    assert proc.returncode == 0, f"node 执行失败：{proc.stderr}"
+    payload = json.loads(proc.stdout.strip())
+    assert payload["same"] is True
+    assert payload["lines"] == ["套餐 Plus", "五小时剩余 99.99%"]
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0

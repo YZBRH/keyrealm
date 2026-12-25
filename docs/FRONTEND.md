@@ -484,7 +484,8 @@ App.vue
 **「附加信息」每个字段各占一行**：`extraLines(row)` 把 `status_detail.account_info` 摊成字符串数组
 （`balance` / `usage_rate` / `organization` 有专门格式化且固定在前；其余键按
 `ACCOUNT_INFO_PRIORITY` 排序后**逐个成行**），模板用 `.extra-line` 逐行渲染，`title` 用 `\n` 连全文。
-**不再截断条数**（旧版是「最多 2 条、用 ` · ` 拼一行」）；`null` / 空串 / 对象或数组值仍跳过
+**不再截断条数**（旧版是「最多 2 条、用 ` · ` 拼一行」）；渲染结果按 `account_info` 对象引用缓存在
+`WeakMap` 里，避免模板为 `title` / 正文 / 空态重复计算；`null` / 空串 / 对象或数组值仍跳过
 ——后者是插件把数组塞进 `account_info` 时前端无法渲染的原因（如 Google 的 `authorized_domains`），
 所以**「只留账号」这类要求应当落成「让 account_info 里只剩一个标量键」**，而不是删前端逻辑。
 键没有中文标签时会显示**原始英文键**，新增可读字段记得往 `Credentials.vue` 的
@@ -495,6 +496,8 @@ App.vue
 **紧凑 / 标准 / 宽松**（值 1 / 2 / 3，**默认「标准」**）。实现是给凭据表挂一个 CSS 变量
 `--cred-row-lines`，`.cell` 加 `min-height: calc(1.5em * var(--cred-row-lines, 3))` 保证**所有行等高**，
 `.cell-ellipsis` 用 `-webkit-line-clamp` 截断超出部分（悬停由元素自带的 `title` 显示全文）。
+「附加信息」单元格始终至少容许 4 行（模板按 `Math.max(rowLines + 1, 4)` 覆盖该格变量），避免
+套餐 / 五小时 / 月度总 / 月度代码这类 4 字段凭据在默认「标准」档被截掉最后一行。
 
 > **变量值是「该行能容纳的文字行数」，档位 N 对应 N+1 行**（模板里写 `rowLines + 1`）：
 > 「名称」列天生就占两行（`.credential-name` + `.credential-sub`），所以档 1 必须等于现状的 2 行，

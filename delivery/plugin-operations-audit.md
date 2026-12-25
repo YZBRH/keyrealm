@@ -117,7 +117,7 @@
 | LiteLLM API（`llm_litellm`） | 1.0.10 | `chat`（简单对话） |
 | 小米 MiMo（`llm_mimo`） | 1.1.9 | `chat`（简单对话） |
 | MiniMax（`llm_minimax`） | 1.1.10 | `chat`（简单对话） |
-| 月之暗面 Moonshot（`llm_moonshot`） | 1.1.0 | `chat`（简单对话）；Kimi Coding：`account_info`（获取账号信息） |
+| 月之暗面 Moonshot（`llm_moonshot`） | 1.1.1 | `chat`（简单对话）；Kimi Coding：`account_info`（获取账号信息） |
 | New API（`llm_newapi`） | 1.1.9 | `chat`（简单对话） |
 | NVIDIA NIM（`llm_nvidia`） | 1.1.9 | `chat`（简单对话） |
 | OpenAI（`llm_openai`） | 1.0.14 | API Key 模式：`chat`（简单对话）。ChatGPT 登录态：`chat`（简单对话）；`token_info`（登录态详情）；`refresh`（刷新 access_token，需 refresh_token） |

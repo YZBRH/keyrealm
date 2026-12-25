@@ -39,12 +39,22 @@ def _is_coding(base_url: str) -> bool:
     return not path and origin.lower() in ("https://api.kimi.com", "https://api.kimi.com:443")
 
 
-def _coding_get(path: str, api_key: str) -> Optional[dict]:
-    """两个只读查询独立失败，不回显响应正文或异常中的凭据。"""
+def _coding_request(client, path: str, api_key: str) -> Optional[dict]:
+    """只读查询；失败不回显响应正文或异常中的凭据。"""
     try:
-        with make_client() as client:
-            resp = client.get(CODING_URL + path, headers={"Authorization": f"Bearer {api_key}"})
+        resp = client.get(CODING_URL + path, headers={"Authorization": f"Bearer {api_key}"})
         return safe_json(resp) if resp.status_code == 200 else None
+    except Exception:
+        return None
+
+
+def _coding_get(path: str, api_key: str, client=None) -> Optional[dict]:
+    """单次只读查询；验证路径可传入共享 client 复用连接。"""
+    if client is not None:
+        return _coding_request(client, path, api_key)
+    try:
+        with make_client() as c:
+            return _coding_request(c, path, api_key)
     except Exception:
         return None
 
@@ -231,8 +241,12 @@ def _verify(data: dict) -> VerifyResult:
     result = probe_openai_models(base_url, api_key)
 
     if result.status == "valid" and _is_coding(base_url):
-        usages = _coding_get("/usages", api_key)
-        me = _coding_get("/me", api_key)
+        try:
+            with make_client() as client:
+                usages = _coding_get("/usages", api_key, client)
+                me = _coding_get("/me", api_key, client)
+        except Exception:
+            usages = me = None
         result.account_info = _coding_info(me or {}, usages or {}, api_key) or None
         return result
 
