@@ -17,6 +17,10 @@
   CommandCode（`llm_commandcode`），均支持 API Key 验证、模型列表、简单对话及「验证通过后再发一次
   对话探测」；百川模型列表兼容其 `data[].model` 响应格式。
 
+- **CommandCode 额度与账号信息**：`llm_commandcode` 验证通过后展示套餐/状态、五小时剩余、周剩余
+  与月度/购买/免费 credits；「操作 → 获取账号信息」可查询 whoami、订阅与额度完整字段（仅隐藏
+  包含 API Key 的值）。
+
 - **Moonshot 支持 Kimi Coding**：选择 `https://api.kimi.com/coding/v1` 后，验证显示套餐等级、
   五小时剩余、月度总剩余与月度代码剩余；「操作 → 获取账号信息」展示 `/coding/v1/me` 返回的完整账号资料。
 
