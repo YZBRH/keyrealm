@@ -1,4 +1,4 @@
-"""9Router 插件：manifest、校验、版本查询、模型列表与简单对话（离线模拟）。"""
+"""9Router 插件：manifest、校验、模型列表与简单对话（离线模拟）。"""
 import importlib.util
 import json
 import sys
@@ -50,7 +50,7 @@ class FakeClient:
 def test_manifest_and_logo():
     manifest = json.loads((LLM_DIR / "nine_router" / "manifest.json").read_text(encoding="utf-8"))
     assert manifest["name"] == plugin.NAME == "9Router"
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.0.1"
     assert manifest["credential_type"] == "llm_9router"
     assert manifest["icon"] == "logo.png"
     assert (LLM_DIR / "nine_router" / "logo.png").is_file()
@@ -67,64 +67,27 @@ def test_validate():
     assert plugin.validate({"api_key": "k"}) == []
 
 
-def test_parse_version_info_node_and_go_shapes():
-    assert plugin._parse_version_info({
-        "currentVersion": "0.5.111", "latestVersion": "0.6.5", "hasUpdate": True,
-    }) == {"9Router 版本": "0.5.111", "网关更新": "有新版本 0.6.5"}
-    assert plugin._parse_version_info({
-        "version": "1.9.16", "latest": "1.9.20", "goVersion": "go1.24",
-    }) == {"9Router 版本": "1.9.16", "网关更新": "有新版本 1.9.20"}
-    assert plugin._parse_version_info({
-        "version": "1.9.20", "latestVersion": "1.9.20", "hasUpdate": False,
-    }) == {"9Router 版本": "1.9.20", "网关更新": "已是最新"}
-    assert plugin._parse_version_info({"current_version": "0.6.5"}) == {
-        "9Router 版本": "0.6.5"}
-    assert plugin._parse_version_info({"hasUpdate": True}) == {"网关更新": "有更新"}
-    assert plugin._parse_version_info({"currentVersion": True, "version": 12}) == {
-        "9Router 版本": "12"}
-    assert plugin._parse_version_info({}) == {}
-
-
-def test_fetch_version_uses_origin_and_is_best_effort():
-    client = FakeClient([httpx.Response(200, json={
-        "currentVersion": "0.6.5", "latestVersion": "0.6.5", "hasUpdate": False})])
-    with patch.object(plugin, "make_client", lambda *a, **k: client):
-        info = plugin._fetch_version_info(BASE_URL)
-    assert info == {"9Router 版本": "0.6.5", "网关更新": "已是最新"}
-    assert client.calls[0][1] == "http://192.0.2.10:20128/api/version"
-    assert "Authorization" not in client.calls[0][2].get("headers", {})
-
-    with patch.object(plugin, "make_client", lambda *a, **k: FakeClient(error=TimeoutError())):
-        assert plugin._fetch_version_info(BASE_URL) == {}
-    with patch.object(plugin, "make_client", lambda *a, **k: FakeClient([httpx.Response(404)])):
-        assert plugin._fetch_version_info(BASE_URL) == {}
-    with patch.object(plugin, "make_client", lambda *a, **k: FakeClient([httpx.Response(200, json=[])])):
-        assert plugin._fetch_version_info(BASE_URL) == {}
-    assert plugin._fetch_version_info("/relative") == {}
-
-
-def test_verify_adds_version_without_changing_status():
-    ok = plugin.VerifyResult(status="valid", message="凭证有效")
-    with patch.object(plugin, "probe_openai_models", return_value=ok) as probe, \
-            patch.object(plugin, "_fetch_version_info", return_value={"9Router 版本": "0.6.5"}) as ver:
+def test_verify_returns_probe_result_without_version_lookup():
+    ok = plugin.VerifyResult(status="valid", message="凭证有效",
+                             account_info={"模型数": "3"})
+    with patch.object(plugin, "probe_openai_models", return_value=ok) as probe:
         result = plugin.verify(DATA)
     assert result is ok
     probe.assert_called_once_with(BASE_URL, "test-key")
-    ver.assert_called_once_with(BASE_URL)
-    assert result.account_info == {"9Router 版本": "0.6.5"}
+    assert result.account_info == {"模型数": "3"}
+    assert not hasattr(plugin, "_fetch_version_info")
+    assert not hasattr(plugin, "_parse_version_info")
 
-    with patch.object(plugin, "probe_openai_models", return_value=ok) as probe, \
-            patch.object(plugin, "_fetch_version_info") as ver:
-        result = plugin.verify(DATA)
-    assert result.status == "valid"
-    ver.assert_called_once_with(BASE_URL)
+    undecided = plugin.VerifyResult(status="valid", message="凭证有效")
+    with patch.object(plugin, "probe_openai_models", return_value=undecided) as probe:
+        assert plugin.verify(DATA) is undecided
+    assert undecided.account_info is None
+    probe.assert_called_once_with(BASE_URL, "test-key")
 
     for status in ("invalid", "error", "restricted"):
         expected = plugin.VerifyResult(status=status, message="mock")
-        with patch.object(plugin, "probe_openai_models", return_value=expected), \
-                patch.object(plugin, "_fetch_version_info") as ver:
+        with patch.object(plugin, "probe_openai_models", return_value=expected):
             assert plugin.verify(DATA) is expected
-            ver.assert_not_called()
 
 
 def test_verify_validation_and_http_classification():
@@ -132,7 +95,6 @@ def test_verify_validation_and_http_classification():
 
     def fake_probe(resp):
         with patch.object(llm_protocols, "make_client", lambda *a, **k: FakeClient([resp])), \
-                patch.object(plugin, "make_client", lambda *a, **k: FakeClient([httpx.Response(404)])), \
                 patch.object(llm_protocols, "_TRANSIENT_STATUS", ()):
             return plugin.verify(DATA)
 
