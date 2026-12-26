@@ -2,7 +2,7 @@
 
 覆盖缺陷：
 1. Credentials.vue 操作菜单 capabilities 回调缺序号/行校验，旧行迟到响应覆盖新行菜单；
-2. OpenRouter / 文心 / 短信网关 / 共享 LLM（及相关插件）401·403 证据解析丢弃顶层
+2. OpenRouter / 短信网关 / 共享 LLM（及相关插件）401·403 证据解析丢弃顶层
    JSON 数组 / 字符串（含 Unicode 转义）；
 3. docs/DATABASE.md 与 docs/MCP_API.md 的状态枚举注释遗漏 restricted。
 
@@ -36,7 +36,6 @@ def _load_plugin(rel: str, name: str):
 
 
 _openrouter = _load_plugin("plugins/llm/openrouter/plugin.py", "r79_openrouter")
-_wenxin = _load_plugin("plugins/llm/wenxin/plugin.py", "r79_wenxin")
 _gateway = _load_plugin("plugins/mail/gateway/plugin.py", "r79_gateway")
 _baidu = _load_plugin("plugins/api/baidu_ai/plugin.py", "r79_baidu")
 _coze = _load_plugin("plugins/api/coze/plugin.py", "r79_coze")
@@ -181,7 +180,7 @@ console.log(JSON.stringify({{ afterA, afterB, afterLate, openedAfterLate, afterC
     assert out["afterClosedLate"] == {"visible": False, "alerts": 0}
 
 
-# ── 缺陷 2：顶层非对象 JSON 证据（OpenRouter / 文心 / 网关 / LLM）──
+# ── 缺陷 2：顶层非对象 JSON 证据（OpenRouter / 网关 / LLM）──
 
 def _openrouter_probe(status: int, body: str):
     resp = JsonResponse(status, body)
@@ -200,33 +199,6 @@ def test_openrouter_top_level_json_evidence():
         for body in ("invalid api key", '["invalid", "api key"]',
                      '{"error":"invalid","field":"api key"}'):
             assert _openrouter_probe(status, body).status == "error", (status, body)
-
-
-def _wenxin_probe(status: int, body: str):
-    resp = JsonResponse(status, body)
-    with patch.object(_wenxin, "make_client", lambda *a, **k: _CM(resp)):
-        return _wenxin._probe("https://aip.baidubce.com", "client-id", "client-secret")
-
-
-def test_wenxin_top_level_json_evidence():
-    for status in (400, 401, 403):
-        for body in ('["invalid_client"]', '"invalid_client"',
-                     '"\\u0069nvalid_client"', '["\\u0069nvalid_client"]',
-                     '"invalid api key"'):
-            result = _wenxin_probe(status, body)
-            assert result.status == "invalid", (status, body, result.status)
-        for body in ("invalid client", "<html>invalid client</html>",
-                     '["invalid", "client"]',
-                     '{"error":"invalid","error_description":"client"}'):
-            assert _wenxin_probe(status, body).status == "error", (status, body)
-
-    # _get_access_token 同口径
-    for body in ('["invalid_client"]', '"\\u0069nvalid_client"'):
-        resp = JsonResponse(401, body)
-        with patch.object(_wenxin, "make_client", lambda *a, **k: _CM(resp)):
-            token, error = _wenxin._get_access_token(
-                "https://aip.baidubce.com", "client-id", "client-secret")
-        assert token is None and "鉴权失败" in (error or ""), (body, error)
 
 
 def _sms_call(vendor: str, status: int, body: str, action=None):

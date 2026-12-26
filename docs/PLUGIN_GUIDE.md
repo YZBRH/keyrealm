@@ -24,7 +24,7 @@ plugins/
 │   ├── deepseek/
 │   │   ├── manifest.json
 │   │   └── plugin.py
-│   └── …（共 28 个子插件）
+│   └── …（共 27 个子插件）
 ├── api/                        # 类别目录（API 服务）
 │   ├── category.json
 │   ├── firecrawl/
@@ -263,7 +263,7 @@ plugins/
 >    （alpha 不动）——否则缩到 16px 时透明区的黑 RGB 会被插值污染，在深色底上留一圈深灰边
 >    （图标本身的深色可见度另由 `backend/icon_ink.py` 判定）。
 > 4. **位图长边压在 128px 以内**——渲染位最大 22px，640×640 纯属浪费（当初 20 张 640² 缩到 128² 后，
->    冷启动分析总耗时从 232 ms 降至 66 ms；**当前 84 插件 / 79 张 logo 实测约 76 ms**）。
+>    冷启动分析总耗时从 232 ms 降至 66 ms；**当前 83 插件 / 78 张 logo 实测约 76 ms**）。
 >    位图一律缩到 **128×128**（LANCZOS，保 alpha）；
 >    例外是原生就小的图（如 `qq_bot` 官方 favicon 只有 62×62 且无更高清源，原样保留，不做假放大）。
 
@@ -368,8 +368,8 @@ def proxy():
 
 - **LLM 类**：附加信息只展示**余额**；无余额概念的 plan 账号展示**使用率**。余额由**各厂商自己的 `plugin.py`** 按各自的余额端点 best-effort 查询（金额合理性闸见下条）——目前 DeepSeek / Moonshot 有余额接口（Moonshot 平台站查 `/v1/users/me/balance`；Kimi Coding 站 `api.kimi.com/coding/v1` 改查 `/coding/v1/usages`：套餐/等级、五小时剩余、月度总剩余、月度代码剩余，额度取 `usages.limit_*` 的 `used_ratio` 换算剩余，旧 `limits[].detail` 仅作五小时兜底），智谱走控制台财务接口 `/api/biz/account/query-customer-account-report`（非公开 OpenAPI，Best-effort；国内站 CNY / Z.ai USD），并**先查 Coding Plan**（订阅列表 + 配额接口）：有有效套餐时按「余额 / 套餐名 / 五小时剩余 / 周剩余」分行展示（额度接口给的是已用百分比，展示时换算成剩余），无套餐只展示余额；官方站点已展示余额/套餐，**不再执行对话欠费探测**（附加信息里不会出现「实测 / chat_probe」行）；**统一规则：验证时已查到余额 / 用量 / 套餐的凭据一律跳过 `probe_chat` 对话探测**（见 §2.4），仅查不到账务信息时才使用该开关；套餐账号不会因按量付费余额为 0 被误判欠费；MiniMax M Plan 走 `GET {origin}/v1/token_plan/remains`
 （五小时 / 周剩余；`current_interval_status == 3` 视为无 5 小时窗口的 Scale 档，套餐名显示 `MiniMax M Plan Scale`，其余显示 `MiniMax M Plan`），小米 MiMo 按 Key 前缀分别走 `/v1/platform/balance`（sk-）与
-`/v1/platform/token_plan`（tp-/ttp-）；OpenRouter 用 `/credits` 计算余额与使用率；New API 优先 `/api/usage/token/`（令牌维度，含 已用额度 / 到期 / 模型限制 / 可选账号额度），查不到再退回 `/dashboard/billing/*`；阿里云百炼 Token Plan（`sk-sp-…`）必须选 `https://token-plan.<region>.maas.aliyuncs.com/compatible-mode/v1`（北京 / 新加坡，Key 与地域绑定），验证通过后显示「套餐 百炼 Token Plan」，额度仍需阿里云 AK/SK 查控制台；OpenAI 的 ChatGPT 登录态模式经实验性端点 `GET /backend-api/wham/usage` 把 5 小时窗（18000 秒）与周窗（604800 秒）的 `used_percent` 换算成剩余百分比，按「套餐 / 五小时剩余 / 周剩余」固定顺序展示（付费套餐才查，缺失窗口不显示；邮箱只在「登录态详情」中展示）；Anthropic / Gemini / DashScope / 火山方舟 / SenseNova / NVIDIA / 华为 MaaS / OpenAI / 硅基流动 /
-百度文心等均无 API Key 可查的余额或套餐接口（仅控制台、AK/SK 控制面或登录态），附加信息为空。
+`/v1/platform/token_plan`（tp-/ttp-）；OpenRouter 用 `/credits` 计算余额与使用率；New API 优先 `/api/usage/token/`（令牌维度，含 已用额度 / 到期 / 模型限制 / 可选账号额度），查不到再退回 `/dashboard/billing/*`；阿里云百炼 Token Plan（`sk-sp-…`）必须选 `https://token-plan.<region>.maas.aliyuncs.com/compatible-mode/v1`（北京 / 新加坡，Key 与地域绑定），验证通过后显示「套餐 百炼 Token Plan」，额度仍需阿里云 AK/SK 查控制台；OpenAI 的 ChatGPT 登录态模式经实验性端点 `GET /backend-api/wham/usage` 把 5 小时窗（18000 秒）与周窗（604800 秒）的 `used_percent` 换算成剩余百分比，按「套餐 / 五小时剩余 / 周剩余」固定顺序展示（付费套餐才查，缺失窗口不显示；邮箱只在「登录态详情」中展示）；Anthropic / Gemini / DashScope / 火山方舟 / SenseNova / NVIDIA / 华为 MaaS / OpenAI / 硅基流动等
+均无 API Key 可查的余额或套餐接口（仅控制台、AK/SK 控制面或登录态），附加信息为空。
 - **各厂商账务接口速查**（均为 API Key 鉴权，Keyrealm 已接入或明确不接入）：
 
   | 厂商 | 余额 / 额度 | 套餐 / 订阅 |
@@ -385,7 +385,7 @@ def proxy():
   | 兼容接口（one-api 类） | `/dashboard/billing/subscription` + `/usage` | — |
   | CodeBuddy | `POST /v2/billing/meter/get-user-resource` | — |
   | 阿里云百炼 Token Plan（sk-sp-） | 无（推理 Key 无额度接口） | 需阿里云 AK/SK 走控制台网关（非公开） |
-  | Ark / SenseNova / NVIDIA / 华为 MaaS / OpenAI / Gemini / Anthropic / 硅基流动 / 文心 | 无 API Key 可查（控制台、AK/SK 控制面或登录态） | 同左 |
+  | Ark / SenseNova / NVIDIA / 华为 MaaS / OpenAI / Gemini / Anthropic / 硅基流动 | 无 API Key 可查（控制台、AK/SK 控制面或登录态） | 同左 |
 
 - **金额合理性闸**：one-api / new-api 类中转站在「不限额」时会把硬限额（`hard_limit_usd`）填成哨兵值（New API 官方写死 **`100000000`（1e8）**，且只在**令牌维度**出现——`token.UnlimitedQuota` 分支），拿它去减消耗就会得出 `99999900` 这种假余额。所有要展示的金额都必须先过 `llm_common.plausible_amount()`（有限数值且绝对值 < `AMOUNT_LIMIT = 1e7`），不通过**则不展示该金额**。新增带余额的厂商/中转插件时需一并加这道闸。
 - **New API**：优先 `GET /api/usage/token/`（令牌维度：已用额度、到期时间、模型限制、
@@ -511,9 +511,9 @@ def quota_probe(data: dict):
     return None                             # 其它情况一律不下结论
 ```
 
-实例：`plugins/llm/wenxin/plugin.py`——文心要用 API Key + Secret Key 两个字段换 `access_token`、
-聊天端点还带模型后缀，通用实现拼不出来；另有一处特殊行为：**免费档模型（ernie-speed / lite / tiny）
-不计费，欠费时照样能对话**，所以自动选型只挑付费档（从端点表现推，见 `_PAID_MODELS`）。
+实例：`plugins/llm/huawei_maas/plugin.py`——华为云 ModelArts MaaS 的 Token Plan 端点不保证提供
+`/models`，需要在通用候选之外保留官方套餐模型列表，并对 `ModelArts.81004` 等错误码单独分类，
+避免把「未开通预置服务」误判成凭据失效。
 
 另一个实例：`plugins/llm/nvidia/plugin.py`——NVIDIA 没有余额接口，且**模型清单是过期超集**
 （列着但已下线的模型会 `410`/`404`）。它的 `quota_probe` 复用 `verify` 的同一批**运行时候选**
@@ -1115,9 +1115,9 @@ def get_display_summary(data):
 
 ## 5. 插件清单
 
-**llm/ 类别（28 个）**：openai（含 Codex/ChatGPT 登录态模式）、anthropic、deepseek、openrouter、
+**llm/ 类别（27 个）**：openai（含 Codex/ChatGPT 登录态模式）、anthropic、deepseek、openrouter、
 gemini、minimax、nvidia、moonshot、siliconflow（硅基流动）、dashscope（阿里百炼）、huawei_maas、
-glm（智谱）、ark（火山方舟，托管豆包 / DeepSeek / Qwen 等多家模型）、wenxin（文心）、
+glm（智谱）、ark（火山方舟，托管豆包 / DeepSeek / Qwen 等多家模型）、
 openai_compatible（兼容接口）、newapi（New API）、qianfan（百度千帆）、mistral（Mistral AI）、
 baichuan（百川智能）、antling（Ant Ling）、tencent_maas（腾讯 MaaS TokenHub）、commandcode（CommandCode）、
 sensenova（商汤日日新，OpenAI 兼容）、mimo（小米 MiMo）、litellm（LiteLLM API）、
@@ -1252,10 +1252,27 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
 > （插件本身走 `stable_token` + `force_refresh=false`，只在账号当前没有可用 token 时才新签发）；
 > `cloud/cloudflare_tunnel` 是因为验证会向 Cloudflare 边缘发起真实注册连接，只应手动单条触发。
 
-> 本节共 **84 个**、**12 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
+> 本节共 **83 个**、**12 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
 > 「插件管理」里的**禁用**即可（状态记在 `plugins/.state.json`，见 §1.1），无需删除目录——
 > 禁用后其功能选项在界面置灰、批量验证自动跳过，其凭据**状态显示为「插件禁用」（派生，重新启用
 > 即回弹）、且不许再给它添加凭据**，而编辑 / 删除与已有数据照常保留。
+
+### 旧版文心插件移除与迁移
+
+百度千帆官方已于 **2026-08-31** 正式下线模型服务 V1 调用接口（旧地址
+`https://aip.baidubce.com/rpc/2.0/ai_custom/v1/wenxinworkshop/`），Keyrealm 已同步移除
+`plugins/llm/wenxin`（`llm_wenxin`）及其旧版 OAuth `API Key + Secret Key` 接口。旧版 V1 接口
+和 `ERNIE-3.5-8K` / `ERNIE-4.0-8K` / `ERNIE-Speed-8K` / `ERNIE-Lite-8K` / `ERNIE-Tiny-8K`
+模型均已停服，继续保留该插件只会产生「能换 token 但无法对话」的误判。
+
+- **旧凭据不会被自动删除**：升级后数据库或旧备份里已有的 `llm_wenxin` 凭据记录仍保留，
+  但插件已移除、无法再验证或对话；可先导出备份留档，再自行删除。
+- **迁移步骤**：在百度智能云千帆控制台创建千帆 V2 的 `bce-v3` API Key（单个 Bearer Key），
+  在 Keyrealm 的「添加凭据」中选择 **百度千帆**（`llm_qianfan`），填写该 Key 并选择
+  `https://qianfan.baidubce.com/v2`（或保留默认地址）。
+- 旧的 `API Key + Secret Key` 不能直接换算成 `bce-v3` Key；请先在百度控制台重新创建 Key。
+
+---
 
 ### 内置「简易操作」一览
 
@@ -1264,7 +1281,7 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
 **没有声明 `actions()` 或声明了但返回 `[]` 的插件，按钮仍显示但置灰，悬停提示「暂无可用功能」**
 ——按钮时有时无会让同一列里每行的按钮位置都对不齐。下表只列**真有操作**的插件。
 
-- **llm**：28 个厂商 —— 简单对话（`chat`，流式）；其中 **openai** 另有「认证方式」下拉，
+- **llm**：27 个厂商 —— 简单对话（`chat`，流式）；其中 **openai** 另有「认证方式」下拉，
   选「ChatGPT 登录态（Codex）」时除「简单对话」外还提供「登录态详情」（`token_info`，只读解析本地
   JWT，**不回显任何令牌**）；`codebuddy` 是纯登录态类凭据，同样只有 `token_info`；
   `cursor` —— 账号信息 · 模型列表 · 云智能体列表 → 行内「详情」下钻 · 智能体详情。

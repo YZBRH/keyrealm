@@ -6,9 +6,8 @@
 2. 共享 ``llm_protocols`` 的 401/403 JSON 证据把各字段拼接，跨字段拼出
    ``invalid api key`` 误判 invalid；
 3. OpenRouter ``/auth/key`` 的 ``_invalid_key_evidence`` 同样跨字段误判；
-4. 文心 OAuth ``_client_auth_evidence`` 跨字段拼出 ``invalid client`` 误判；
-5. 短信网关 ``_json_auth_rejected`` 跨字段拼出 ``invalid token`` / ``invalid api key`` 等；
-6. 操作排序 ``actionOrder`` 把 ``order: null`` / ``''`` 当作 0 而非缺省 999。
+4. 短信网关 ``_json_auth_rejected`` 跨字段拼出 ``invalid token`` / ``invalid api key`` 等；
+5. 操作排序 ``actionOrder`` 把 ``order: null`` / ``''`` 当作 0 而非缺省 999。
 
 运行：.venv/bin/python tests/test_round78_fixes.py
 """
@@ -40,7 +39,6 @@ def _load_plugin(rel: str, name: str):
 
 
 _openrouter = _load_plugin("plugins/llm/openrouter/plugin.py", "r78_openrouter_plugin")
-_wenxin = _load_plugin("plugins/llm/wenxin/plugin.py", "r78_wenxin_plugin")
 _gateway = _load_plugin("plugins/mail/gateway/plugin.py", "r78_gateway_plugin")
 
 
@@ -194,51 +192,7 @@ def test_openrouter_single_value_evidence_still_invalid():
             assert result.status == "invalid", (status, body, result.status)
 
 
-# ── 缺陷 4：文心 OAuth 跨字段不误判 ─────────────────────────
-
-def _wenxin_probe(status, body):
-    response = _FakeResponse(status, body)
-    with patch.object(_wenxin, "make_client",
-                      lambda *a, **k: _GetClient(response)):
-        return _wenxin._probe(
-            "https://aip.baidubce.com", "client-id", "client-secret")
-
-
-def test_wenxin_cross_field_json_not_evidence():
-    for status in (400, 401, 403):
-        for body in (
-            '{"error":"invalid","error_description":"client"}',
-            '{"error":"invalid","message":"api key"}',
-            '{"error_description":"invalid","message":"client"}',
-            '{"error":"invalid","detail":"secret"}',
-        ):
-            result = _wenxin_probe(status, body)
-            assert result.status == "error", (status, body, result.status)
-
-    # _get_access_token 的同口径判定：跨字段不得报「鉴权失败」
-    response = _FakeResponse(
-        400, '{"error":"invalid","error_description":"client"}')
-    with patch.object(_wenxin, "make_client",
-                      lambda *a, **k: _GetClient(response)):
-        token, error = _wenxin._get_access_token(
-            "https://aip.baidubce.com", "client-id", "client-secret")
-    assert token is None and error
-    assert "鉴权失败" not in error, error
-
-
-def test_wenxin_single_field_evidence_still_invalid():
-    for status in (400, 401, 403):
-        for body in (
-            '{"error":"invalid_client"}',
-            '{"error":"invalid client"}',
-            '{"error_description":"invalid api key"}',
-            '{"message":"invalid secret"}',
-        ):
-            result = _wenxin_probe(status, body)
-            assert result.status == "invalid", (status, body, result.status)
-
-
-# ── 缺陷 5：短信网关 _json_auth_rejected 跨字段不误判 ───────
+# ── 缺陷 4：短信网关 _json_auth_rejected 跨字段不误判 ───────
 
 class _GatewayClient:
     def __init__(self, response):

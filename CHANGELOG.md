@@ -36,6 +36,13 @@
 
 ### 变更
 
+- **移除百度文心旧版插件（`llm_wenxin`）**：百度千帆官方已于 **2026-08-31** 正式下线模型服务 V1
+  调用接口（旧地址 `https://aip.baidubce.com/rpc/2.0/ai_custom/v1/wenxinworkshop/`），相关旧模型与
+  文心 V1 接口均已停服，Keyrealm 同步停止支持并移除 `plugins/llm/wenxin`。旧凭据数据不会被自动
+  删除但无法继续验证；请改用「百度千帆」专用插件（`llm_qianfan`，千帆 V2 单 Bearer `bce-v3` API Key），
+  详见 `docs/PLUGIN_GUIDE.md` 的「旧版文心插件移除与迁移」。同时移除百度 AI 开放平台插件
+  （`api_baidu_ai` 1.2.3）权限枚举中指向已下线 V1 端点的「文心大模型」探测项。
+
 - **列表与插件验证性能优化**：凭据列表在行缓存全部命中时不再查询并解析全部插件字段表，
   空列表直接返回；Kimi Coding 验证的 `/usages` 与 `/me` 共用同一 HTTP 客户端；前端
   「附加信息」按 `account_info` 对象缓存渲染结果并至少展示 4 行，避免 Kimi 额度字段被默认

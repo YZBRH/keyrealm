@@ -1620,7 +1620,7 @@ def is_insufficient_balance(text: str) -> bool:
     """文本里是否表示「欠费 / 余额不足 / 无可用额度」。
 
     各协议通用；子插件自己实现 ``quota_probe`` 时直接复用这个判定（另可按需叠加厂商
-    专属错误码，如百度文心的 17/18/19）。
+    专属错误码，如华为云 MaaS 的 81004）。
 
     **先排除限流**：同一个词在不同厂商的含义可能相反——百炼的 ``insufficient_quota``
     出现在 ``Throttling.AllocationQuota``（**限流**）里，而 OpenAI 的 ``insufficient_quota``

@@ -44,17 +44,6 @@ def _rule(credential_type: str):
     return deco
 
 
-@_rule("llm_wenxin")
-def _wenxin_split_key(data: dict) -> dict:
-    """文心 v1.1.0 起把凭证拆成 ``api_key`` + ``secret_key`` 两个字段
-    （旧版只有一个 ``api_key``、要求拼成 ``API_KEY|SECRET_KEY``）。"""
-    api = str(data.get("api_key") or "").strip()
-    if "|" not in api or str(data.get("secret_key") or "").strip():
-        return data                                  # 已是新格式（或本就没有 |），原样返回
-    client_id, _, secret = api.partition("|")
-    return {**data, "api_key": client_id.strip(), "secret_key": secret.strip()}
-
-
 @_rule("api_baidu_ai")
 def _baidu_ai_default_auth_mode(data: dict) -> dict:
     """百度 AI 平台 v1.1.0 起显式记录 ``auth_mode``；旧数据没有该字段时按 AK/SK 处理。

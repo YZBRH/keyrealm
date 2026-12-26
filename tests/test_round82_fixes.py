@@ -48,7 +48,6 @@ _wandb = _load_plugin("plugins/dev/wandb/plugin.py", "r82_wandb")
 _okx = _load_plugin("plugins/exchange/okx/plugin.py", "r82_okx")
 _dingtalk = _load_plugin("plugins/im/dingtalk/plugin.py", "r82_dingtalk")
 _openrouter = _load_plugin("plugins/llm/openrouter/plugin.py", "r82_openrouter")
-_wenxin = _load_plugin("plugins/llm/wenxin/plugin.py", "r82_wenxin")
 _gateway = _load_plugin("plugins/mail/gateway/plugin.py", "r82_gateway")
 
 
@@ -250,7 +249,6 @@ def test_sweep_other_json_evidence_helpers_ignore_generic_words():
         assert _coze._json_has_hint(payload, _coze._INVALID_KEY_HINTS) is False, payload
         assert _okx._body_auth_evidence(payload, None) == "", payload
         assert _openrouter._invalid_key_evidence(payload) is False, payload
-        assert _wenxin._client_auth_evidence(payload) is False, payload
         assert _gateway._json_auth_rejected(payload) is False, payload
         assert _wandb._explicit_auth_error(payload) is False, payload
         assert _tikhub._strings_have_hint(

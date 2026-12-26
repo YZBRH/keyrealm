@@ -130,8 +130,6 @@ _PROBE_TARGETS = (
     ("ocr", "文字识别 OCR", "-", "/rest/2.0/ocr/v1/general_basic", {"image": ""}),
     ("image", "图像识别", "-", "/rest/2.0/image-classify/v2/advanced_general", {"image": ""}),
     ("nlp", "自然语言处理", "-", "/rpc/2.0/nlp/v1/lexer", {"text": "权限探测"}),
-    ("wenxin", "文心大模型", "-",
-     "/rpc/2.0/ai_custom/v1/wenxinworkshop/chat/completions", {"messages": []}),
 )
 
 _PROBE_COLUMNS = [

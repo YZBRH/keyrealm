@@ -6,7 +6,7 @@
 2. TikHub 在 5xx 前先做欠费关键词匹配，502 HTML / 500 JSON 带 ``insufficient balance``
    被判 valid；
 3. 同类 sweep：共享 LLM ``chat_completion`` / ``chat_completion_stream`` /
-   ``quota_chat_probe`` / ``_business_auth_error``、华为 MaaS、百度文心、京东云
+   ``quota_chat_probe`` / ``_business_auth_error``、华为 MaaS、京东云
    signer、百度 AI OAuth、天翼云 EOP signer 的跨字段证据与 5xx 判定。
 
 运行：.venv/bin/python tests/test_round80_fixes.py
@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(LLM_DIR))
 
 import llm_protocols  # noqa: E402
-from llm_common import quota_insufficient, quota_unknown  # noqa: E402
+from llm_common import quota_unknown  # noqa: E402
 
 
 def _load_plugin(rel: str, name: str):
@@ -41,7 +41,6 @@ def _load_plugin(rel: str, name: str):
 
 _dingtalk = _load_plugin("plugins/im/dingtalk/plugin.py", "r80_dingtalk")
 _tikhub = _load_plugin("plugins/api/tikhub/plugin.py", "r80_tikhub")
-_wenxin = _load_plugin("plugins/llm/wenxin/plugin.py", "r80_wenxin")
 _huawei = _load_plugin("plugins/llm/huawei_maas/plugin.py", "r80_huawei")
 _baidu = _load_plugin("plugins/api/baidu_ai/plugin.py", "r80_baidu")
 _jdcloud = _load_plugin("plugins/cloud/jdcloud/plugin.py", "r80_jdcloud")
@@ -333,7 +332,7 @@ def test_llm_business_auth_error_is_per_field():
         _httpx_resp(200, json.dumps(positive))).status == "invalid"
 
 
-# ── 同类 sweep：华为 MaaS / 文心 / 京东云 / 百度 AI / 天翼云 ──
+# ── 同类 sweep：华为 MaaS / 京东云 / 百度 AI / 天翼云 ──
 
 def test_huawei_maas_5xx_with_insufficient_balance_is_error():
     response = _httpx_resp(503, '{"error":{"message":"insufficient balance"}}')
@@ -356,36 +355,6 @@ def test_huawei_maas_5xx_with_insufficient_balance_is_error():
             {"probe_chat": True, "api_key": "sk-test",
              "base_url": "https://api.modelarts-maas.com/plan/v2"})
     assert verdict == quota_unknown(), verdict
-
-
-class _WenxinResponse:
-    def __init__(self, status_code: int, body: dict):
-        self.status_code = status_code
-        self.text = json.dumps(body, ensure_ascii=False)
-
-    def json(self):
-        return json.loads(self.text)
-
-
-def _wenxin_quota(status: int, body: dict):
-    response = _WenxinResponse(status, body)
-    with patch.object(_wenxin, "make_client", lambda *a, **k: _CM(response)), \
-            patch.object(_wenxin, "_get_access_token", lambda *a, **k: ("tok", None)):
-        return _wenxin.quota_probe(
-            {"probe_chat": True, "api_key": "k", "secret_key": "s"})
-
-
-def test_wenxin_quota_probe_5xx_and_cross_field():
-    assert _wenxin_quota(
-        500, {"error_code": "ChargeNotEnough", "error_msg": "余额不足"}) == quota_unknown()
-    assert _wenxin_quota(
-        500, {"result": "伪成功"}) == quota_unknown()
-    # 跨字段拼出 "out of balance" 不构成欠费证据
-    assert _wenxin_quota(
-        200, {"error_code": "out", "error_msg": "of balance"}) == quota_unknown()
-    # 单字段仍是明确欠费证据
-    assert _wenxin_quota(
-        200, {"error_code": "ChargeNotEnough"}) == quota_insufficient()
 
 
 def test_jdcloud_signer_cross_field_json_not_invalid():

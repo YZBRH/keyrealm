@@ -86,7 +86,7 @@ def test_manifest_identity_and_fields():
     manifest = json.loads((PLUGIN_PATH.parent / "manifest.json").read_text())
     assert manifest["name"] == "百度 AI 开放平台"
     assert manifest["credential_type"] == "api_baidu_ai"
-    assert manifest["version"] == "1.2.2"
+    assert manifest["version"] == "1.2.3"
     auth = next(f for f in manifest["fields"] if f["key"] == "auth_mode")
     assert auth["default"] == "ak_sk"
     assert [o["value"] for o in auth["options"]] == ["ak_sk", "access_token", "bce_v3"]
@@ -98,6 +98,8 @@ def test_manifest_identity_and_fields():
     assert shown["bce_v3_token"] == {"auth_mode": "bce_v3"}
     # 直填 token 模式不暴露任何探针配置字段
     assert "probe_path" not in shown and "probe_body" not in shown
+    # 旧文心 V1 接口已下线，权限枚举不再探测它
+    assert all(target[0] != "wenxin" for target in plugin._PROBE_TARGETS)
 
 
 def test_mode_defaults_to_ak_sk():
