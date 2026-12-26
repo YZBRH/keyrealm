@@ -4,7 +4,7 @@
   "credential_type": "llm_mistral",
   "author": "Keyrealm",
   "description": "验证 Mistral AI API Key 有效性（OpenAI 兼容协议）",
-  "icon": "🌀",
+  "icon": "logo.png",
   "fields": [
     {
       "key": "base_url",

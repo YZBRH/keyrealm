@@ -27,7 +27,7 @@ def test_manifest_shape():
     assert manifest["version"] == "1.0.0"
     assert manifest["credential_type"] == "llm_tencent_maas"
     assert manifest["author"] == "Keyrealm"
-    assert manifest["icon"] == "☁️"
+    assert manifest["icon"] == "logo.png"
     fields = {f["key"]: f for f in manifest["fields"]}
     assert set(fields) == {"base_url", "api_key", "probe_chat", "probe_model", "notes"}
     assert fields["base_url"]["default"] == BASE

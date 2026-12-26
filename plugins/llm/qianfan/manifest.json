@@ -4,7 +4,7 @@
   "credential_type": "llm_qianfan",
   "author": "Keyrealm",
   "description": "验证百度千帆 API Key 有效性，支持模型列表与简单对话",
-  "icon": "⛵",
+  "icon": "logo.png",
   "fields": [
     {
       "key": "base_url",
