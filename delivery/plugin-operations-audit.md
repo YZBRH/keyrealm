@@ -37,7 +37,7 @@
 | 字节扣子 Coze（`api_coze`） | 1.1.1 | `workspaces`（查看工作区）；`list_bots`（Bot 列表）；`bot_detail`（Bot 详情） |
 | Dify（`api_dify`） | 1.0.1 | `app_info`（应用信息）；`app_parameters`（应用参数）；`chat`（对话）；`run_workflow`（运行工作流） |
 | Firecrawl（`api_firecrawl`） | 1.2.1 | `scrape`（抓取网页）；`map`（站点地图）；`search`（搜索） |
-| FOFA（`api_fofa`） | 1.1.0 | `account_info`（账号信息）；`search`（资产搜索） |
+| FOFA（`api_fofa`） | 1.2.0 | `account_info`（账号信息）；`search`（资产搜索） |
 | Google API（`google_api_credentials`） | 1.0.2 | 无操作（原因见「总结」） |
 | Langfuse（`api_langfuse`） | 1.0.1 | `list_projects`（项目列表）；`list_observations`（最近观测数据）；`list_scores`（scores 列表） |
 | 秘塔 AI 搜索（`api_metaso`） | 1.0.3 | `search`（搜索）；`read`（网页解析） |

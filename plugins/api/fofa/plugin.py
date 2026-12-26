@@ -1,6 +1,7 @@
 """FOFA 密钥验证插件。
 
-- 端点: GET https://fofa.info/api/v1/info/my?key=<api_key>（email 可选）
+- 端点: GET {base_url}/api/v1/info/my?key=<api_key>（email 可选；base_url 默认 https://fofa.info，
+  也可填写第三方 FOFA 兼容站点）
 - 鉴权: 查询参数 key；email 为可选项，上游不校验它（带上/不带、甚至给错的 email
   都返回同样结果），因此仅在用户填写时才一并带上，以免无谓地外发邮箱。
 - 判定依据: 200 且 body.error == False 视为有效(取 fcoin / vip_level);
@@ -12,13 +13,52 @@
 """
 
 import base64
+from urllib.parse import urlsplit, urlunsplit
 
 from backend.plugin_sdk import VerifyResult, body_snippet, guarded, make_client, safe_json
 
 NAME = "FOFA"
-INFO_URL = "https://fofa.info/api/v1/info/my"
-SEARCH_URL = "https://fofa.info/api/v1/search/all"
+DEFAULT_BASE_URL = "https://fofa.info"
+INFO_URL = f"{DEFAULT_BASE_URL}/api/v1/info/my"
+SEARCH_URL = f"{DEFAULT_BASE_URL}/api/v1/search/all"
 SEARCH_FIELDS = "host,ip,port,title"
+_BASE_URL_ERROR = "Base URL 格式无效（需 http/https 且包含域名，不能带查询参数）"
+
+
+def _normalize_base_url(value) -> str:
+    """归一化 FOFA 站点地址：留空用官方；支持第三方 http/https 域名与路径前缀。"""
+    raw = str(value or "").strip()
+    if not raw:
+        return DEFAULT_BASE_URL
+    if any(ch.isspace() for ch in raw):
+        return ""
+    try:
+        parts = urlsplit(raw)
+        _ = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme.lower() not in ("http", "https") or not parts.hostname:
+        return ""
+    if parts.query or parts.fragment:
+        return ""
+    path = parts.path.rstrip("/")
+    # 允许用户直接粘贴到 /api/v1（或 /api）为止的地址，避免重复拼接
+    if path.endswith("/api/v1"):
+        path = path[:-len("/api/v1")].rstrip("/")
+    elif path.endswith("/api"):
+        path = path[:-len("/api")].rstrip("/")
+    return urlunsplit((parts.scheme.lower(), parts.netloc, path, "", ""))
+
+
+def _api_url(base_url: str, endpoint: str) -> str:
+    return f"{base_url}/api/v1/{endpoint}"
+
+
+def _base_url_or_error(value) -> tuple[str, str]:
+    normalized = _normalize_base_url(value)
+    if not normalized:
+        return "", _BASE_URL_ERROR
+    return normalized, ""
 
 
 def _mask_secret(value):
@@ -70,18 +110,24 @@ def validate(data):
     # email 不再是必填：它只是本地留档，上游并不校验
     if not (data.get("api_key") or "").strip():
         errors.append("API Key 不能为空")
+    base_raw = (data.get("base_url") or "").strip()
+    if base_raw and not _normalize_base_url(base_raw):
+        errors.append(_BASE_URL_ERROR)
     return errors
 
 
 def _verify(data):
     email = (data.get("email") or "").strip()
     key = (data.get("api_key") or "").strip()
+    base_url, error = _base_url_or_error(data.get("base_url"))
+    if error:
+        return VerifyResult(status="error", message=error)
     params = {"key": key}
     if email:
         # 只在用户确实填了邮箱时才带上，避免无谓外发
         params["email"] = email
     with make_client() as client:
-        resp = client.get(INFO_URL, params=params)
+        resp = client.get(_api_url(base_url, "info/my"), params=params)
     status = resp.status_code
     if status == 200:
         payload = safe_json(resp) or {}
@@ -222,9 +268,9 @@ def _http_error(status, resp, email, key):
     return {"ok": False, "error": message}
 
 
-def _run_account_info(key, email):
+def _run_account_info(key, email, base_url):
     with make_client() as client:
-        resp = client.get(INFO_URL, params=_auth_params(key, email))
+        resp = client.get(_api_url(base_url, "info/my"), params=_auth_params(key, email))
     payload = safe_json(resp) or {}
     if resp.status_code != 200:
         return _http_error(resp.status_code, resp, email, key)
@@ -249,7 +295,7 @@ def _run_account_info(key, email):
     return {"ok": True, "rows": rows, "total": len(rows)}
 
 
-def _run_search(key, email, params):
+def _run_search(key, email, params, base_url):
     query = (params.get("query") or "").strip()
     if not query:
         return {"ok": False, "error": "请填写查询语句"}
@@ -264,7 +310,7 @@ def _run_search(key, email, params):
         "fields": SEARCH_FIELDS,
     }
     with make_client() as client:
-        resp = client.get(SEARCH_URL, params=query_params)
+        resp = client.get(_api_url(base_url, "search/all"), params=query_params)
     payload = safe_json(resp) or {}
     if resp.status_code != 200:
         return _http_error(resp.status_code, resp, email, key)
@@ -301,10 +347,13 @@ def run_action(action_id: str, params: dict, data: dict) -> dict:
         if not key:
             return {"ok": False, "error": "缺少 API Key"}
         email = (data.get("email") or "").strip()
+        base_url, error = _base_url_or_error(data.get("base_url"))
+        if error:
+            return {"ok": False, "error": error}
         if action_id == "account_info":
-            return _run_account_info(key, email)
+            return _run_account_info(key, email, base_url)
         if action_id == "search":
-            return _run_search(key, email, params)
+            return _run_search(key, email, params, base_url)
         return {"ok": False, "error": "未知操作"}
     except Exception as exc:  # noqa: BLE001 - 操作边界兜底
         return {"ok": False, "error": f"执行异常：{type(exc).__name__}"}

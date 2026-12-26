@@ -350,6 +350,87 @@ def test_verify_http_403_body_is_sanitized():
     assert EMAIL not in result.message
 
 
+# ── 自定义站点 base_url ────────────────────────────────
+
+def test_manifest_base_url_defaults_to_official():
+    manifest = json.loads((ROOT / "plugins" / "api" / "fofa" / "manifest.json").read_text(encoding="utf-8"))
+    fields = {field["key"]: field for field in manifest["fields"]}
+    assert fields["base_url"]["default"] == "https://fofa.info"
+    assert any(preset["value"] == "https://fofa.info" for preset in fields["base_url"]["presets"])
+    assert manifest["version"] == "1.2.0"
+
+
+def test_validate_accepts_custom_http_https_and_rejects_invalid():
+    assert plugin.validate(_data()) == []
+    assert plugin.validate(_data(base_url="https://mirror.example.com")) == []
+    assert plugin.validate(_data(base_url="http://192.0.2.10:8080/fofa/api/v1")) == []
+    for bad in ("ftp://example.com", "example.com", "https://", "https://example.com/?x=1",
+                "https://example.com/#frag", "javascript:alert(1)",
+                "https://example.com:bad", "https://example.com/a b"):
+        errors = plugin.validate(_data(base_url=bad))
+        assert any("Base URL" in error for error in errors), bad
+
+
+def test_verify_uses_custom_base_url_and_normalizes_paths():
+    payload = {"error": False, "fcoin": 1, "vip_level": 1}
+    cases = [
+        ("https://mirror.example.com", "https://mirror.example.com/api/v1/info/my"),
+        ("http://192.0.2.10:8080/fofa", "http://192.0.2.10:8080/fofa/api/v1/info/my"),
+        ("https://mirror.example.com/api/v1", "https://mirror.example.com/api/v1/info/my"),
+        ("https://mirror.example.com/fofa/api", "https://mirror.example.com/fofa/api/v1/info/my"),
+    ]
+    for base, expected in cases:
+        client = FakeClient({"info/my": FakeResponse(payload)})
+        result = with_client(client, lambda base=base: plugin.verify(_data(base_url=base)))
+        assert result.status == "valid", (base, result)
+        assert client.calls[0]["url"] == expected
+
+
+def test_verify_invalid_base_url_rejects_without_network():
+    def explode():
+        raise AssertionError("不应发起请求")
+
+    original = plugin.make_client
+    plugin.make_client = explode
+    try:
+        result = plugin.verify(_data(base_url="ftp://example.com"))
+    finally:
+        plugin.make_client = original
+    assert result.status == "error"
+    assert "Base URL" in result.message
+
+
+def test_account_info_and_search_use_custom_base_url():
+    client = FakeClient({
+        "info/my": FakeResponse({"error": False, "username": "mirror-user"}),
+        "search/all": FakeResponse({"error": False, "size": 0, "results": []}),
+    })
+    data = _data(base_url="https://mirror.example.com/proxy/api/v1")
+    with_client(client, lambda: (
+        plugin.run_action("account_info", {}, data),
+        plugin.run_action("search", {"query": 'ip="1.1.1.1"'}, data),
+    ))
+    assert [call["url"] for call in client.calls] == [
+        "https://mirror.example.com/proxy/api/v1/info/my",
+        "https://mirror.example.com/proxy/api/v1/search/all",
+    ]
+
+
+def test_run_action_rejects_invalid_base_url_without_network():
+    def explode():
+        raise AssertionError("不应发起请求")
+
+    original = plugin.make_client
+    plugin.make_client = explode
+    try:
+        for action, params in (("account_info", {}), ("search", {"query": "x"})):
+            result = plugin.run_action(action, params, _data(base_url="not-a-url"))
+            assert result["ok"] is False
+            assert "Base URL" in result["error"]
+    finally:
+        plugin.make_client = original
+
+
 def main():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     passed = failed = 0
