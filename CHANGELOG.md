@@ -12,6 +12,11 @@
 
 ### 新增
 
+- **新增 6 个 LLM 专用插件**：百度千帆（`llm_qianfan`）、Mistral AI（`llm_mistral`）、百川智能
+  （`llm_baichuan`）、Ant Ling（`llm_antling`）、腾讯 MaaS TokenHub（`llm_tencent_maas`）与
+  CommandCode（`llm_commandcode`），均支持 API Key 验证、模型列表、简单对话及「验证通过后再发一次
+  对话探测」；百川模型列表兼容其 `data[].model` 响应格式。
+
 - **Moonshot 支持 Kimi Coding**：选择 `https://api.kimi.com/coding/v1` 后，验证显示套餐等级、
   五小时剩余、月度总剩余与月度代码剩余；「操作 → 获取账号信息」展示 `/coding/v1/me` 返回的完整账号资料。
 

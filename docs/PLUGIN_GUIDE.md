@@ -24,7 +24,7 @@ plugins/
 │   ├── deepseek/
 │   │   ├── manifest.json
 │   │   └── plugin.py
-│   └── …（共 22 个子插件）
+│   └── …（共 28 个子插件）
 ├── api/                        # 类别目录（API 服务）
 │   ├── category.json
 │   ├── firecrawl/
@@ -1115,10 +1115,11 @@ def get_display_summary(data):
 
 ## 5. 插件清单
 
-**llm/ 类别（22 个）**：openai（含 Codex/ChatGPT 登录态模式）、anthropic、deepseek、openrouter、
+**llm/ 类别（28 个）**：openai（含 Codex/ChatGPT 登录态模式）、anthropic、deepseek、openrouter、
 gemini、minimax、nvidia、moonshot、siliconflow（硅基流动）、dashscope（阿里百炼）、huawei_maas、
 glm（智谱）、ark（火山方舟，托管豆包 / DeepSeek / Qwen 等多家模型）、wenxin（文心）、
-openai_compatible（兼容接口）、newapi（New API）、
+openai_compatible（兼容接口）、newapi（New API）、qianfan（百度千帆）、mistral（Mistral AI）、
+baichuan（百川智能）、antling（Ant Ling）、tencent_maas（腾讯 MaaS TokenHub）、commandcode（CommandCode）、
 sensenova（商汤日日新，OpenAI 兼容）、mimo（小米 MiMo）、litellm（LiteLLM API）、
 codebuddy（腾讯 CodeBuddy 客户端登录态）、
 opencode（OpenCode Console，原 OpenCode Zen；API Key 形如 `oc_sk_...`，`Authorization: Bearer`
@@ -1251,7 +1252,7 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
 > （插件本身走 `stable_token` + `force_refresh=false`，只在账号当前没有可用 token 时才新签发）；
 > `cloud/cloudflare_tunnel` 是因为验证会向 Cloudflare 边缘发起真实注册连接，只应手动单条触发。
 
-> 本节共 **78 个**、**12 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
+> 本节共 **84 个**、**12 个类别**，即 `plugins/` 下的**全部**插件，**默认全部启用**。想临时停用某个用
 > 「插件管理」里的**禁用**即可（状态记在 `plugins/.state.json`，见 §1.1），无需删除目录——
 > 禁用后其功能选项在界面置灰、批量验证自动跳过，其凭据**状态显示为「插件禁用」（派生，重新启用
 > 即回弹）、且不许再给它添加凭据**，而编辑 / 删除与已有数据照常保留。
@@ -1263,7 +1264,7 @@ SSH / FTP 的连接均经框架代理，FTPS 数据通道同样加密；这些�
 **没有声明 `actions()` 或声明了但返回 `[]` 的插件，按钮仍显示但置灰，悬停提示「暂无可用功能」**
 ——按钮时有时无会让同一列里每行的按钮位置都对不齐。下表只列**真有操作**的插件。
 
-- **llm**：22 个厂商 —— 简单对话（`chat`，流式）；其中 **openai** 另有「认证方式」下拉，
+- **llm**：28 个厂商 —— 简单对话（`chat`，流式）；其中 **openai** 另有「认证方式」下拉，
   选「ChatGPT 登录态（Codex）」时除「简单对话」外还提供「登录态详情」（`token_info`，只读解析本地
   JWT，**不回显任何令牌**）；`codebuddy` 是纯登录态类凭据，同样只有 `token_info`；
   `cursor` —— 账号信息 · 模型列表 · 云智能体列表 → 行内「详情」下钻 · 智能体详情。
