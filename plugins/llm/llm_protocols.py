@@ -1265,6 +1265,8 @@ _CREDENTIAL_INVALID_MARKERS = (
     "invalid_credentials",
     "invalid_token",
     "token_expired",
+    "key_expired",
+    "api key required for remote api access",
     "token is invalid",
     "invalid key",
     "api key doesn't exist",

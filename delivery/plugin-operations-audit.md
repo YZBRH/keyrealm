@@ -1,22 +1,22 @@
 # Keyrealm 插件能力与操作审计
 
-- 日期：2026-12-12（2026-12-15 复核更新；2026-12-18 补充 Gitee / Cursor / Cloudflare Tunnel 的真实校验与只读操作；2026-12-18 追加 OpenCode Console（`llm_opencode` 1.0.0）；2026-12-26 追加 6 个官方站点 LLM 插件；2026-12-27 CommandCode 1.1.0 增加额度/账号信息操作；2026-12-27 移除已停服的百度文心 `llm_wenxin`）
+- 日期：2026-12-12（2026-12-15 复核更新；2026-12-18 补充 Gitee / Cursor / Cloudflare Tunnel 的真实校验与只读操作；2026-12-18 追加 OpenCode Console（`llm_opencode` 1.0.0）；2026-12-26 追加 6 个官方站点 LLM 插件；2026-12-27 CommandCode 1.1.0 增加额度/账号信息操作；2026-12-27 移除已停服的百度文心 `llm_wenxin`；2026-12-27 追加 9Router（`llm_9router` 1.0.0））
 - 仓库：`/home/kali/vibecoding/Keyrealm`
 - 范围：`plugins/` 下全部 `manifest.json` 与各 `plugin.py` 的 `actions()` / `run_action()`
 
 ## 一、范围与方法
 
-1. 扫描 `plugins/` 下全部 83 个插件的 `manifest.json`，共 12 个类别（api、cloud、dev、dns、exchange、im、llm、mail、map、netdisk、remote、storage）。
+1. 扫描 `plugins/` 下全部 84 个插件的 `manifest.json`，共 12 个类别（api、cloud、dev、dns、exchange、im、llm、mail、map、netdisk、remote、storage）。
 2. 按框架的加载方式（插件目录 + 类别父目录临时加入 `sys.path`）动态导入每个 `plugin.py`，构造覆盖全部字段的 dummy data，并枚举所有 `select` 选项，调用 `actions(data)` 取并集；再逐项核对 `run_action()` 的 `id` 分支。
 3. 操作名从源码 `actions()` 真实返回中提取（不是从文档转抄）；条件性操作在表内注明触发条件。
 4. 统计口径：同一插件内因模式互斥而不会同时出现的操作也分别列出（如百度 AI 新旧平台、钉钉/企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态）。
 
 ## 二、总结
 
-- 共 **83 个插件 / 12 个类别**；**81 个插件有操作**，操作声明合计 **237 条**（含互斥模式）。
+- 共 **84 个插件 / 12 个类别**；**82 个插件有操作**，操作声明合计 **238 条**（含互斥模式）。
 - 2026-12-18：Gitee / Cursor / Cloudflare Tunnel 三个插件补充真实校验与只读操作（共 9 条：Gitee 4、Cursor 4、Cloudflare Tunnel 1），有操作插件数 72 → 75，操作总数 220 → 230；其中 Cloudflare Tunnel 声明 `batch_verify: false`，仅支持手动单条验证。同日后续调整：Cursor 移入 LLM 模型类别（3.7，`credential_type` 不变）；Gitee 增补 `download_repo` 打包下载（1.2.0）；Cloudflare Tunnel 改为原生边缘握手校验、不再依赖 cloudflared 二进制（1.2.0）。
 - 2026-12-18 后续新增 OpenCode Console（`llm_opencode` 1.0.0）LLM 插件，提供简单对话操作（`chat`）；有操作插件数 75 → 76，操作总数 230 → 231，LLM 分类 21 → 22 插件 / 26 → 27 条操作。Go 端点的 `x-opencode-session` 会话头由插件自动附带。
-- 2026-12-26 新增 6 个 LLM 专用插件（`llm_qianfan`、`llm_mistral`、`llm_baichuan`、`llm_antling`、`llm_tencent_maas`、`llm_commandcode`，均 1.0.0），均提供 `chat`（简单对话）；有操作插件数 76 → 82，操作总数 231 → 237，LLM 分类 22 → 28 插件 / 27 → 33 条操作。2026-12-27 `llm_commandcode` 升至 1.1.0，新增只读 `account_info`（获取账号信息），操作总数 237 → 238，LLM 分类操作 33 → 34。2026-12-27 移除百度文心旧版插件 `llm_wenxin`（旧版模型服务 V1 接口已由百度千帆官方于 2026-08-31 下线，Keyrealm 同步停止支持），有操作插件 82 → 81，操作总数 238 → 237，LLM 分类 28 → 27 插件 / 34 → 33 条操作。
+- 2026-12-26 新增 6 个 LLM 专用插件（`llm_qianfan`、`llm_mistral`、`llm_baichuan`、`llm_antling`、`llm_tencent_maas`、`llm_commandcode`，均 1.0.0），均提供 `chat`（简单对话）；有操作插件数 76 → 82，操作总数 231 → 237，LLM 分类 22 → 28 插件 / 27 → 33 条操作。2026-12-27 `llm_commandcode` 升至 1.1.0，新增只读 `account_info`（获取账号信息），操作总数 237 → 238，LLM 分类操作 33 → 34。2026-12-27 移除百度文心旧版插件 `llm_wenxin`（旧版模型服务 V1 接口已由百度千帆官方于 2026-08-31 下线，Keyrealm 同步停止支持），有操作插件 82 → 81，操作总数 238 → 237，LLM 分类 28 → 27 插件 / 34 → 33 条操作。2026-12-27 新增 9Router 专用 LLM 插件（`llm_9router` 1.0.0，提供 `chat`），有操作插件 81 → 82，操作总数 237 → 238，LLM 分类 27 → 28 插件 / 33 → 34 条操作。
 - 上一轮（1.8.0）新增 **3 个服务**：
   1. 百度智能云千帆 v2（`api_baidu_ai` 增加 `bce_v3` 认证模式与「模型列表」）
   2. Langfuse（`api_langfuse`）
@@ -103,7 +103,7 @@
 | 微信公众号（`im_wechat_mp`） | 1.0.1 | `token`（获取调用凭据）；`users`（关注者列表）；`quota`（接口调用配额） |
 | 企业微信（`im_wecom`） | 1.1.3 | 应用态：`token`（获取调用凭据）；`departments`（部门列表）；`users`（成员列表）；`follow_users`（客户联系成员）；`external_contacts`（成员的外部联系人）。Webhook 模式：`webhook_send`（发送文本消息，写操作） |
 
-### 3.7 LLM 模型（27 个插件 / 33 条操作）
+### 3.7 LLM 模型（28 个插件 / 34 条操作）
 
 | 插件（credential_type） | 版本 | 操作 id（中文名） |
 |---|---|---|
@@ -129,6 +129,7 @@
 | Ant Ling（`llm_antling`） | 1.0.0 | `chat`（简单对话） |
 | 腾讯 MaaS TokenHub（`llm_tencent_maas`） | 1.0.0 | `chat`（简单对话） |
 | CommandCode（`llm_commandcode`） | 1.1.0 | `chat`（简单对话）；`account_info`（获取账号信息） |
+| 9Router（`llm_9router`） | 1.0.0 | `chat`（简单对话） |
 | 兼容接口（`llm_openai_compatible`） | 1.2.10 | `chat`（简单对话） |
 | OpenRouter（`llm_openrouter`） | 1.0.14 | `chat`（简单对话） |
 | 商汤 SenseNova（`llm_sensenova`） | 1.0.9 | `chat`（简单对话） |
@@ -217,6 +218,6 @@
 1. **部分服务未做在线实测**：OKX、Binance、HuggingFace、GCP 等因本机出网限制（网络不可达 / 无可用代理）未做在线实测，结论以离线单测 + 官方接口契约核对为准；其余标注「环境不通」的插件同理。
 2. **发送类与写操作未做 live**：`send_mail`、`webhook_send`（钉钉 / 企业微信）、QQ `send_message`、Discord `send_message`、短信实际发送、DNS 新增 / 修改、Cloudflare `set_dns_record`、`storage_anon.write_probe` 等均未对真实目标执行，避免产生真实消息、修改远端数据或费用。写操作均带 `write: true` 与二次确认。
 3. **TikHub 按调用计费**：`user_info` / `video_detail` 每次调用都会发起请求，`video_detail` 官方明确按次扣费；有效 Key 未反复 live 调用，避免消耗额度。
-4. **统计口径**：237 条操作声明包含互斥模式（百度 AI 新旧平台、钉钉 / 企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态），同一凭据实际可用的操作是该插件的子集。
+4. **统计口径**：238 条操作声明包含互斥模式（百度 AI 新旧平台、钉钉 / 企业微信应用态与 Webhook、OpenAI API Key 与 ChatGPT 登录态），同一凭据实际可用的操作是该插件的子集。
 5. **本文不含任何密钥 / 真实凭据**；live 测试仅记录判定结果，不记录凭据值。
 6. **Cloudflare Tunnel 探测副作用**：验证 / 注册探测会向 Cloudflare 边缘发起一次短时注册握手（只读：不创建 / 修改任何隧道或 DNS 配置，不建立真实隧道流量），收到结论立即发 Finish + GOAWAY 并关闭连接；该插件 `batch_verify: false`，不会进入批量验证，只能手动单条触发。

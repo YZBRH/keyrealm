@@ -10,6 +10,10 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **9Router 专用插件**：新增 `llm_9router`（1.0.0），支持 API Key 验证、模型列表、简单对话、对话探测，验证后展示网关版本/更新状态。
+
 ### 修复
 
 - 补充 Ark 停用 Key 判 `invalid`、DashScope API Key IP 白名单拒绝判 `restricted`；
