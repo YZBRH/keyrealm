@@ -244,6 +244,30 @@ def test_ark_401_api_key_doesnt_exist_is_invalid():
     assert result.status == "invalid", result
 
 
+def test_ark_401_api_key_status_not_active_is_invalid():
+    result, _ = _verify_plugin(
+        _ark,
+        {"api_key": "sk-test", "base_url": "https://ark.cn-beijing.volces.com/api/v3"},
+        401,
+        '{"error":{"code":"AuthenticationError","message":"The API key status is not active. '
+        'Request id: req-1","param":"","type":"Unauthorized"}}',
+    )
+    assert result.status == "invalid", result
+
+
+def test_dashscope_403_ip_restriction_is_restricted():
+    result, _ = _verify_plugin(
+        _dashscope,
+        {"api_key": "sk-test",
+         "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1"},
+        403,
+        '{"request_id":"req-1","code":"AccessDenied",'
+        '"message":"IP access denied by API-Key restriction."}',
+    )
+    assert result.status == "restricted", result
+    assert "IP" in result.message
+
+
 def test_glm_401_chinese_auth_failure_is_invalid():
     # probe_model 留空时需要先选模型；这里强制走不需要模型的 /models 探针。
     with patch.object(_glm, "resolve_chat_model", lambda *a, **k: ""):

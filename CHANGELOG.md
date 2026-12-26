@@ -10,6 +10,12 @@
 
 ## [Unreleased]
 
+### 修复
+
+- 补充 Ark 停用 Key 判 `invalid`、DashScope API Key IP 白名单拒绝判 `restricted`；
+  上游 `provider temporarily unavailable` 归为渠道暂不可用（保持 `valid` + `chat_probe: 异常`），
+  嵌套上游 401 / 通用 5xx 仍按 `error`。
+
 ## [1.9.0] - 2026-12-27
 
 ### 新增

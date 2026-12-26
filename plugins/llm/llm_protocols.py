@@ -156,6 +156,7 @@ _MODEL_POOL_UNAVAILABLE_MARKERS = (
     "no available account",
     "no available channels",
     "no available channel",
+    "provider temporarily unavailable",
     "无可用账号",
     "无可用渠道",
 )
@@ -1258,6 +1259,7 @@ _CREDENTIAL_INVALID_MARKERS = (
     "incorrect api key",
     "api key is invalid",
     "api key invalid",
+    "api key status is not active",
     "invalid_iam_token",
     "invalid_client",
     "invalid_credentials",
@@ -1356,6 +1358,13 @@ def _structured_denial(status: int, payload):
         or (kind == "new_api_error" and "无权限" in message)
     ):
         return VerifyResult(status="restricted", message="当前凭证无权访问该资源 (HTTP 403)")
+    # DashScope：Key 已被识别，但当前出口 IP 不在该 API Key 的访问白名单内。
+    if status == 403 and "ip access denied" in message and (
+            "api-key restriction" in message or "api key restriction" in message):
+        return VerifyResult(
+            status="restricted",
+            message="Key 有效，但当前 IP 不在该 API Key 的访问白名单内 (HTTP 403)",
+        )
     return None
 
 

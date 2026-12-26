@@ -47,6 +47,19 @@ def test_relay_no_channel_is_model_pool_unavailable_not_error():
     assert result is None
 
 
+def test_provider_temporarily_unavailable_is_model_pool_unavailable_not_error():
+    # 9Router 上游 provider 暂时不可用：同属模型路由/渠道层，不是客户端 Key 无效。
+    result = _probe([
+        {"ok": False, "error": (
+            '服务端故障 (HTTP 503): {"error":{"message":"provider temporarily '
+            'unavailable","type":"server_error"}}')},
+        {"ok": False, "error": (
+            '服务端故障 (HTTP 503): {"error":{"message":"PROVIDER TEMPORARILY '
+            'UNAVAILABLE","type":"server_error"}}')},
+    ])
+    assert result is None
+
+
 def test_rate_limit_stays_unconfirmed():
     result = _probe([
         {"ok": False, "error": "HTTP 429: rate limited"},
